@@ -208,6 +208,10 @@ def _require_str(args, key):
     value = args.get(key)
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"Missing or empty required argument: {key}")
+    if key == "source" and len(value) > scanner.MAX_SOURCE_CHARS:
+        raise ValueError(f"source too large (max {scanner.MAX_SOURCE_CHARS} chars).")
+    if key == "address" and len(value) > 512:
+        raise ValueError("address too long.")
     return value
 
 
@@ -256,6 +260,8 @@ def handle_mcp(message):
     req_id = message.get("id")
     is_notification = "id" not in message
     params = message.get("params") or {}
+    if not isinstance(params, dict):
+        return _error(req_id, -32602, "Invalid params: expected an object.")
 
     if method == "initialize":
         requested = params.get("protocolVersion")
@@ -267,7 +273,8 @@ def handle_mcp(message):
             "instructions": (
                 "HabitScanner: paste-address contract bug scanner for "
                 "Solidity/EVM (incl. X Layer), Rust/Solana, NEAR, Sui/Move and Zcash. "
-                "evidence and a fix snippet. Pattern scanner only — not an "
+                "Each finding carries severity, evidence and a fix snippet. "
+                "Pattern scanner only — not an "
                 "audit; a clean score does not guarantee safety."),
         })
     if method in ("notifications/initialized", "notifications/cancelled"):
@@ -283,9 +290,15 @@ def handle_mcp(message):
             result = call_tool(name, args)
         except KeyError:
             return _error(req_id, -32602, f"Unknown tool: {name}")
-        except Exception as e:  # bad address / network: tool error, not protocol error
+        except ValueError as e:  # our validation messages are safe to show
             return _result(req_id, {
                 "content": [{"type": "text", "text": f"Scan failed: {e}"}],
+                "isError": True,
+            })
+        except Exception:  # upstream/network: no internal detail leaked
+            return _result(req_id, {
+                "content": [{"type": "text",
+                             "text": "Scan failed: upstream service unavailable."}],
                 "isError": True,
             })
         return _result(req_id, {
@@ -314,7 +327,11 @@ def serve_stdio(stdin=None, stdout=None):
             stdout.write(json.dumps(response) + "\n")
             stdout.flush()
             continue
-        response = handle_mcp(message)
+        try:
+            response = handle_mcp(message)
+        except Exception:  # one bad message must not kill the server
+            response = _error(message.get("id") if isinstance(message, dict)
+                              else None, -32603, "Internal error.")
         if response is not None:
             stdout.write(json.dumps(response) + "\n")
             stdout.flush()

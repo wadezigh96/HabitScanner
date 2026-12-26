@@ -400,12 +400,38 @@ class ZcashAddress(unittest.TestCase):
             r = app.scan_zcash_address(tex)
         self.assertEqual(r["meta"]["equivalent_t1"], self.T1)
     def test_shielded_and_unified_no_network(self):
+        def bech(hrp, payload, const):
+            charset = app._BECH32_CHARSET
+            acc = bits = 0; data = []
+            for b in payload:
+                acc = (acc << 8) | b; bits += 8
+                while bits >= 5:
+                    bits -= 5; data.append((acc >> bits) & 31)
+            if bits:
+                data.append((acc << (5 - bits)) & 31)
+            expanded = [ord(c) >> 5 for c in hrp] + [0] + [ord(c) & 31 for c in hrp]
+            chk = 1
+            gen = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3]
+            for v in expanded + data + [0] * 6:
+                top = chk >> 25
+                chk = ((chk & 0x1ffffff) << 5) ^ v
+                for i in range(5):
+                    if (top >> i) & 1:
+                        chk ^= gen[i]
+            const ^= chk
+            return hrp + "1" + "".join(
+                charset[d] for d in data +
+                [(const >> 5 * (5 - i)) & 31 for i in range(6)])
+        zs = bech("zs", bytes(range(43)), 1)
+        u1 = bech("u", bytes(range(40)), 0x2bc830a3)
         def boom(*a, **k):
             raise AssertionError("shielded scan must not hit network")
         with mock.patch.object(app, "http_json", boom):
-            for addr in ("zs1" + "q" * 75, "u1" + "q" * 60):
+            for addr in (zs, u1):
                 r = app.scan_zcash_address(addr)
                 self.assertIn("zec-shielded-uninspectable", ids(r), addr)
+        with self.assertRaises(ValueError):  # bad checksum rejected
+            app.scan_zcash_address("zs1" + "q" * 75)
     def test_keys_rejected_and_bad_checksum(self):
         for bad in ("uview1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq",
                     "zxviewsapling1qqqqqqqqqqqqqqqqqqqqqqqq",
