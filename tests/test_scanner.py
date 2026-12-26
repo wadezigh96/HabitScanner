@@ -475,5 +475,26 @@ class XLayer(unittest.TestCase):
         self.assertEqual(r["meta"]["chain_id"], 196)
         self.assertIn("unverified-source", ids(r))
 
+class Ink(unittest.TestCase):
+    def test_chain_registered_bsc_removed(self):
+        self.assertEqual(app.CHAINS["ink"]["id"], 57073)
+        self.assertEqual(app.CHAINS["ink"]["rpc"],
+                         "https://rpc-gel.inkonchain.com")
+        self.assertNotIn("bsc", app.CHAINS)
+        with self.assertRaises(ValueError):
+            app.scan_evm_address("bsc", "0x" + "1" * 40)
+    def test_bytecode_fallback(self):
+        def fake(url, payload=None, timeout=15):
+            if "sourcify" in url:
+                raise Exception("not verified")
+            assert url == "https://rpc-gel.inkonchain.com", url
+            return {"result": "0x6000f4ff"}
+        with mock.patch.object(app, "http_json", fake):
+            r = app.scan_evm_address("ink", "0x" + "2" * 40)
+        self.assertEqual(r["meta"]["chain_id"], 57073)
+        self.assertEqual(r["meta"]["explorer"],
+                         "https://explorer.inkonchain.com")
+        self.assertIn("unverified-source", ids(r))
+
 if __name__ == "__main__":
     unittest.main()

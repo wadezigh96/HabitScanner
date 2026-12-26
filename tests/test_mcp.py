@@ -48,6 +48,8 @@ class Protocol(unittest.TestCase):
         evm = tools[0]["inputSchema"]["properties"]["chain"]
         self.assertIn("ethereum", evm["enum"])
         self.assertIn("xlayer", evm["enum"])
+        self.assertIn("ink", evm["enum"])
+        self.assertNotIn("bsc", evm["enum"])
     def test_tools_call_solidity(self):
         r = rpc("tools/call", {"name": "scan_solidity_source",
                                "arguments": {"source": VULN_SOL}})["result"]

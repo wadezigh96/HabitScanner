@@ -674,8 +674,15 @@ CHAINS = {
                  "blockscout": "https://optimism.blockscout.com"},
     "polygon": {"id": 137, "rpc": "https://polygon-rpc.com",
                 "blockscout": "https://polygon.blockscout.com"},
-    "bsc": {"id": 56, "rpc": "https://bsc-dataseed.binance.org",
-            "blockscout": "https://bsc.blockscout.com"},
+    # Ink (Kraken OP-Stack L2, $INK): public RPC verified live
+    # (eth_chainId 0xdef1 = 57073); Sourcify supports chain 57073
+    # (verified: WETH predeploy source). Explorer is Blockscout at
+    # explorer.inkonchain.com but its API answers 403 to keyless
+    # clients, so verified source comes from Sourcify or falls back
+    # to bytecode checks via the public RPC, labeled unverified.
+    "ink": {"id": 57073, "rpc": "https://rpc-gel.inkonchain.com",
+            "blockscout": None,
+            "explorer": "https://explorer.inkonchain.com"},
     # X Layer (OKX L2): Sourcify supports chain 196 (verified live);
     # explorer is OKLink, no public Blockscout instance, so verified
     # source comes from Sourcify or falls back to bytecode checks.

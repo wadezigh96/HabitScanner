@@ -11,11 +11,14 @@ python3 -m unittest discover -s tests -v
 ```
 
 ## Modes
-1. **EVM address** (Ethereum, Base, Arbitrum, Optimism, Polygon, BNB Chain,
-   X Layer): verified source from Sourcify, then Blockscout (both keyless;
-   X Layer chainId 196 has Sourcify + OKLink explorer, no Blockscout, and
-   accepts the `XKO…` address form); fallback bytecode-only checks via
-   public RPC, labeled unverified.
+1. **EVM address** (Ethereum, Base, Arbitrum, Optimism, Polygon,
+   Ink, X Layer): verified source from Sourcify, then Blockscout (both keyless;
+   Ink — Kraken's OP-Stack L2, $INK, chainId 57073, public RPC
+   `rpc-gel.inkonchain.com` — has Sourcify support, but its Blockscout
+   explorer API answers 403 to keyless clients, so source comes from
+   Sourcify or bytecode fallback; X Layer chainId 196 has Sourcify +
+   OKLink explorer, no Blockscout, and accepts the `XKO…` address form);
+   fallback bytecode-only checks via public RPC, labeled unverified.
 2. **Solana address**: executable/loader check + upgrade authority parsing
    via public mainnet RPC. Rust source is usually not on-chain, so this is
    authority risk only — paste source for code checks.
@@ -44,7 +47,7 @@ python3 -m unittest discover -s tests -v
 `scan_solidity_source(source)`, `scan_rust_source(source)` (Anchor,
 near-sdk or Zcash), `scan_near_contract(address)`, `scan_sui_package(address)`,
 `scan_move_source(source)`, `scan_zcash_address(address)`.
-`scan_evm_contract` chains include `xlayer`. It works over
+`scan_evm_contract` chains include `ink` and `xlayer`. It works over
 stdio locally, and remotely over Streamable HTTP at `POST /mcp` on the web
 app (https://habitscanner.onrender.com/mcp once deployed).
 
