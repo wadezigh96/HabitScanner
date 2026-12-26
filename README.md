@@ -19,6 +19,50 @@ python3 -m unittest discover -s tests -v
    authority risk only — paste source for code checks.
 3. **Paste Solidity** / **Paste Rust-Anchor** source for pattern checks.
 
+## MCP (Claude, Codex, Grok, ...)
+`mcp_server.py` is an MCP server (stdlib only, JSON-RPC 2.0) with tools
+`scan_evm_contract(address, chain)`, `scan_solana_program(address)`,
+`scan_solidity_source(source)`, `scan_rust_source(source)`. It works over
+stdio locally, and remotely over Streamable HTTP at `POST /mcp` on the web
+app (https://habitscanner.onrender.com/mcp once deployed).
+
+**Claude Code** (local stdio):
+```bash
+claude mcp add habitscanner -- python3 /path/to/contract-scanner/mcp_server.py
+# or remote, no clone needed:
+claude mcp add --transport http habitscanner https://habitscanner.onrender.com/mcp
+```
+
+**Muse** — add to `claude_desktop_config.json`
+(macOS: `~/Library/Application Support/Claude/`,
+Windows: `%APPDATA%\Claude\`), then restart Muse:
+```json
+{
+  "mcpServers": {
+    "habitscanner": {
+      "command": "python3",
+      "args": ["/path/to/contract-scanner/mcp_server.py"]
+    }
+  }
+}
+```
+
+**Codex** — add to `~/.codex/config.toml`:
+```toml
+[mcp_servers.habitscanner]
+command = "python3"
+args = ["/path/to/contract-scanner/mcp_server.py"]
+```
+
+**Grok / other MCP clients** — same stdio shape as Muse
+(`command` + `args`), or point an HTTP-capable client at
+`https://habitscanner.onrender.com/mcp`.
+
+Then ask e.g. *"Scan 0xA0b8...eB48 on ethereum with habitscanner and
+explain the fixes."* Verified handshake: `initialize`
+(protocol `2024-11-05`/`2025-03-26`/`2025-06-18`) →
+`notifications/initialized` → `tools/list` → `tools/call`.
+
 ## Checks (each: severity, confidence, evidence line, why, fix snippet)
 - Solidity: reentrancy/no guard, unchecked call & ERC20 returns, tx.origin,
   delegatecall, selfdestruct, unguarded/uncapped mint, unguarded setters,

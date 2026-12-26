@@ -700,16 +700,37 @@ class Handler(BaseHTTPRequestHandler):
             with open(os.path.join(ROOT, "static", "index.html"), "rb") as fh:
                 self._send(200, fh.read(), "text/html; charset=utf-8")
         elif self.path == "/api/health":
-            self._send(200, json.dumps({"ok": True, "chains": list(CHAINS)}))
+            self._send(200, json.dumps({"ok": True, "chains": list(CHAINS),
+                                        "mcp": "/mcp"}))
+        elif self.path == "/mcp":
+            # Streamable HTTP MCP: no server-initiated SSE stream offered.
+            self._send(405, json.dumps({"jsonrpc": "2.0", "id": None, "error": {
+                "code": -32000,
+                "message": "Method Not Allowed: POST JSON-RPC to /mcp."}}))
         else:
             self._send(404, json.dumps({"error": "not found"}))
 
     def do_POST(self):
-        if self.path != "/api/scan":
+        if self.path not in ("/api/scan", "/mcp"):
             return self._send(404, json.dumps({"error": "not found"}))
         try:
             length = min(int(self.headers.get("Content-Length", 0)), 2_000_000)
             payload = json.loads(self.rfile.read(length) or b"{}")
+        except Exception:
+            if self.path == "/mcp":
+                return self._send(400, json.dumps({"jsonrpc": "2.0", "id": None,
+                    "error": {"code": -32700, "message": "Parse error: invalid JSON."}}))
+            return self._send(400, json.dumps({"error": "Invalid JSON body."}))
+        if self.path == "/mcp":
+            # Lazy import: mcp_server imports this module for the scanner.
+            import mcp_server
+            response = mcp_server.handle_mcp(payload)
+            if response is None:  # notification: accepted, no body
+                self.send_response(202)
+                self.send_header("Content-Length", "0")
+                return self.end_headers()
+            return self._send(200, json.dumps(response))
+        try:
             self._send(200, json.dumps(handle_scan(payload)))
         except ValueError as e:
             self._send(400, json.dumps({"error": str(e)}))

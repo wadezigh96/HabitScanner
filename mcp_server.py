@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+"""HabitScanner MCP server — stdlib only, no installs.
+
+Two transports share one JSON-RPC handler:
+  * stdio (default):  python3 mcp_server.py
+      Newline-delimited JSON-RPC 2.0 on stdin/stdout, as used by
+      Muse, Claude Code, Codex and other MCP clients.
+      Logs, if any, go to stderr only — stdout is protocol-only.
+  * HTTP: app.py mounts handle_mcp() at POST /mcp (Streamable HTTP,
+      JSON responses; notifications get HTTP 202 with no body).
+
+Tools wrap the scanner functions in app.py without starting its HTTP
+server. Pattern scanner only — not an audit (see app.DISCLAIMER).
+"""
+import json
+import sys
+
+import app as scanner
+
+SERVER_INFO = {"name": "habitscanner", "version": "1.0.0"}
+# Protocol versions this server speaks; echo the client's when supported.
+SUPPORTED_PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
+LATEST_PROTOCOL = SUPPORTED_PROTOCOLS[0]
+
+CHAINS = list(scanner.CHAINS)
+
+TOOLS = [
+    {
+        "name": "scan_evm_contract",
+        "title": "Scan EVM contract by address",
+        "description": (
+            "Scan a deployed EVM contract by address for known bug patterns "
+            "and misaligned code, each finding with severity, evidence and a "
+            "fix snippet, plus a 0-100 risk score. Fetches verified source "
+            "from Sourcify/Blockscout (keyless); falls back to shallow "
+            "bytecode checks, labeled unverified. Pattern scanner, not an audit."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "address": {"type": "string",
+                            "description": "Contract address, 0x + 40 hex chars."},
+                "chain": {"type": "string", "enum": CHAINS, "default": "ethereum",
+                          "description": "Chain the contract is deployed on."},
+            },
+            "required": ["address"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": True, "openWorldHint": True},
+    },
+    {
+        "name": "scan_solana_program",
+        "title": "Scan Solana program by address",
+        "description": (
+            "Check a Solana program by address: executable/loader and upgrade "
+            "authority risk via public mainnet RPC. Rust source is usually not "
+            "on-chain, so this is authority risk only — use scan_rust_source "
+            "for code checks. Pattern scanner, not an audit."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "address": {"type": "string",
+                            "description": "Solana program id (base58, 32 bytes)."},
+            },
+            "required": ["address"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": True, "openWorldHint": True},
+    },
+    {
+        "name": "scan_solidity_source",
+        "title": "Scan Solidity source code",
+        "description": (
+            "Scan pasted Solidity source for bug patterns (reentrancy, "
+            "tx.origin, unguarded mint/setters, delegatecall, weak randomness, "
+            "pre-0.8 overflow, ...) and misaligned code (unused imports/vars, "
+            "floating pragma, ...). Each finding: severity, line, evidence, "
+            "why, fix snippet; plus a 0-100 risk score. Not an audit."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "source": {"type": "string", "description": "Solidity source code."},
+            },
+            "required": ["source"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": True, "openWorldHint": False},
+    },
+    {
+        "name": "scan_rust_source",
+        "title": "Scan Rust/Anchor source code",
+        "description": (
+            "Scan pasted Rust/Anchor (Solana) source for bug patterns (missing "
+            "signer/owner checks, UncheckedAccount, PDA bump issues, unchecked "
+            "arithmetic, unwrap, unsafe, unchecked CPI, ...) and misaligned "
+            "code (TODO/unimplemented, missing declare_id). Each finding: "
+            "severity, line, evidence, why, fix snippet; plus a 0-100 risk "
+            "score. Not an audit."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "source": {"type": "string",
+                           "description": "Rust or Anchor program source code."},
+            },
+            "required": ["source"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": True, "openWorldHint": False},
+    },
+]
+
+
+def _require_str(args, key):
+    value = args.get(key)
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"Missing or empty required argument: {key}")
+    return value
+
+
+def call_tool(name, args):
+    """Run one tool; returns the scanner result dict. Raises ValueError."""
+    if not isinstance(args, dict):
+        raise ValueError("Tool arguments must be a JSON object.")
+    if name == "scan_evm_contract":
+        chain = args.get("chain", "ethereum")
+        if chain not in scanner.CHAINS:
+            raise ValueError(f"Unsupported chain: {chain}. "
+                             f"Supported: {', '.join(CHAINS)}")
+        return scanner.scan_evm_address(chain, _require_str(args, "address").strip())
+    if name == "scan_solana_program":
+        return scanner.scan_solana_address(_require_str(args, "address").strip())
+    if name == "scan_solidity_source":
+        return scanner.scan_solidity(_require_str(args, "source"))
+    if name == "scan_rust_source":
+        return scanner.scan_rust(_require_str(args, "source"))
+    raise KeyError(name)
+
+
+def _result(req_id, result):
+    return {"jsonrpc": "2.0", "id": req_id, "result": result}
+
+
+def _error(req_id, code, message):
+    return {"jsonrpc": "2.0", "id": req_id,
+            "error": {"code": code, "message": message}}
+
+
+def handle_mcp(message):
+    """Handle one JSON-RPC message. Returns a response dict, or None for
+    notifications (no response, per JSON-RPC / MCP)."""
+    if not isinstance(message, dict):
+        return _error(None, -32600, "Invalid Request: expected a JSON object.")
+    method = message.get("method")
+    req_id = message.get("id")
+    is_notification = "id" not in message
+    params = message.get("params") or {}
+
+    if method == "initialize":
+        requested = params.get("protocolVersion")
+        version = requested if requested in SUPPORTED_PROTOCOLS else LATEST_PROTOCOL
+        return _result(req_id, {
+            "protocolVersion": version,
+            "capabilities": {"tools": {"listChanged": False}},
+            "serverInfo": SERVER_INFO,
+            "instructions": (
+                "HabitScanner: paste-address contract bug scanner for "
+                "Solidity/EVM and Rust/Solana. Each finding has severity, "
+                "evidence and a fix snippet. Pattern scanner only — not an "
+                "audit; a clean score does not guarantee safety."),
+        })
+    if method in ("notifications/initialized", "notifications/cancelled"):
+        return None
+    if method == "ping":
+        return _result(req_id, {})
+    if method == "tools/list":
+        return _result(req_id, {"tools": TOOLS})
+    if method == "tools/call":
+        name = params.get("name")
+        args = params.get("arguments") or {}
+        try:
+            result = call_tool(name, args)
+        except KeyError:
+            return _error(req_id, -32602, f"Unknown tool: {name}")
+        except Exception as e:  # bad address / network: tool error, not protocol error
+            return _result(req_id, {
+                "content": [{"type": "text", "text": f"Scan failed: {e}"}],
+                "isError": True,
+            })
+        return _result(req_id, {
+            "content": [{"type": "text",
+                         "text": json.dumps(result, indent=2)}],
+            "structuredContent": result,
+            "isError": False,
+        })
+    if is_notification:
+        return None  # unknown notifications are ignored
+    return _error(req_id, -32601, f"Method not found: {method}")
+
+
+def serve_stdio(stdin=None, stdout=None):
+    """MCP stdio transport: one JSON-RPC message per line."""
+    stdin = stdin or sys.stdin
+    stdout = stdout or sys.stdout
+    for line in stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            message = json.loads(line)
+        except json.JSONDecodeError:
+            response = _error(None, -32700, "Parse error: invalid JSON.")
+            stdout.write(json.dumps(response) + "\n")
+            stdout.flush()
+            continue
+        response = handle_mcp(message)
+        if response is not None:
+            stdout.write(json.dumps(response) + "\n")
+            stdout.flush()
+
+
+if __name__ == "__main__":
+    serve_stdio()
