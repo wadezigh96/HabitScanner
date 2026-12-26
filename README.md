@@ -80,3 +80,7 @@ Pattern scanner, **not an audit**. Regex-level checks can false-positive and
 miss logic bugs. A clean score does not guarantee safety. Solana addresses
 reveal upgrade authority, not source. EVM contracts without verified source
 only get shallow bytecode checks.
+
+## Support
+
+HabitScanner is still in its early stage. If you would like to support its long-term development, donations are welcome here: `0x82061dbe1cd647d046f1a9d0da4afdfc73494f34`
