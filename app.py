@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Contract Bug Scanner — pattern-based scanner for Solidity/EVM and Rust/Solana.
+"""Contract Bug Scanner — pattern-based scanner for Solidity/EVM, Rust/Solana,
+NEAR (Rust/near-sdk) and Sui (Move).
 
 Python standard library only. This is NOT an audit: it flags known risky
 patterns and code misalignment, each with remediation guidance. A clean
@@ -315,6 +316,10 @@ def scan_rust(src):
             "empty", "Empty source", "info", "high", "", "Nothing to scan.",
             "Paste Rust/Anchor source or scan a Solana program address.")])
     is_anchor = bool(re.search(r"anchor_lang|#\[program\]|derive\(Accounts\)", src))
+    if not is_anchor and re.search(
+            r"near_sdk|#\[near_bindgen\]|env::predecessor_account_id|"
+            r"near_contract_standards", src):
+        return scan_near_source(src)
 
     # missing signer check: AccountInfo / UncheckedAccount without Signer
     for i, ln in find_lines(src, r"UncheckedAccount|AccountInfo<'info>"):
@@ -668,6 +673,642 @@ def scan_solana_address(address):
     return summarize("solana", findings, meta)
 
 
+
+# -------------------------------------------------------------------- NEAR
+NEAR_RPC = "https://rpc.mainnet.near.org"
+NEAR_NO_CODE_HASH = "11111111111111111111111111111111"
+
+
+def scan_near_source(src):
+    """Rust/near-sdk source checks (paste mode; wasm source is not on-chain)."""
+    f = []
+    if not src or not src.strip():
+        return summarize("near_source", [finding(
+            "empty", "Empty source", "info", "high", "", "Nothing to scan.",
+            "Paste Rust/near-sdk source or scan a NEAR account address.")])
+    ls = lines_of(src)
+
+    def window(i, before=3, after=12):
+        return "\n".join(ls[max(0, i - 1 - before):i + after])
+
+    # auth must use predecessor, not signer (signer is the tx originator and
+    # stays the same across cross-contract calls -> confused-deputy risk)
+    for i, ln in find_lines(src, r"env::signer_account_id"):
+        if re.search(r"assert|require|==|panic", window(i, 2, 2)):
+            f.append(finding("near-signer-auth",
+                             "Authorization based on env::signer_account_id",
+                             "high", "medium", ln,
+                             "The signer is whoever started the transaction, not the "
+                             "immediate caller; cross-contract calls keep the original "
+                             "signer, so this check can be bypassed via an intermediary.",
+                             "assert_eq!(env::predecessor_account_id(), self.owner, "
+                             "\"only owner\");  // predecessor = immediate caller", i))
+            break
+    has_predecessor = bool(re.search(r"predecessor_account_id", src))
+    # privileged functions without a predecessor/owner check nearby
+    for i, ln in find_lines(
+            src, r"pub\s+fn\s+(set_\w+|update_\w+|withdraw\w*|pause|unpause|"
+                 r"upgrade\w*|mint\w*|transfer_ownership|set_owner|admin\w*)\s*\("):
+        if not re.search(r"assert[^\n]*predecessor_account_id|"
+                         r"predecessor_account_id\(\)\s*==|assert_owner|only_owner|"
+                         r"require_owner|assert_self",
+                         window(i)):
+            f.append(finding("near-unchecked-predecessor",
+                             "Privileged function without predecessor/owner check",
+                             "high", "low", ln,
+                             "This admin-style method appears callable by any account; "
+                             "NEAR methods are public unless the contract checks the caller.",
+                             "pub fn set_fee(&mut self, fee: u128) {\n"
+                             "    assert_eq!(env::predecessor_account_id(), self.owner,\n"
+                             "               \"only owner\");\n    self.fee = fee;\n}", i))
+    if not has_predecessor and re.search(r"pub\s+fn\s+\w+\s*\(\s*&mut\s+self", src):
+        f.append(finding("near-no-predecessor-check",
+                         "No env::predecessor_account_id check anywhere",
+                         "medium", "medium", "",
+                         "State-changing methods exist but the caller is never checked; "
+                         "any account can call them.",
+                         "// Gate privileged methods:\n"
+                         "assert_eq!(env::predecessor_account_id(), self.owner, \"only owner\");"))
+    # payable / attached deposit handling
+    for i, ln in find_lines(src, r"#\[payable\]"):
+        if "attached_deposit" not in window(i, 0, 15):
+            f.append(finding("near-payable-no-deposit-check",
+                             "#[payable] method never reads env::attached_deposit",
+                             "medium", "medium", ln,
+                             "Callers can attach any deposit (including 0 or far too much) "
+                             "and the contract neither validates nor accounts for it; "
+                             "excess NEAR is silently kept.",
+                             "#[payable]\npub fn deposit(&mut self) {\n"
+                             "    let amount = env::attached_deposit();\n"
+                             "    assert!(amount >= MIN_DEPOSIT, \"deposit too small\");\n"
+                             "    // refund any excess above what you charge\n}", i))
+            break
+    for i, ln in find_lines(src, r"env::attached_deposit"):
+        if "#[payable]" not in window(i, 6, 0):
+            f.append(finding("near-deposit-not-payable",
+                             "Misalignment: attached_deposit read without #[payable]",
+                             "medium", "low", ln,
+                             "Without #[payable], NEAR rejects calls that attach a deposit, "
+                             "so this deposit logic can never receive funds as intended.",
+                             "#[payable]  // add above the method that reads attached_deposit", i))
+            break
+    for i, ln in find_lines(src, r"pub\s+fn\s+storage_deposit\s*\("):
+        if "attached_deposit" not in window(i, 3, 15):
+            f.append(finding("near-storage-deposit-unchecked",
+                             "storage_deposit without attached-deposit check (NEP-145)",
+                             "high", "medium", ln,
+                             "Registration without charging the storage deposit lets anyone "
+                             "bloat contract state at the contract's expense.",
+                             "#[payable]\npub fn storage_deposit(&mut self, account_id: Option<AccountId>) {\n"
+                             "    assert!(env::attached_deposit() >= env::storage_byte_cost() * BYTES,\n"
+                             "            \"insufficient storage deposit\");\n}", i))
+            break
+    # initializer re-run
+    for i, ln in find_lines(src, r"pub\s+fn\s+(new|init|initialize)\s*\("):
+        w = window(i, 3, 10)
+        if "#[init]" not in w and "state_exists" not in w:
+            f.append(finding("near-unprotected-init",
+                             "Initializer without #[init] / state-exists guard",
+                             "high", "low", ln,
+                             "If this can be called again after deployment, anyone may "
+                             "reset state and seize ownership.",
+                             "#[init]\npub fn new(owner: AccountId) -> Self {\n"
+                             "    assert!(!env::state_exists(), \"already initialized\");\n"
+                             "    Self { owner }\n}", i))
+            break
+    # promise callbacks must be #[private] and must inspect the result
+    for i, ln in find_lines(src, r"pub\s+fn\s+(\w*callback\w*|on_\w+)\s*\("):
+        if "#[private]" not in window(i, 3, 0):
+            f.append(finding("near-callback-not-private",
+                             "Promise callback without #[private]",
+                             "high", "medium", ln,
+                             "Anyone can call this callback directly with forged arguments, "
+                             "skipping the cross-contract call it was meant to follow.",
+                             "#[private]  // only the contract itself (predecessor == current)\n"
+                             "pub fn on_transfer(&mut self, #[callback_result] result: Result<U128, PromiseError>) {\n"
+                             "    // handle success AND failure; refund on failure\n}", i))
+            break
+    if re.search(r"\.then\s*\(|Promise::new", src) and not re.search(
+            r"promise_result|is_promise_success|callback_result", src):
+        f.append(finding("near-callback-result-unchecked",
+                         "Cross-contract promise without result handling",
+                         "medium", "low", "Promise::new(...)",
+                         "NEAR calls are async: if the promise fails and no callback "
+                         "checks the result, state and funds silently diverge.",
+                         "// Chain a #[private] callback and branch on the result:\n"
+                         "Promise::new(receiver).function_call(...)\n"
+                         "    .then(Self::ext(env::current_account_id()).on_done());"))
+    # NEAR transfer out without caller check nearby
+    for i, ln in find_lines(src, r"\.transfer\s*\("):
+        if "Promise" in window(i, 4, 0) and not re.search(
+                r"predecessor_account_id|assert_owner|only_owner", window(i, 8, 2)):
+            f.append(finding("near-transfer-unchecked",
+                             "NEAR transfer promise without visible caller check",
+                             "medium", "low", ln,
+                             "Sending contract funds out should be gated by who called "
+                             "and how much they are owed.",
+                             "// Verify predecessor + recorded balance before creating the transfer promise.", i))
+            break
+    # generic Rust hazards, same as Solana mode
+    for i, ln in find_lines(src, r"\b\w+\s*(\+=|-=|\*=)\s*[\w\.\(\)]+;"):
+        if "checked_" not in ln and "saturating_" not in ln and "wrapping_" not in ln:
+            f.append(finding("unchecked-arithmetic",
+                             "Unchecked arithmetic (overflow wraps in release builds)",
+                             "high", "medium", ln,
+                             "NEAR contracts build in release mode: overflow wraps silently "
+                             "instead of panicking.",
+                             "balance = balance.checked_add(amount).expect(\"overflow\");\n"
+                             "// or use near_sdk::json_types::U128 with checked math", i))
+            break
+    unwraps = find_lines(src, r"\.unwrap\(\)|\.expect\(|panic!\s*\(")
+    if unwraps:
+        i, ln = unwraps[0]
+        f.append(finding("unwrap-in-program",
+                         f"unwrap()/expect()/panic! in contract code ({len(unwraps)} occurrence(s))",
+                         "medium", "high", ln,
+                         "A panic aborts the call; on edge-case input it can brick methods "
+                         "and strand attached deposits.",
+                         "// Validate inputs and return early / refund instead of panicking "
+                         "where callers can trigger it.", i))
+    for i, ln in find_lines(src, r"\bunsafe\s*\{|transmute|from_raw_parts"):
+        f.append(finding("unsafe-rust", "unsafe block / transmute", "high", "high", ln,
+                         "Unsafe code bypasses Rust guarantees; classic source of memory bugs.",
+                         "// Prefer safe near-sdk types; document every unsafe invariant.", i))
+        break
+    if re.search(r"#\[near_bindgen\]", src) and not re.search(
+            r"BorshSerialize|BorshDeserialize|near_sdk::borsh", src):
+        f.append(finding("near-no-borsh",
+                         "Misalignment: #[near_bindgen] without Borsh derive visible",
+                         "info", "low", "#[near_bindgen]",
+                         "Contract state must serialize with Borsh; a missing derive "
+                         "usually means this snippet is incomplete or misconfigured.",
+                         "#[near_bindgen]\n#[derive(BorshDeserialize, BorshSerialize)]\npub struct Contract { /* ... */ }"))
+    todos = find_lines(src, r"TODO|FIXME|XXX|unimplemented!|todo!")
+    if todos:
+        i, ln = todos[0]
+        f.append(finding("todo-left",
+                         f"Misalignment: {len(todos)} TODO/FIXME/unimplemented marker(s)",
+                         "low", "high", ln,
+                         "Unfinished paths in deployed code are untested behavior.",
+                         "// Finish or remove before deploy; never ship todo!() in a contract.", i))
+    return summarize("near_source", f, {"lines": len(ls), "near_sdk": True})
+
+
+def near_query(request_type, account_id):
+    """One NEAR RPC query. Returns (result, error_message)."""
+    data = http_json(NEAR_RPC, {"jsonrpc": "2.0", "id": 1, "method": "query",
+                                "params": {"request_type": request_type,
+                                           "finality": "final",
+                                           "account_id": account_id}},
+                      timeout=30)
+    if isinstance(data, dict) and data.get("error"):
+        err = data["error"]
+        msg = err.get("message") or str(err) if isinstance(err, dict) else str(err)
+        cause = ""
+        if isinstance(err, dict):
+            cause = str((err.get("data") or {}).get("name") or err.get("name") or "")
+        return None, (cause + " " + msg).strip()
+    return (data or {}).get("result"), None
+
+
+def scan_near_address(account_id):
+    account_id = (account_id or "").strip().lower()
+    if not re.fullmatch(
+            r"[a-z0-9]+(?:[-_][a-z0-9]+)*(?:\.[a-z0-9]+(?:[-_][a-z0-9]+)*)*",
+            account_id) or not (2 <= len(account_id) <= 64):
+        raise ValueError("Invalid NEAR account id (e.g. wrap.near, "
+                         "alice.near, or a 64-char implicit account).")
+    meta = {"account_id": account_id, "network": "NEAR mainnet",
+            "source": "Wasm bytecode only on-chain; source is NOT published "
+                      "by the address — authority/key checks only. "
+                      "Paste Rust/near-sdk source for code checks."}
+    findings = []
+    try:
+        acct, err = near_query("view_account", account_id)
+    except Exception as e:
+        meta["rpc_error"] = str(e)[:200]
+        acct, err = None, str(e)
+    if not acct:
+        findings.append(finding(
+            "not-found", "Account not found on NEAR mainnet", "info", "high",
+            account_id,
+            "Wrong account id, wrong network (testnet vs mainnet), or the "
+            "account was deleted." + (f" RPC said: {err[:160]}" if err else ""),
+            "// Verify the account id on nearblocks.io."))
+        return summarize("near", findings, meta)
+    code_hash = acct.get("code_hash") or ""
+    has_code = bool(code_hash) and code_hash != NEAR_NO_CODE_HASH
+    try:
+        balance_near = int(acct.get("amount") or 0) / 10 ** 24
+        locked_near = int(acct.get("locked") or 0) / 10 ** 24
+    except (TypeError, ValueError):
+        balance_near = locked_near = 0.0
+    meta.update({"has_contract_code": has_code, "code_hash": code_hash or None,
+                 "balance_near": round(balance_near, 6),
+                 "locked_near": round(locked_near, 6),
+                 "storage_usage_bytes": acct.get("storage_usage")})
+    if has_code:
+        findings.append(finding(
+            "source-unavailable", "Contract code present, but source not available from address",
+            "medium", "high", f"code_hash: {code_hash}",
+            "NEAR stores compiled wasm, not Rust source, so logic bugs cannot be "
+            "checked from the address alone — only keys/authority below.",
+            "// Publish the repo + reproducible build (e.g. near-cli / cargo-near "
+            "verify) so the wasm hash can be matched to audited source.\n"
+            "// Paste the Rust/near-sdk source into this scanner for code checks."))
+        try:
+            code, _ = near_query("view_code", account_id)
+            if code:
+                wasm = base64.b64decode(code.get("code_base64") or "")
+                meta["wasm_bytes"] = len(wasm)
+                if code.get("hash") and code["hash"] != code_hash:
+                    findings.append(finding(
+                        "code-hash-mismatch",
+                        "Misalignment: view_code hash differs from account code_hash",
+                        "high", "medium",
+                        f"{code.get('hash')} != {code_hash}",
+                        "The deployed code does not match the account record; "
+                        "treat every other claim about this contract as unverified.",
+                        "// Re-check on nearblocks.io and ask the deployer to explain."))
+        except Exception as e:
+            meta["view_code_error"] = str(e)[:200]
+        if not acct.get("storage_usage"):
+            findings.append(finding(
+                "zero-storage", "Misalignment: contract code but zero storage usage",
+                "low", "low", "storage_usage: 0",
+                "A live contract normally holds some state; zero usage suggests it "
+                "was never initialized or state was wiped.",
+                "// Confirm the contract was initialized (call its init/new method once)."))
+    else:
+        findings.append(finding(
+            "not-contract", "Account has no contract code (plain account)",
+            "medium", "high", f"code_hash: {code_hash or 'none'}",
+            "This is a wallet/user account, not a deployed contract; there is no "
+            "contract logic to scan.",
+            "// Scan the contract account id instead (often a sub-account like "
+            "contract.example.near), or paste the Rust source."))
+    # access keys = who can act as this account
+    try:
+        key_list, _ = near_query("view_access_key_list", account_id)
+    except Exception as e:
+        meta["keys_error"] = str(e)[:200]
+        key_list = None
+    keys = (key_list or {}).get("keys") or []
+    full_access, fn_call, unlimited_fn = 0, 0, 0
+    for k in keys:
+        perm = ((k.get("access_key") or {}).get("permission"))
+        if perm == "FullAccess":
+            full_access += 1
+        elif isinstance(perm, dict) and "FunctionCall" in perm:
+            fn_call += 1
+            if (perm["FunctionCall"] or {}).get("allowance") is None:
+                unlimited_fn += 1
+    meta.update({"access_keys_total": len(keys),
+                 "full_access_keys": full_access,
+                 "function_call_keys": fn_call})
+    if has_code and full_access == 0:
+        findings.append(finding(
+            "near-locked-contract", "No full-access keys (contract is locked)",
+            "info", "high", "full-access keys: 0",
+            "Nobody can redeploy code or act as this account; the contract is "
+            "effectively immutable — bugs included.",
+            "// No action. Make sure the published source matches the wasm hash."))
+    elif has_code and full_access >= 1:
+        findings.append(finding(
+            "near-full-access-keys",
+            f"{full_access} full-access key(s) can redeploy this contract",
+            "high" if full_access > 2 else "medium", "high",
+            f"full-access keys: {full_access} of {len(keys)} total",
+            "A full-access key can deploy new code and drain the account; users "
+            "trust every holder of these keys, even if today's code is clean.",
+            "// Best: multisig / DAO-controlled account, fewest possible keys.\n"
+            "// Strongest (if no upgrades needed): delete all full-access keys to "
+            "lock the contract: near delete-key <account> <public-key>"))
+    elif not has_code and full_access > 2:
+        findings.append(finding(
+            "near-many-full-access-keys",
+            f"Plain account with {full_access} full-access keys",
+            "low", "high", f"full-access keys: {full_access}",
+            "Every full-access key fully controls this account and its funds; "
+            "extra keys are extra ways to lose it.",
+            "// Remove keys you do not recognize: near delete-key <account> <public-key>"))
+    if unlimited_fn:
+        findings.append(finding(
+            "near-unlimited-fn-keys",
+            f"{unlimited_fn} function-call key(s) with unlimited allowance",
+            "medium", "high", f"unlimited function-call keys: {unlimited_fn}",
+            "A leaked function-call key with no allowance cap can burn the "
+            "account balance on gas/fees for its allowed methods.",
+            "// Re-issue keys with a small allowance cap and narrow method names."))
+    if locked_near > 0:
+        findings.append(finding(
+            "near-locked-balance", f"{locked_near:g} NEAR locked (staking/storage lock)",
+            "info", "high", f"locked: {locked_near:g} NEAR",
+            "Locked balance is not freely spendable by the contract; make sure "
+            "accounting does not treat it as available funds.",
+            "// Keep locked vs available balance separate in contract accounting."))
+    return summarize("near", findings, meta)
+
+
+# --------------------------------------------------------------------- Sui
+# Public fullnode JSON-RPC was deprecated by Sui; GraphQL is the keyless
+# public endpoint that still answers.
+SUI_GRAPHQL = "https://graphql.mainnet.sui.io/graphql"
+SUI_OBJECT_QUERY = """
+query ($address: SuiAddress!) {
+  object(address: $address) {
+    address version digest
+    owner { __typename
+      ... on AddressOwner { address { address } }
+      ... on ConsensusAddressOwner { address { address } }
+      ... on ObjectOwner { address { address } }
+      ... on Shared { initialSharedVersion } }
+    asMovePackage { modules { nodes { name } } }
+    asMoveObject { contents { type { repr } json } }
+  }
+}"""
+
+
+def sui_object(address):
+    data = http_json(SUI_GRAPHQL, {"query": SUI_OBJECT_QUERY,
+                                   "variables": {"address": address}},
+                     timeout=30)
+    if isinstance(data, dict) and data.get("errors"):
+        raise ValueError(str(data["errors"][0].get("message"))[:200])
+    return ((data or {}).get("data") or {}).get("object")
+
+
+def scan_sui_address(address):
+    address = (address or "").strip()
+    if not re.fullmatch(r"0x[0-9a-fA-F]{1,64}", address):
+        raise ValueError("Invalid Sui address/object id (expected 0x + up to 64 hex chars).")
+    meta = {"address": address, "network": "Sui mainnet (GraphQL)",
+            "source": "Move source is NOT published by the address; "
+                      "type/owner/capability checks only. "
+                      "Paste Move source for code checks."}
+    findings = []
+    try:
+        obj = sui_object(address)
+    except Exception as e:
+        meta["rpc_error"] = str(e)[:200]
+        obj = None
+    if not obj:
+        findings.append(finding(
+            "not-found", "Object/package not found on Sui mainnet", "info", "high",
+            address,
+            "Wrong id, wrong network, or the object was deleted/wrapped.",
+            "// Verify the id on suiscan.xyz / suivision.xyz."))
+        return summarize("sui", findings, meta)
+    package = obj.get("asMovePackage")
+    move_obj = obj.get("asMoveObject") or {}
+    contents = move_obj.get("contents") or {}
+    obj_type = ((contents.get("type") or {}).get("repr")) or ""
+    fields = contents.get("json") or {}
+    owner = obj.get("owner") or {}
+    owner_kind = owner.get("__typename")
+    owner_addr = ((owner.get("address") or {}).get("address")
+                  if isinstance(owner.get("address"), dict) else None)
+    meta.update({"object_id": obj.get("address"), "type": obj_type or None,
+                 "version": obj.get("version"), "owner_kind": owner_kind,
+                 "owner": owner_addr})
+    if package:
+        modules = [n.get("name") for n in
+                   ((package.get("modules") or {}).get("nodes") or [])]
+        meta["modules"] = modules
+        findings.append(finding(
+            "sui-upgrade-cap-unknown",
+            "Package: UpgradeCap holder cannot be seen from the package id",
+            "medium", "high", f"package {address}",
+            "Sui packages are upgradeable by whoever holds the matching "
+            "0x2::package::UpgradeCap; that holder is not discoverable from the "
+            "package object alone, so upgrade trust is unverified here.",
+            "// Ask the team to publish the UpgradeCap object id and scan it here;\n"
+            "// best: cap in a multisig, or made immutable "
+            "(package::make_immutable)."))
+        findings.append(finding(
+            "source-unavailable", "Move source not available from address alone",
+            "medium", "high", ", ".join(m for m in modules[:8] if m),
+            "Only compiled bytecode is on-chain; logic bugs cannot be checked "
+            "from the package id.",
+            "// Publish the Move source + package id so users can verify, and "
+            "paste the source into this scanner for code checks."))
+    elif "package::UpgradeCap" in obj_type:
+        policy = fields.get("policy")
+        meta.update({"upgrade_for_package": fields.get("package"),
+                     "upgrade_policy": policy})
+        if isinstance(policy, int) and policy >= 192:
+            findings.append(finding(
+                "sui-immutable-cap", "UpgradeCap policy is dep-only (package immutable)",
+                "info", "medium", f"policy: {policy}",
+                "This cap can no longer upgrade the package; the code is fixed, "
+                "bugs included.",
+                "// No action. Publish source so the fixed code can be audited."))
+        else:
+            findings.append(finding(
+                "sui-upgrade-cap", "This object IS the UpgradeCap (can upgrade the package)",
+                "high", "high",
+                f"package: {fields.get('package')}  policy: {policy}",
+                "Whoever owns this cap can replace the package logic (within the "
+                "policy); users trust that owner completely.",
+                "// Hold the cap in a multisig, tighten policy to additive/dep-only,\n"
+                "// or make it immutable: package::make_immutable(cap)"))
+    elif "TreasuryCap" in obj_type:
+        findings.append(finding(
+            "sui-treasury-cap", "This object IS a TreasuryCap (unlimited mint authority)",
+            "high", "high", obj_type,
+            "The owner can mint/burn this coin without a supply cap unless the "
+            "module enforces one; a leaked cap means infinite inflation.",
+            "// Multisig the TreasuryCap, enforce a max supply in the mint "
+            "function, or burn/immobilize the cap if supply is final."))
+    elif re.search(r"::\w*Cap(<|$)", obj_type) or "AdminCap" in obj_type:
+        findings.append(finding(
+            "sui-admin-cap", "Capability object (admin authority)",
+            "medium", "high", obj_type,
+            "Holding this cap authorizes privileged functions; its owner is a "
+            "trust assumption for every user of the protocol.",
+            "// Multisig the cap; keep cap-gated functions minimal and documented."))
+    elif "::coin::Coin<" in obj_type:
+        findings.append(finding(
+            "sui-coin-object", "Plain Coin object (not a package/capability)",
+            "info", "high", obj_type,
+            "This is a balance object; there is no code to scan here.",
+            "// Scan the package id that defines this coin type instead."))
+    if owner_kind == "Shared":
+        sev = "critical" if re.search(r"Cap", obj_type) else "medium"
+        findings.append(finding(
+            "sui-shared-object", "Object is shared (anyone can pass it to a transaction)",
+            sev, "high", "owner: Shared",
+            "Shared objects can be referenced by anyone; every function using it "
+            "must do its own authorization — a capability must never be shared.",
+            "// Keep capabilities AddressOwned; gate shared-object functions "
+            "with a capability parameter: fun f(_: &AdminCap, shared: &mut Pool, ...)"))
+    elif owner_kind == "Immutable":
+        findings.append(finding(
+            "sui-immutable-object", "Object is immutable (frozen forever)",
+            "info", "high", "owner: Immutable",
+            "Nobody can mutate or delete this object; what you see is permanent.",
+            "// No action."))
+    return summarize("sui", findings, meta)
+
+
+def scan_move(src):
+    """Sui Move source checks (paste mode)."""
+    f = []
+    if not src or not src.strip():
+        return summarize("move", [finding(
+            "empty", "Empty source", "info", "high", "", "Nothing to scan.",
+            "Paste Sui Move source or scan a Sui package/object address.")])
+    ls = lines_of(src)
+
+    def window(i, before=2, after=14):
+        return "\n".join(ls[max(0, i - 1 - before):i + after])
+
+    fun_rx = re.compile(
+        r"(?:^|[;{])\s*(public(?:\s*\((?:entry|package|friend)\))?\s+)?(entry\s+)?"
+        r"fun\s+(\w+)\s*(?:<[^>]*>)?\s*\(([^)]*)\)")
+    for i, ln in enumerate(ls, 1):
+        m = fun_rx.search(ln)
+        if not m:
+            continue
+        public, entry, name, params = m.group(1), m.group(2), m.group(3), m.group(4)
+        is_public = bool(public) or bool(entry)
+        has_cap = bool(re.search(r"\b\w*Cap\b", params))
+        body = window(i)
+        if name == "init" and is_public:
+            f.append(finding("move-public-init", "init() is public/entry",
+                             "high", "medium", ln,
+                             "Module init should run once at publish; a public init "
+                             "can be called again to re-create caps/state.",
+                             "fun init(ctx: &mut TxContext) { /* private, runs once */ }", i))
+        if re.search(r"^(mint|create_coin|mint_coin)", name) and is_public and not has_cap:
+            f.append(finding("move-unguarded-mint",
+                             "Mint function without a capability parameter",
+                             "critical", "medium", ln,
+                             "Anyone may be able to mint unlimited coins and dilute "
+                             "holders to zero.",
+                             "public entry fun mint(cap: &mut TreasuryCap<T>, amount: u64,\n"
+                             "                      recipient: address, ctx: &mut TxContext) {\n"
+                             "    assert!(total_supply + amount <= MAX_SUPPLY, ESupplyCap);\n"
+                             "    transfer::public_transfer(coin::mint(cap, amount, ctx), recipient);\n}", i))
+        elif re.search(r"^(set_|update_|withdraw|pause|unpause|upgrade|admin_|"
+                       r"authorize_upgrade|set_owner)", name) and is_public and not has_cap:
+            f.append(finding("move-unguarded-admin",
+                             "Admin-style function without a capability parameter",
+                             "high", "low", ln,
+                             "This privileged function appears callable by anyone; "
+                             "Move authorization is by capability object, not by sender.",
+                             f"public entry fun {name}(_: &AdminCap, /* ... */) {{ /* ... */ }}", i))
+        if is_public and not has_cap and re.search(
+                r"transfer::(public_)?transfer\s*\(", body) and re.search(
+                r"coin|balance|Coin|Balance", params + body):
+            f.append(finding("move-public-entry-transfer",
+                             "Public entry transfers coins/balances without capability check",
+                             "high", "low", ln,
+                             "If the transferred value comes from shared/pool state, "
+                             "anyone may be able to withdraw it to themselves.",
+                             "// Require a capability, or prove the value is the caller's own:\n"
+                             "public entry fun withdraw(_: &AdminCap, pool: &mut Pool, "
+                             "amount: u64, ctx: &mut TxContext) { /* ... */ }", i))
+        if re.search(r":\s*&mut\s+\w+\s*\{?\s*$", ln) and is_public:
+            f.append(finding("move-mut-ref-leak",
+                             "Public function returns &mut to internal state",
+                             "high", "low", ln,
+                             "Callers can mutate internal state arbitrarily through "
+                             "the returned reference, bypassing every check.",
+                             "// Return a copy / read-only view, or make it public(package).", i))
+    # sharing / freezing a capability
+    for i, ln in find_lines(src, r"transfer::(share_object|public_share_object)\s*\("):
+        if re.search(r"cap", window(i, 2, 2), re.I):
+            f.append(finding("move-shared-cap", "Capability object is shared",
+                             "critical", "medium", ln,
+                             "A shared AdminCap/TreasuryCap can be passed by anyone, "
+                             "so the capability authorizes everybody.",
+                             "// transfer::transfer(cap, tx_context::sender(ctx));  "
+                             "// keep caps AddressOwned, ideally multisig", i))
+            break
+    # duplicable asset abilities
+    for i, ln in find_lines(src, r"struct\s+(\w*(?:Coin|Token|Asset|Share|Balance)\w*)\s+has\s+([^{]+)"):
+        if re.search(r"\bcopy\b", ln):
+            f.append(finding("move-copyable-asset",
+                             "Asset-like struct has `copy` ability (duplicable)",
+                             "critical", "medium", ln,
+                             "Copyable assets can be duplicated for free; value types "
+                             "must be linear (no copy, usually no drop).",
+                             "// struct Token has key, store { id: UID, value: u64 }  // no copy/drop", i))
+            break
+    for i, ln in find_lines(src, r"struct\s+\w*Cap\w*\s+has\s+([^{]+)"):
+        if re.search(r"\bstore\b", ln):
+            f.append(finding("move-cap-has-store",
+                             "Capability struct has `store` (freely transferable/wrappable)",
+                             "low", "medium", ln,
+                             "A store-able cap can be wrapped, listed, or transferred "
+                             "by generic code; key-only caps are tighter.",
+                             "// struct AdminCap has key { id: UID }  // drop `store` unless needed", i))
+            break
+    # unchecked coin/balance split
+    for i, ln in find_lines(src, r"(coin|balance)::(split|take)\s*\("):
+        if not re.search(r"assert!|value\s*\(", window(i, 2, 2)):
+            f.append(finding("move-unchecked-split",
+                             "coin/balance split without a visible amount check",
+                             "medium", "low", ln,
+                             "Splitting more than the available balance aborts the "
+                             "transaction; without an explicit check, callers get "
+                             "opaque failures and accounting can drift.",
+                             "assert!(amount <= coin::value(&coin), EInsufficientBalance);\n"
+                             "let part = coin::split(&mut coin, amount, ctx);", i))
+            break
+    # magic abort codes
+    magic = find_lines(src, r"abort\s+\d+\s*;|assert!\([^,]+,\s*\d+\s*\)")
+    if magic and not re.search(r"const\s+E\w+\s*:", src):
+        i, ln = magic[0]
+        f.append(finding("move-magic-abort-codes",
+                         "Misalignment: magic-number abort codes, no named error constants",
+                         "low", "high", ln,
+                         "Raw numbers make failures undebuggable for users and "
+                         "integrators; codes also collide as the module grows.",
+                         "const EInsufficientBalance: u64 = 1;\n"
+                         "assert!(amount <= balance, EInsufficientBalance);", i))
+    # sender-based auth / hardcoded address instead of capability
+    for i, ln in find_lines(src, r"tx_context::sender\s*\("):
+        if re.search(r"assert|==|@0x[0-9a-fA-F]{8,}", window(i, 1, 1)):
+            f.append(finding("move-sender-auth",
+                             "Authorization by sender address instead of capability",
+                             "medium", "medium", ln,
+                             "Sender checks hardcode one wallet, break with multisig/"
+                             "account abstraction, and are easy to get subtly wrong; "
+                             "Sui's model is capability objects.",
+                             "public entry fun admin_fn(_: &AdminCap, /* ... */) { /* ... */ }", i))
+            break
+    # weak randomness from epoch/clock
+    for i, ln in find_lines(src, r"timestamp_ms|tx_context::epoch|epoch_timestamp"):
+        if re.search(r"random|winner|lottery|%\s*\d|seed", window(i, 3, 3), re.I):
+            f.append(finding("move-weak-randomness",
+                             "Epoch/clock value used in randomness/selection logic",
+                             "high", "medium", ln,
+                             "Validators influence timestamps/epoch timing; outcomes "
+                             "become manipulable.",
+                             "// Use sui::random (Random object) for on-chain randomness.", i))
+            break
+    if re.search(r"public\s+(entry\s+)?fun\s+(mint|set_|update_|withdraw)", src) \
+            and not re.search(r"event::emit", src):
+        f.append(finding("move-no-events",
+                         "Misalignment: mint/admin functions but no events emitted",
+                         "info", "low", "",
+                         "Without events, indexers and users cannot audit supply or "
+                         "admin actions off-chain.",
+                         "event::emit(Minted { amount, recipient });"))
+    todos = find_lines(src, r"TODO|FIXME|XXX|unimplemented")
+    if todos:
+        i, ln = todos[0]
+        f.append(finding("todo-left",
+                         f"Misalignment: {len(todos)} TODO/FIXME marker(s)",
+                         "low", "high", ln,
+                         "Unfinished paths in published code are untested behavior; "
+                         "published Move packages are hard to change quietly.",
+                         "// Finish or remove before publish.", i))
+    return summarize("move", f, {"lines": len(ls)})
+
+
 # ------------------------------------------------------------------- server
 def handle_scan(payload):
     kind = payload.get("kind")
@@ -680,6 +1321,14 @@ def handle_scan(payload):
         return scan_solidity(payload.get("source") or "")
     if kind == "rust":
         return scan_rust(payload.get("source") or "")
+    if kind == "near":
+        return scan_near_address((payload.get("address") or "").strip())
+    if kind == "near_source":
+        return scan_near_source(payload.get("source") or "")
+    if kind == "sui":
+        return scan_sui_address((payload.get("address") or "").strip())
+    if kind == "move":
+        return scan_move(payload.get("source") or "")
     raise ValueError("Unknown scan kind.")
 
 

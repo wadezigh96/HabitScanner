@@ -17,12 +17,24 @@ python3 -m unittest discover -s tests -v
 2. **Solana address**: executable/loader check + upgrade authority parsing
    via public mainnet RPC. Rust source is usually not on-chain, so this is
    authority risk only — paste source for code checks.
-3. **Paste Solidity** / **Paste Rust-Anchor** source for pattern checks.
+3. **NEAR address** (account id, e.g. `wrap.near`): contract code hash,
+   full-access keys that can redeploy it, function-call key allowances,
+   locked balance, storage — via public mainnet RPC. Wasm source is not
+   on-chain, so this is authority risk only.
+4. **Sui address** (package/object id): object type, owner kind
+   (shared/immutable/address), UpgradeCap/TreasuryCap/AdminCap detection
+   via public mainnet GraphQL (Sui deprecated public JSON-RPC).
+   For a package, the UpgradeCap holder is not
+   visible from the package id and is flagged as unverified trust.
+5. **Paste Solidity** / **Paste Rust** (Anchor or near-sdk, auto-detected) /
+   **Paste Move** (Sui) source for pattern checks.
 
 ## MCP (Claude, Codex, Grok, ...)
 `mcp_server.py` is an MCP server (stdlib only, JSON-RPC 2.0) with tools
 `scan_evm_contract(address, chain)`, `scan_solana_program(address)`,
-`scan_solidity_source(source)`, `scan_rust_source(source)`. It works over
+`scan_solidity_source(source)`, `scan_rust_source(source)` (Anchor or
+near-sdk), `scan_near_contract(address)`, `scan_sui_package(address)`,
+`scan_move_source(source)`. It works over
 stdio locally, and remotely over Streamable HTTP at `POST /mcp` on the web
 app (https://habitscanner.onrender.com/mcp once deployed).
 
@@ -74,12 +86,25 @@ explain the fixes."* Verified handshake: `initialize`
   Anchor accounts without constraint/has_one/seeds, PDA bump issues,
   unchecked arithmetic, unwrap/expect, unsafe/transmute, unchecked CPI,
   close without authority; misalignment: TODO/unimplemented, missing declare_id.
+- Rust/near-sdk: signer-based auth (use predecessor), privileged methods
+  without predecessor/owner check, #[payable] without attached-deposit check,
+  deposit logic without #[payable], storage_deposit without deposit check,
+  unprotected initializer, promise callbacks without #[private] or result
+  handling, unchecked NEAR transfers, arithmetic/unwrap/unsafe;
+  misalignment: missing Borsh derive, TODOs.
+- Move/Sui: unguarded mint/admin functions without capability, public entry
+  transfers, shared capability, copyable assets, unchecked coin split,
+  sender-based auth, weak epoch/clock randomness, public init, &mut state
+  leaks; misalignment: magic abort codes, capability with `store`, missing
+  events, TODOs.
 
 ## Honest limits
 Pattern scanner, **not an audit**. Regex-level checks can false-positive and
 miss logic bugs. A clean score does not guarantee safety. Solana addresses
-reveal upgrade authority, not source. EVM contracts without verified source
-only get shallow bytecode checks.
+reveal upgrade authority, not source. NEAR addresses reveal code hash and
+access keys, not Rust source. Sui package ids do not reveal who holds the
+UpgradeCap. EVM contracts without verified source only get shallow bytecode
+checks.
 
 ## Support
 

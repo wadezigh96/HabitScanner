@@ -92,7 +92,8 @@ TOOLS = [
         "name": "scan_rust_source",
         "title": "Scan Rust/Anchor source code",
         "description": (
-            "Scan pasted Rust/Anchor (Solana) source for bug patterns (missing "
+            "Scan pasted Rust source — Anchor/Solana or near-sdk/NEAR "
+            "(auto-detected) — for bug patterns (missing "
             "signer/owner checks, UncheckedAccount, PDA bump issues, unchecked "
             "arithmetic, unwrap, unsafe, unchecked CPI, ...) and misaligned "
             "code (TODO/unimplemented, missing declare_id). Each finding: "
@@ -103,7 +104,74 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "source": {"type": "string",
-                           "description": "Rust or Anchor program source code."},
+                           "description": "Rust source: Anchor (Solana) or near-sdk (NEAR)."},
+            },
+            "required": ["source"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": True, "openWorldHint": False},
+    },
+    {
+        "name": "scan_near_contract",
+        "title": "Scan NEAR contract by account id",
+        "description": (
+            "Check a NEAR account/contract by account id (e.g. wrap.near) via "
+            "public mainnet RPC: contract code hash present, full-access keys "
+            "that can redeploy it, function-call key allowances, locked balance "
+            "and storage. Wasm source is not on-chain, so this is authority "
+            "risk only — use scan_rust_source with near-sdk source for code "
+            "checks. Pattern scanner, not an audit."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "address": {"type": "string",
+                            "description": "NEAR account id, e.g. wrap.near."},
+            },
+            "required": ["address"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": True, "openWorldHint": True},
+    },
+    {
+        "name": "scan_sui_package",
+        "title": "Scan Sui package/object by address",
+        "description": (
+            "Check a Sui package or object by id via public mainnet RPC: "
+            "object type, owner kind (shared/immutable/address), and whether "
+            "it is an UpgradeCap/TreasuryCap/AdminCap. For a package, the "
+            "UpgradeCap holder is not visible from the package id and is "
+            "flagged as unverified trust. Move source is not on-chain — use "
+            "scan_move_source for code checks. Pattern scanner, not an audit."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "address": {"type": "string",
+                            "description": "Sui package/object id, 0x + hex."},
+            },
+            "required": ["address"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": True, "openWorldHint": True},
+    },
+    {
+        "name": "scan_move_source",
+        "title": "Scan Sui Move source code",
+        "description": (
+            "Scan pasted Sui Move source for bug patterns (unguarded mint/"
+            "admin functions without capability, public entry transfers, "
+            "shared capability, copyable assets, unchecked coin split, "
+            "sender-based auth, weak randomness, public init) and misaligned "
+            "code (magic abort codes, cap with store, TODOs). Each finding: "
+            "severity, line, evidence, why, fix snippet; plus a 0-100 risk "
+            "score. Not an audit."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "source": {"type": "string",
+                           "description": "Sui Move module source code."},
             },
             "required": ["source"],
             "additionalProperties": False,
@@ -136,6 +204,12 @@ def call_tool(name, args):
         return scanner.scan_solidity(_require_str(args, "source"))
     if name == "scan_rust_source":
         return scanner.scan_rust(_require_str(args, "source"))
+    if name == "scan_near_contract":
+        return scanner.scan_near_address(_require_str(args, "address").strip())
+    if name == "scan_sui_package":
+        return scanner.scan_sui_address(_require_str(args, "address").strip())
+    if name == "scan_move_source":
+        return scanner.scan_move(_require_str(args, "source"))
     raise KeyError(name)
 
 
@@ -167,7 +241,7 @@ def handle_mcp(message):
             "serverInfo": SERVER_INFO,
             "instructions": (
                 "HabitScanner: paste-address contract bug scanner for "
-                "Solidity/EVM and Rust/Solana. Each finding has severity, "
+                "Solidity/EVM, Rust/Solana, NEAR and Sui/Move. Each finding has severity, "
                 "evidence and a fix snippet. Pattern scanner only — not an "
                 "audit; a clean score does not guarantee safety."),
         })

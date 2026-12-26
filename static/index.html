@@ -31,12 +31,15 @@ pre{background:#0a0f1c;border:1px solid var(--line);border-radius:10px;padding:1
 .err{color:#fca5a5}.meta{color:var(--mut);font-size:13px;word-break:break-all}
 </style></head><body><div class="wrap">
 <h1>🛡️ Contract Bug Scanner</h1>
-<p class="sub">Paste a contract address — get bugs, misaligned code, and a fix for each finding.</p>
+<p class="sub">Paste a contract address — Solidity/EVM, Rust/Solana, NEAR, Sui/Move — get bugs, misaligned code, and a fix for each finding.</p>
 <div class="tabs">
  <button data-k="evm" class="on">EVM address<br><small>Solidity chains</small></button>
  <button data-k="solana">Solana address<br><small>Rust programs</small></button>
+ <button data-k="near">NEAR address<br><small>account id</small></button>
+ <button data-k="sui">Sui address<br><small>package / object</small></button>
  <button data-k="solidity">Paste Solidity</button>
- <button data-k="rust">Paste Rust / Anchor</button>
+ <button data-k="rust">Paste Rust<br><small>Anchor / near-sdk</small></button>
+ <button data-k="move">Paste Move<br><small>Sui</small></button>
 </div>
 <div id="addrBox">
  <select id="chain">
@@ -57,10 +60,16 @@ const $=id=>document.getElementById(id);
 document.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>{
  document.querySelectorAll('.tabs button').forEach(x=>x.classList.remove('on'));
  b.classList.add('on');kind=b.dataset.k;
- const paste=(kind==='solidity'||kind==='rust');
+ const paste=(kind==='solidity'||kind==='rust'||kind==='move');
  $('source').hidden=!paste;$('addrBox').hidden=paste;
  $('chain').style.display=(kind==='evm')?'':'none';
- $('address').placeholder=(kind==='solana')?'Solana program address (base58)':'0x… contract address';
+ $('address').placeholder=(kind==='solana')?'Solana program address (base58)'
+   :(kind==='near')?'NEAR account id, e.g. wrap.near'
+   :(kind==='sui')?'Sui package / object id, 0x…'
+   :'0x… contract address';
+ $('source').placeholder=(kind==='move')?'Paste Sui Move source here…'
+   :(kind==='rust')?'Paste Rust source (Anchor or near-sdk) here…'
+   :'Paste Solidity source here…';
 });
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 $('scan').onclick=async()=>{
