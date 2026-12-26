@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Contract Bug Scanner</title>
+<style>
+:root{--bg:#0b1220;--card:#131c2e;--line:#24314d;--tx:#e8eefc;--mut:#93a4c4;--acc:#38bdf8}
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,sans-serif;background:var(--bg);color:var(--tx)}
+.wrap{max-width:760px;margin:0 auto;padding:16px}
+h1{font-size:24px;margin:8px 0 4px}.sub{color:var(--mut);font-size:14px;margin-bottom:16px}
+.tabs{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:12px}
+button{font:inherit;border:1px solid var(--line);background:var(--card);color:var(--tx);
+ border-radius:12px;padding:12px;min-height:48px;cursor:pointer}
+button.on{border-color:var(--acc);color:var(--acc)}
+input,select,textarea{width:100%;font:inherit;background:var(--card);color:var(--tx);
+ border:1px solid var(--line);border-radius:12px;padding:12px;margin-bottom:10px}
+textarea{min-height:180px;font-family:ui-monospace,monospace;font-size:13px}
+#scan{background:var(--acc);color:#04263a;font-weight:700;border:0;width:100%}
+.score{display:flex;gap:14px;align-items:center;background:var(--card);border:1px solid var(--line);
+ border-radius:16px;padding:16px;margin:16px 0}
+.big{font-size:44px;font-weight:800}.grade{font-size:20px;color:var(--acc)}
+.f{background:var(--card);border:1px solid var(--line);border-left:6px solid var(--mut);
+ border-radius:12px;padding:14px;margin-bottom:10px}
+.f.critical{border-left-color:#ef4444}.f.high{border-left-color:#f97316}
+.f.medium{border-left-color:#eab308}.f.low{border-left-color:#38bdf8}.f.info{border-left-color:#64748b}
+.tag{display:inline-block;font-size:11px;font-weight:700;text-transform:uppercase;
+ border:1px solid var(--line);border-radius:99px;padding:2px 8px;margin-right:6px}
+pre{background:#0a0f1c;border:1px solid var(--line);border-radius:10px;padding:10px;
+ overflow:auto;font-size:12px;white-space:pre-wrap}
+.ev{color:var(--mut);font-family:ui-monospace,monospace;font-size:12px;word-break:break-all}
+.disc{color:var(--mut);font-size:13px;border:1px dashed var(--line);border-radius:12px;padding:12px;margin-top:16px}
+.err{color:#fca5a5}.meta{color:var(--mut);font-size:13px;word-break:break-all}
+</style></head><body><div class="wrap">
+<h1>🛡️ Contract Bug Scanner</h1>
+<p class="sub">Paste a contract address — get bugs, misaligned code, and a fix for each finding.</p>
+<div class="tabs">
+ <button data-k="evm" class="on">EVM address<br><small>Solidity chains</small></button>
+ <button data-k="solana">Solana address<br><small>Rust programs</small></button>
+ <button data-k="solidity">Paste Solidity</button>
+ <button data-k="rust">Paste Rust / Anchor</button>
+</div>
+<div id="addrBox">
+ <select id="chain">
+  <option value="ethereum">Ethereum</option><option value="base">Base</option>
+  <option value="arbitrum">Arbitrum</option><option value="optimism">Optimism</option>
+  <option value="polygon">Polygon</option><option value="bsc">BNB Chain</option>
+ </select>
+ <input id="address" placeholder="0x… contract address" autocomplete="off" spellcheck="false">
+</div>
+<textarea id="source" placeholder="Paste source code here…" hidden></textarea>
+<button id="scan">Scan</button>
+<div id="out"></div>
+<p class="disc">⚠️ Pattern scanner only — <b>not an audit</b>. It flags known risky patterns;
+a clean result does <b>not</b> guarantee a contract is safe. Get a professional audit before holding real funds.</p>
+</div><script>
+let kind='evm';
+const $=id=>document.getElementById(id);
+document.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>{
+ document.querySelectorAll('.tabs button').forEach(x=>x.classList.remove('on'));
+ b.classList.add('on');kind=b.dataset.k;
+ const paste=(kind==='solidity'||kind==='rust');
+ $('source').hidden=!paste;$('addrBox').hidden=paste;
+ $('chain').style.display=(kind==='evm')?'':'none';
+ $('address').placeholder=(kind==='solana')?'Solana program address (base58)':'0x… contract address';
+});
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+$('scan').onclick=async()=>{
+ $('out').innerHTML='<p class="meta">Scanning…</p>';$('scan').disabled=true;
+ const payload={kind,chain:$('chain').value,address:$('address').value.trim(),source:$('source').value};
+ try{
+  const r=await fetch('/api/scan',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+  const d=await r.json();
+  if(!r.ok)throw new Error(d.error||'scan failed');
+  let h=`<div class="score"><div class="big">${d.score}</div><div>
+    <div class="grade">Grade ${esc(d.grade)} / 100</div>
+    <div class="meta">${Object.entries(d.counts).map(([k,v])=>`${v} ${k}`).join(' · ')||'no findings'}</div>
+    <div class="meta">${Object.entries(d.meta||{}).map(([k,v])=>`${esc(k)}: ${esc(v)}`).join('<br>')}</div>
+   </div></div>`;
+  if(!d.findings.length)h+='<p>No known risky patterns found. Still not a guarantee of safety.</p>';
+  for(const f of d.findings){
+   h+=`<div class="f ${esc(f.severity)}"><span class="tag">${esc(f.severity)}</span>
+    <span class="tag">confidence ${esc(f.confidence)}</span>${f.line?`<span class="tag">line ${f.line}</span>`:''}
+    <h3>${esc(f.title)}</h3>
+    ${f.evidence?`<p class="ev">${esc(f.evidence)}</p>`:''}
+    <p>${esc(f.why)}</p><b>Fix / remediation</b><pre>${esc(f.fix)}</pre></div>`;
+  }
+  $('out').innerHTML=h;
+ }catch(e){$('out').innerHTML=`<p class="err">${esc(e.message)}</p>`}
+ $('scan').disabled=false;
+};
+</script></body></html>
