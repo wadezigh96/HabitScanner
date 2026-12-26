@@ -1,7 +1,8 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Contract Bug Scanner</title>
+<title>HabitScanner — Contract Bug Scanner</title>
+<meta name="description" content="Paste a contract address (Solidity/EVM, Rust/Solana, NEAR, Sui/Move, Zcash) and get bugs, misaligned code, and a fix for each finding. Early stage, pattern scanner, not an audit.">
 <style>
 :root{--bg:#0b1220;--card:#131c2e;--line:#24314d;--tx:#e8eefc;--mut:#93a4c4;--acc:#38bdf8}
 *{box-sizing:border-box}body{margin:0;font-family:system-ui,sans-serif;background:var(--bg);color:var(--tx)}
@@ -30,7 +31,7 @@ pre{background:#0a0f1c;border:1px solid var(--line);border-radius:10px;padding:1
 .disc{color:var(--mut);font-size:13px;border:1px dashed var(--line);border-radius:12px;padding:12px;margin-top:16px}
 .err{color:#fca5a5}.meta{color:var(--mut);font-size:13px;word-break:break-all}
 </style></head><body><div class="wrap">
-<h1>🛡️ Contract Bug Scanner</h1>
+<h1>🛡️ HabitScanner</h1>
 <p class="sub">Paste a contract address — Solidity/EVM (incl. X Layer), Rust/Solana, NEAR, Sui/Move, Zcash — get bugs, misaligned code, and a fix for each finding.</p>
 <div class="tabs">
  <button data-k="evm" class="on">EVM address<br><small>Solidity chains</small></button>
@@ -56,7 +57,8 @@ pre{background:#0a0f1c;border:1px solid var(--line);border-radius:10px;padding:1
 <div id="out"></div>
 <p class="disc">⚠️ Pattern scanner only — <b>not an audit</b>. It flags known risky patterns;
 a clean result does <b>not</b> guarantee a contract is safe. Get a professional audit before holding real funds.</p>
-<p class="disc">HabitScanner is still in its early stage. If you would like to support its long-term development, donations are welcome here:<br><code>0x82061dbe1cd647d046f1a9d0da4afdfc73494f34</code></p><p class="disc"><a href="mailto:xyzkames@gmail.com?subject=HabitScanner%20feedback" style="display:inline-block;padding:10px 18px;border:1px solid var(--line);border-radius:8px;color:var(--acc);text-decoration:none">✉️ Send feedback</a></p></div><script>
+<p class="disc">HabitScanner is still in its early stage. If you would like to support its long-term development, donations are welcome here:<br><code id="donateAddr">0x82061dbe1cd647d046f1a9d0da4afdfc73494f34</code>
+<button id="copyDonate" type="button" style="min-height:36px;padding:6px 12px;margin-left:8px">Copy</button></p><p class="disc"><a aria-label="Send feedback by email" href="mailto:xyzkames@gmail.com?subject=HabitScanner%20feedback" style="display:inline-block;padding:10px 18px;border:1px solid var(--line);border-radius:8px;color:var(--acc);text-decoration:none">✉️ Send feedback</a></p></div><script>
 let kind='evm';
 const $=id=>document.getElementById(id);
 document.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>{
@@ -75,11 +77,17 @@ document.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>{
    :'Paste Solidity source here…';
 });
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+$('copyDonate').onclick=async()=>{try{await navigator.clipboard.writeText($('donateAddr').textContent);$('copyDonate').textContent='Copied ✓'}catch(e){$('copyDonate').textContent='Copy failed'}};
+$('address').addEventListener('keydown',e=>{if(e.key==='Enter')$('scan').click()});
 $('scan').onclick=async()=>{
- $('out').innerHTML='<p class="meta">Scanning…</p>';$('scan').disabled=true;
+ const paste=(kind==='solidity'||kind==='rust'||kind==='move');
+ if(paste?!$('source').value.trim():!$('address').value.trim()){
+  $('out').innerHTML='<p class="err">Paste '+(paste?'source code':'an address')+' first.</p>';return}
+ $('out').innerHTML='<p class="meta">Scanning… (address scans can take up to a minute)</p>';$('scan').disabled=true;
  const payload={kind,chain:$('chain').value,address:$('address').value.trim(),source:$('source').value};
  try{
-  const r=await fetch('/api/scan',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+  const ctl=new AbortController();setTimeout(()=>ctl.abort(),90000);
+  const r=await fetch('/api/scan',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload),signal:ctl.signal});
   const d=await r.json();
   if(!r.ok)throw new Error(d.error||'scan failed');
   let h=`<div class="score"><div class="big">${d.score??'—'}</div><div>
@@ -96,7 +104,7 @@ $('scan').onclick=async()=>{
     <p>${esc(f.why)}</p><b>Fix / remediation</b><pre>${esc(f.fix)}</pre></div>`;
   }
   $('out').innerHTML=h;
- }catch(e){$('out').innerHTML=`<p class="err">${esc(e.message)}</p>`}
+ }catch(e){$('out').innerHTML=`<p class="err">${esc(e.name==='AbortError'?'Scan timed out — upstream is slow, please retry.':e.message)}</p>`}
  $('scan').disabled=false;
 };
 </script></body></html>

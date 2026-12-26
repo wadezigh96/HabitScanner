@@ -46,6 +46,15 @@ TOOLS = [
             "required": ["address"],
             "additionalProperties": False,
         },
+        "outputSchema": {"type": "object", "properties": {
+            "kind": {"type": "string"},
+            "score": {"type": ["integer", "null"]},
+            "grade": {"type": "string"},
+            "counts": {"type": "object"},
+            "findings": {"type": "array", "items": {"type": "object"}},
+            "meta": {"type": "object"},
+            "disclaimer": {"type": "string"}},
+            "required": ["kind", "score", "grade", "counts", "findings"]},
         "annotations": {"readOnlyHint": True, "openWorldHint": True},
     },
     {
@@ -66,6 +75,15 @@ TOOLS = [
             "required": ["address"],
             "additionalProperties": False,
         },
+        "outputSchema": {"type": "object", "properties": {
+            "kind": {"type": "string"},
+            "score": {"type": ["integer", "null"]},
+            "grade": {"type": "string"},
+            "counts": {"type": "object"},
+            "findings": {"type": "array", "items": {"type": "object"}},
+            "meta": {"type": "object"},
+            "disclaimer": {"type": "string"}},
+            "required": ["kind", "score", "grade", "counts", "findings"]},
         "annotations": {"readOnlyHint": True, "openWorldHint": True},
     },
     {
@@ -86,6 +104,15 @@ TOOLS = [
             "required": ["source"],
             "additionalProperties": False,
         },
+        "outputSchema": {"type": "object", "properties": {
+            "kind": {"type": "string"},
+            "score": {"type": ["integer", "null"]},
+            "grade": {"type": "string"},
+            "counts": {"type": "object"},
+            "findings": {"type": "array", "items": {"type": "object"}},
+            "meta": {"type": "object"},
+            "disclaimer": {"type": "string"}},
+            "required": ["kind", "score", "grade", "counts", "findings"]},
         "annotations": {"readOnlyHint": True, "openWorldHint": False},
     },
     {
@@ -109,6 +136,15 @@ TOOLS = [
             "required": ["source"],
             "additionalProperties": False,
         },
+        "outputSchema": {"type": "object", "properties": {
+            "kind": {"type": "string"},
+            "score": {"type": ["integer", "null"]},
+            "grade": {"type": "string"},
+            "counts": {"type": "object"},
+            "findings": {"type": "array", "items": {"type": "object"}},
+            "meta": {"type": "object"},
+            "disclaimer": {"type": "string"}},
+            "required": ["kind", "score", "grade", "counts", "findings"]},
         "annotations": {"readOnlyHint": True, "openWorldHint": False},
     },
     {
@@ -131,6 +167,15 @@ TOOLS = [
             "required": ["address"],
             "additionalProperties": False,
         },
+        "outputSchema": {"type": "object", "properties": {
+            "kind": {"type": "string"},
+            "score": {"type": ["integer", "null"]},
+            "grade": {"type": "string"},
+            "counts": {"type": "object"},
+            "findings": {"type": "array", "items": {"type": "object"}},
+            "meta": {"type": "object"},
+            "disclaimer": {"type": "string"}},
+            "required": ["kind", "score", "grade", "counts", "findings"]},
         "annotations": {"readOnlyHint": True, "openWorldHint": True},
     },
     {
@@ -153,6 +198,15 @@ TOOLS = [
             "required": ["address"],
             "additionalProperties": False,
         },
+        "outputSchema": {"type": "object", "properties": {
+            "kind": {"type": "string"},
+            "score": {"type": ["integer", "null"]},
+            "grade": {"type": "string"},
+            "counts": {"type": "object"},
+            "findings": {"type": "array", "items": {"type": "object"}},
+            "meta": {"type": "object"},
+            "disclaimer": {"type": "string"}},
+            "required": ["kind", "score", "grade", "counts", "findings"]},
         "annotations": {"readOnlyHint": True, "openWorldHint": True},
     },
     {
@@ -176,6 +230,15 @@ TOOLS = [
             "required": ["source"],
             "additionalProperties": False,
         },
+        "outputSchema": {"type": "object", "properties": {
+            "kind": {"type": "string"},
+            "score": {"type": ["integer", "null"]},
+            "grade": {"type": "string"},
+            "counts": {"type": "object"},
+            "findings": {"type": "array", "items": {"type": "object"}},
+            "meta": {"type": "object"},
+            "disclaimer": {"type": "string"}},
+            "required": ["kind", "score", "grade", "counts", "findings"]},
         "annotations": {"readOnlyHint": True, "openWorldHint": False},
     },
     {
@@ -199,6 +262,15 @@ TOOLS = [
             "required": ["address"],
             "additionalProperties": False,
         },
+        "outputSchema": {"type": "object", "properties": {
+            "kind": {"type": "string"},
+            "score": {"type": ["integer", "null"]},
+            "grade": {"type": "string"},
+            "counts": {"type": "object"},
+            "findings": {"type": "array", "items": {"type": "object"}},
+            "meta": {"type": "object"},
+            "disclaimer": {"type": "string"}},
+            "required": ["kind", "score", "grade", "counts", "findings"]},
         "annotations": {"readOnlyHint": True, "openWorldHint": True},
     },
 ]
@@ -215,13 +287,27 @@ def _require_str(args, key):
     return value
 
 
+_TOOL_ARGS = {
+    "scan_evm_contract": {"address", "chain"},
+    "scan_solana_program": {"address"}, "scan_near_contract": {"address"},
+    "scan_sui_package": {"address"}, "scan_zcash_address": {"address"},
+    "scan_solidity_source": {"source"}, "scan_rust_source": {"source"},
+    "scan_move_source": {"source"},
+}
+
+
 def call_tool(name, args):
     """Run one tool; returns the scanner result dict. Raises ValueError."""
+    if not isinstance(name, str) or name not in _TOOL_ARGS:
+        raise KeyError(name if isinstance(name, str) else "invalid")
     if not isinstance(args, dict):
         raise ValueError("Tool arguments must be a JSON object.")
+    extra = set(args) - _TOOL_ARGS[name]
+    if extra:
+        raise ValueError(f"Unknown argument(s): {', '.join(sorted(extra))}")
     if name == "scan_evm_contract":
         chain = args.get("chain", "ethereum")
-        if chain not in scanner.CHAINS:
+        if not isinstance(chain, str) or chain not in scanner.CHAINS:
             raise ValueError(f"Unsupported chain: {chain}. "
                              f"Supported: {', '.join(CHAINS)}")
         return scanner.scan_evm_address(chain, _require_str(args, "address").strip())

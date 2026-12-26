@@ -88,14 +88,15 @@ explain the fixes."* Verified handshake: `initialize`
 ## Checks (each: severity, confidence, evidence line, why, fix snippet)
 - Solidity: reentrancy/no guard, unchecked call & ERC20 returns, tx.origin,
   delegatecall, selfdestruct, unguarded/uncapped mint, unguarded setters,
-  upgradeable proxy (EIP-1967 implementation is scanned too), unprotected
+  upgradeable proxy (EIP-1967 and beacon-proxy implementations are scanned too), unprotected
   initialize, timestamp/blockhash randomness, pre-0.8 overflow, floating
   pragma, missing zero-address check, approve race, inline assembly,
   unchecked ecrecover, encodePacked hash collisions, spot-price oracle reads,
   blacklist/owner-token-rescue centralization; misalignment: unused
   imports/vars, missing visibility, pragma-vs-feature mismatch, redundant
-  SafeMath, deprecated syntax. Comments and interface declarations do not
-  trigger findings; bytecode opcode checks skip PUSH data.
+  SafeMath, deprecated syntax. Comments, string literals and interface declarations do not
+  trigger findings; multi-line function headers are checked; a
+  reentrancy guard only covers the function it is attached to; bytecode opcode checks skip PUSH data.
 - Rust/Anchor: missing signer check, UncheckedAccount, missing owner check,
   Anchor accounts without constraint/has_one/seeds, PDA bump issues,
   unchecked arithmetic, unwrap/expect, unsafe/transmute, unchecked CPI,
@@ -120,13 +121,19 @@ explain the fixes."* Verified handshake: `initialize`
 
 ## Service limits (public deployment)
 Unauthenticated by design (it only reads public chain data), so abuse is
-bounded instead: per-IP rate limit (30 scans/min, `HABIT_RATE_PER_MIN`),
+bounded instead: per-client-IP rate limit (30 scans/min,
+`HABIT_RATE_PER_MIN`; client IP from `X-Forwarded-For` behind the Render
+proxy, 429s carry `Retry-After`), MCP `Origin` must match the host
+(DNS-rebinding guard),
 max concurrent scans (8, `HABIT_MAX_CONCURRENT_SCANS`), 1 MB request body,
 400k-char pasted source, 8 MB upstream responses, https-only upstream calls
 with same-host redirects only, 2-minute cache for address scans, and
 security headers (CSP, nosniff, frame-deny) on the web UI. Addresses that
 are not found, or scans where the upstream API did not answer, return
-**no score** rather than a misleading grade.
+**no score** rather than a misleading grade. If an authority check itself
+fails (NEAR access keys, Solana programdata), the result says
+"authority unverified" — never "locked"/"immutable". MCP tools declare an
+`outputSchema` and reject unknown arguments.
 
 ## Honest limits
 Pattern scanner, **not an audit**. Regex-level checks can false-positive and
@@ -137,6 +144,10 @@ UpgradeCap. EVM contracts without verified source only get shallow bytecode
 checks. Zcash shielded (zs/u1) balances and history are encrypted and
 cannot be inspected from an address; transparent-address checks are
 hygiene only, since Zcash has no general smart contracts.
+
+## Feedback
+
+Use the **Send feedback** button on the website, or email xyzkames@gmail.com.
 
 ## Support
 

@@ -76,8 +76,9 @@ def summarize(kind, findings, meta=None):
 def strip_comments(src):
     """Blank // and /* */ comments, preserving line numbers and strings.
 
-    Pattern checks must not fire on commented-out code. String literals are
-    kept (some checks look for key material assigned to a string)."""
+    Pattern checks must not fire on commented-out code or on text inside
+    string literals ("tx.origin" in a message is not code). Key-material
+    checks that need string contents run on the original source first."""
     out, i, n = [], 0, len(src)
     state = None  # None | '"' | "'" | 'line' | 'block'
     while i < n:
@@ -87,15 +88,16 @@ def strip_comments(src):
                 state = "line"; out.append("  "); i += 2; continue
             if c == "/" and nxt == "*":
                 state = "block"; out.append("  "); i += 2; continue
-            if c in "\"'":
+            if c == '"' or (c == "'" and re.match(r"'(\\.|[^'\\])'", src[i:i + 4])):
                 state = c
             out.append(c); i += 1
         elif state in "\"'":
-            out.append(c)
             if c == "\\" and nxt:
-                out.append(nxt); i += 2; continue
+                out.append("  "); i += 2; continue
             if c == state or c == "\n":
-                state = None
+                state = None; out.append(c)
+            else:
+                out.append(" ")
             i += 1
         elif state == "line":
             if c == "\n":
@@ -159,7 +161,6 @@ def scan_solidity(src):
             "Paste Solidity source or scan a verified contract address.")])
 
     src = strip_comments(src)
-    has_guard = bool(re.search(r"nonReentrant|ReentrancyGuard", src))
     pragma = re.search(r"pragma\s+solidity\s+([^;]+);", src)
 
     # --- pragma / version misalignment
@@ -199,7 +200,11 @@ def scan_solidity(src):
         # token.transfer(to, amount) is ERC20, not an ETH transfer (1 arg).
         if re.search(r"\.transfer\s*\([^)]*,", ln):
             continue
-        if not has_guard:
+        # Guard must be on THIS function (modifier in its header, possibly
+        # multi-line) — ReentrancyGuard inherited by another contract in
+        # the same file does not protect this call.
+        header = "\n".join(lines_of(src)[max(0, i - 7):i])
+        if "nonReentrant" not in header:
             f.append(finding("reentrancy-risk",
                              "External call / value transfer without reentrancy guard",
                              "high", "medium", ln,
@@ -266,16 +271,21 @@ def scan_solidity(src):
                              "A compromised owner key can inflate supply without limit.",
                              "// Add an immutable MAX_SUPPLY cap checked inside mint().", i))
 
-    # --- sensitive setters without access control
-    for i, ln in find_lines(src, r"function\s+(set\w+|update\w+|change\w+|withdraw\w*|pause|unpause|upgrade\w*)\s*\([^)]*\)\s*(external|public)"):
-        if ln.rstrip().endswith(";"):
-            continue  # interface declaration
-        window = "\n".join(lines_of(src)[i - 1:i + 8])
+    # --- sensitive setters without access control (header may span lines)
+    for m in re.finditer(
+            r"function\s+(set\w+|update\w+|change\w+|withdraw\w*|pause|unpause|"
+            r"upgrade\w*)\s*\([^)]*\)\s*(external|public)([^{;]*)([{;])",
+            src, re.S):
+        i = src[:m.start()].count("\n") + 1
+        ln = " ".join(m.group(0).split())[:200]
+        if m.group(4) == ";":
+            continue  # interface declaration, not an implementation
+        if re.search(r"\b(view|pure)\b", m.group(3)):
+            continue
+        window = "\n".join(lines_of(src)[i - 1:i + 10]) + m.group(3)
         if re.search(r"balances?\[msg\.sender\]|deposits?\[msg\.sender\]", window):
             continue  # user withdrawing their own recorded balance
         if not re.search(r"onlyOwner|onlyRole|onlyAdmin|onlyProxyAdmin|ifAdmin|_checkRole|require\s*\(\s*msg\.sender|msg\.sender\s*==|initializer|reinitializer", window):
-            if re.search(r"view|pure", ln):
-                continue
             f.append(finding("unguarded-setter",
                              "Sensitive function without visible access control",
                              "high", "low", ln,
@@ -754,7 +764,7 @@ def scan_evm_address(chain, address):
         code = (rpc.get("result") or "0x").lower()
     except Exception as e:
         code = "0x"
-        meta["rpc_error"] = str(e)[:200]
+        meta["rpc_error"] = "upstream unavailable"
     if code in ("0x", "0x0", ""):
         if meta.get("rpc_error"):
             findings.append(finding(
@@ -812,6 +822,7 @@ def _bytecode_opcodes(code_hex):
 
 # EIP-1967 implementation slot
 _IMPL_SLOT = "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc"
+_BEACON_SLOT = "0xa3f0ad74e5423aebfd80d3ef4346578335a9a72aeaee59ff6cb3582b35133d50"
 
 
 def _scan_proxy_implementation(chain, address, result):
@@ -827,6 +838,25 @@ def _scan_proxy_implementation(chain, address, result):
     if not re.fullmatch(r"0x[0-9a-f]{64}", slot):
         return
     impl = "0x" + slot[-40:]
+    if impl == "0x" + "0" * 40:
+        # Beacon proxy: implementation lives behind beacon.implementation()
+        try:
+            rpc = http_json(CHAINS[chain]["rpc"], {
+                "jsonrpc": "2.0", "id": 1, "method": "eth_getStorageAt",
+                "params": [address, _BEACON_SLOT, "latest"]})
+            bslot = (rpc.get("result") or "").lower()
+            beacon = "0x" + bslot[-40:] if re.fullmatch(
+                r"0x[0-9a-f]{64}", bslot) else None
+            if beacon and beacon != "0x" + "0" * 40:
+                rpc = http_json(CHAINS[chain]["rpc"], {
+                    "jsonrpc": "2.0", "id": 1, "method": "eth_call",
+                    "params": [{"to": beacon, "data": "0x5c60da1b"}, "latest"]})
+                res = (rpc.get("result") or "").lower()
+                if re.fullmatch(r"0x[0-9a-f]{64}", res):
+                    impl = "0x" + res[-40:]
+                    result["meta"]["proxy_beacon"] = beacon
+        except Exception:
+            pass
     if impl == "0x" + "0" * 40 or impl.lower() == address.lower():
         return
     result["meta"]["proxy_implementation"] = impl
@@ -899,7 +929,7 @@ def scan_solana_address(address):
     try:
         acct = solana_account(address)
     except Exception as e:
-        meta["rpc_error"] = str(e)[:200]
+        meta["rpc_error"] = "upstream unavailable"
         acct = None
     if not acct:
         findings.append(finding(
@@ -932,9 +962,18 @@ def scan_solana_address(address):
                 # ProgramData: u32 disc (3) + u64 slot + u8 option + 32B authority
                 if len(pdata) >= 45 and pdata[12] == 1:
                     authority = b58encode(pdata[13:45])
-        except Exception as e:
-            meta["parse_error"] = str(e)[:200]
-        if authority:
+        except Exception:
+            meta["parse_error"] = "programdata account could not be parsed"
+        if meta.get("parse_error"):
+            findings.append(finding(
+                "authority-unverified",
+                "Upgrade authority could NOT be verified (parse/RPC failure)",
+                "medium", "high", "programdata parse failed",
+                "The upgrade-authority account could not be read, so this "
+                "program must NOT be treated as immutable.",
+                "// Retry, and check the upgrade authority on "
+                "explorer.solana.com before trusting this program."))
+        elif authority:
             meta["upgrade_authority"] = authority
             findings.append(finding(
                 "upgradeable-program", "Program is upgradeable (authority exists)",
@@ -1176,7 +1215,7 @@ def scan_near_address(account_id):
     try:
         acct, err = near_query("view_account", account_id)
     except Exception as e:
-        meta["rpc_error"] = str(e)[:200]
+        meta["rpc_error"] = "upstream unavailable"
         acct, err = None, str(e)
     if not acct:
         if meta.get("rpc_error"):
@@ -1229,7 +1268,7 @@ def scan_near_address(account_id):
                         "treat every other claim about this contract as unverified.",
                         "// Re-check on nearblocks.io and ask the deployer to explain."))
         except Exception as e:
-            meta["view_code_error"] = str(e)[:200]
+            meta["view_code_error"] = "upstream unavailable"
         if not acct.get("storage_usage"):
             findings.append(finding(
                 "zero-storage", "Misalignment: contract code but zero storage usage",
@@ -1246,11 +1285,14 @@ def scan_near_address(account_id):
             "// Scan the contract account id instead (often a sub-account like "
             "contract.example.near), or paste the Rust source."))
     # access keys = who can act as this account
+    keys_unverified = False
     try:
-        key_list, _ = near_query("view_access_key_list", account_id)
-    except Exception as e:
-        meta["keys_error"] = str(e)[:200]
-        key_list = None
+        key_list, keys_err = near_query("view_access_key_list", account_id)
+        if key_list is None:
+            keys_unverified = True
+    except Exception:
+        meta["keys_error"] = "access-key query failed"
+        key_list, keys_unverified = None, True
     keys = (key_list or {}).get("keys") or []
     full_access, fn_call, unlimited_fn = 0, 0, 0
     for k in keys:
@@ -1264,7 +1306,15 @@ def scan_near_address(account_id):
     meta.update({"access_keys_total": len(keys),
                  "full_access_keys": full_access,
                  "function_call_keys": fn_call})
-    if has_code and full_access == 0:
+    if has_code and keys_unverified:
+        findings.append(finding(
+            "authority-unverified",
+            "Access keys could NOT be verified (RPC failure)",
+            "medium", "high", "view_access_key_list failed",
+            "Who can redeploy this contract is unknown right now; it must "
+            "NOT be treated as locked/immutable.",
+            "// Retry in a few minutes; verify keys on nearblocks.io."))
+    elif has_code and full_access == 0:
         findings.append(finding(
             "near-locked-contract", "No full-access keys (contract is locked)",
             "info", "high", "full-access keys: 0",
@@ -1348,7 +1398,7 @@ def scan_sui_address(address):
     try:
         obj = sui_object(address)
     except Exception as e:
-        meta["rpc_error"] = str(e)[:200]
+        meta["rpc_error"] = "upstream unavailable"
         obj = None
     if not obj:
         if meta.get("rpc_error"):
@@ -1473,11 +1523,10 @@ def scan_move(src):
 
     fun_rx = re.compile(
         r"(?:^|[;{])\s*(public(?:\s*\((?:entry|package|friend)\))?\s+)?(entry\s+)?"
-        r"fun\s+(\w+)\s*(?:<[^>]*>)?\s*\(([^)]*)\)")
-    for i, ln in enumerate(ls, 1):
-        m = fun_rx.search(ln)
-        if not m:
-            continue
+        r"fun\s+(\w+)\s*(?:<[^>]*>)?\s*\(([^)]*)\)", re.S | re.M)
+    for m in fun_rx.finditer(src):
+        i = src[:m.start()].count("\n") + 1
+        ln = " ".join(m.group(0).split())[:200]
         public, entry, name, params = m.group(1), m.group(2), m.group(3), m.group(4)
         is_public = bool(public) or bool(entry)
         has_cap = bool(re.search(r"\b\w*Cap\b", params))
@@ -2124,7 +2173,22 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
-    def _send(self, code, body, ctype="application/json"):
+    def _client_ip(self):
+        # Behind the Render proxy every socket peer is the proxy, so a
+        # socket-IP limit would be one global bucket for all visitors.
+        # Render sets X-Forwarded-For; take its first valid IP. (Direct,
+        # unproxied deployments should strip that header at their edge.)
+        xff = self.headers.get("X-Forwarded-For", "")
+        for part in xff.split(","):
+            part = part.strip()
+            try:
+                ipaddress.ip_address(part)
+                return part
+            except ValueError:
+                continue
+        return self.client_address[0]
+
+    def _send(self, code, body, ctype="application/json", extra_headers=None):
         raw = body if isinstance(body, bytes) else body.encode()
         self.send_response(code)
         self.send_header("Content-Type", ctype)
@@ -2133,6 +2197,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Cache-Control", "no-store")
+        for k, v in (extra_headers or {}).items():
+            self.send_header(k, v)
         if ctype.startswith("text/html"):
             self.send_header(
                 "Content-Security-Policy",
@@ -2171,9 +2237,19 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(404, json.dumps({"error": "not found"}))
         # Each scan fans out to public APIs: bound per-IP rate + concurrency
         # so this free service cannot be used as an amplification/DoS relay.
-        if _rate_limited(self.client_address[0]):
+        if _rate_limited(self._client_ip()):
             return self._send(429, json.dumps(
-                {"error": "Rate limit: too many scans, retry in a minute."}))
+                {"error": "Rate limit: too many scans, retry in a minute."}),
+                extra_headers={"Retry-After": "60"})
+        if self._path == "/mcp":
+            # DNS-rebinding guard (MCP Streamable HTTP): a browser Origin
+            # must match our own Host; non-browser clients send no Origin.
+            origin = self.headers.get("Origin")
+            if origin:
+                ohost = urllib.parse.urlparse(origin).netloc
+                if ohost != self.headers.get("Host", ""):
+                    return self._send(403, json.dumps(
+                        {"error": "Origin not allowed."}))
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:
