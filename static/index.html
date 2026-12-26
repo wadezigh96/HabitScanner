@@ -31,14 +31,15 @@ pre{background:#0a0f1c;border:1px solid var(--line);border-radius:10px;padding:1
 .err{color:#fca5a5}.meta{color:var(--mut);font-size:13px;word-break:break-all}
 </style></head><body><div class="wrap">
 <h1>🛡️ Contract Bug Scanner</h1>
-<p class="sub">Paste a contract address — Solidity/EVM, Rust/Solana, NEAR, Sui/Move — get bugs, misaligned code, and a fix for each finding.</p>
+<p class="sub">Paste a contract address — Solidity/EVM (incl. X Layer), Rust/Solana, NEAR, Sui/Move, Zcash — get bugs, misaligned code, and a fix for each finding.</p>
 <div class="tabs">
  <button data-k="evm" class="on">EVM address<br><small>Solidity chains</small></button>
  <button data-k="solana">Solana address<br><small>Rust programs</small></button>
  <button data-k="near">NEAR address<br><small>account id</small></button>
  <button data-k="sui">Sui address<br><small>package / object</small></button>
  <button data-k="solidity">Paste Solidity</button>
- <button data-k="rust">Paste Rust<br><small>Anchor / near-sdk</small></button>
+ <button data-k="rust">Paste Rust<br><small>Anchor / near-sdk / Zcash</small></button>
+ <button data-k="zcash">Zcash address<br><small>t1/t3 · zs/u1 shielded</small></button>
  <button data-k="move">Paste Move<br><small>Sui</small></button>
 </div>
 <div id="addrBox">
@@ -46,6 +47,7 @@ pre{background:#0a0f1c;border:1px solid var(--line);border-radius:10px;padding:1
   <option value="ethereum">Ethereum</option><option value="base">Base</option>
   <option value="arbitrum">Arbitrum</option><option value="optimism">Optimism</option>
   <option value="polygon">Polygon</option><option value="bsc">BNB Chain</option>
+  <option value="xlayer">X Layer</option>
  </select>
  <input id="address" placeholder="0x… contract address" autocomplete="off" spellcheck="false">
 </div>
@@ -66,6 +68,7 @@ document.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>{
  $('address').placeholder=(kind==='solana')?'Solana program address (base58)'
    :(kind==='near')?'NEAR account id, e.g. wrap.near'
    :(kind==='sui')?'Sui package / object id, 0x…'
+   :(kind==='zcash')?'Zcash address t1/t3/tex1/zs/u1 — never paste a key'
    :'0x… contract address';
  $('source').placeholder=(kind==='move')?'Paste Sui Move source here…'
    :(kind==='rust')?'Paste Rust source (Anchor or near-sdk) here…'

@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Contract Bug Scanner — pattern-based scanner for Solidity/EVM, Rust/Solana,
-NEAR (Rust/near-sdk) and Sui (Move).
+"""Contract Bug Scanner — pattern-based scanner for Solidity/EVM (incl.
+X Layer), Rust/Solana, NEAR (Rust/near-sdk), Sui (Move) and Zcash
+(transparent-address hygiene + Rust/Zcash source).
 
 Python standard library only. This is NOT an audit: it flags known risky
 patterns and code misalignment, each with remediation guidance. A clean
 result does not guarantee a contract is safe.
 """
 import base64
+import hashlib
 import json
 import os
 import re
@@ -317,6 +319,11 @@ def scan_rust(src):
             "Paste Rust/Anchor source or scan a Solana program address.")])
     is_anchor = bool(re.search(r"anchor_lang|#\[program\]|derive\(Accounts\)", src))
     if not is_anchor and re.search(
+            r"zcash_primitives|zcash_client_backend|zcash_proofs|librustzcash|"
+            r"zip32|sapling_crypto|orchard::|zebra_chain|zcash_address|"
+            r"UnifiedAddress|SaplingIvk|DiversifiableFullViewingKey", src):
+        return scan_zcash_source(src)
+    if not is_anchor and re.search(
             r"near_sdk|#\[near_bindgen\]|env::predecessor_account_id|"
             r"near_contract_standards", src):
         return scan_near_source(src)
@@ -467,6 +474,12 @@ CHAINS = {
                 "blockscout": "https://polygon.blockscout.com"},
     "bsc": {"id": 56, "rpc": "https://bsc-dataseed.binance.org",
             "blockscout": "https://bsc.blockscout.com"},
+    # X Layer (OKX L2): Sourcify supports chain 196 (verified live);
+    # explorer is OKLink, no public Blockscout instance, so verified
+    # source comes from Sourcify or falls back to bytecode checks.
+    "xlayer": {"id": 196, "rpc": "https://rpc.xlayer.tech",
+               "blockscout": None,
+               "explorer": "https://www.oklink.com/xlayer"},
 }
 
 
@@ -493,7 +506,9 @@ def fetch_evm_source(chain, address):
     except Exception:
         pass
     try:
-        base = CHAINS[chain]["blockscout"]
+        base = CHAINS[chain].get("blockscout")
+        if not base:
+            return None, None
         data = http_json(f"{base}/api/v2/smart-contracts/{address}")
         src = data.get("source_code") or ""
         extra = data.get("additional_sources") or []
@@ -509,9 +524,17 @@ def fetch_evm_source(chain, address):
 def scan_evm_address(chain, address):
     if chain not in CHAINS:
         raise ValueError(f"Unsupported chain: {chain}")
-    if not re.fullmatch(r"0x[0-9a-fA-F]{40}", address or ""):
-        raise ValueError("Invalid EVM address (expected 0x + 40 hex chars).")
-    meta = {"chain": chain, "address": address}
+    address = (address or "").strip()
+    # X Layer tools also write addresses as XKO + 40 hex (same bytes).
+    if chain == "xlayer" and re.fullmatch(r"[Xx][Kk][Oo][0-9a-fA-F]{40}", address):
+        address = "0x" + address[3:]
+    if not re.fullmatch(r"0x[0-9a-fA-F]{40}", address):
+        raise ValueError("Invalid EVM address (expected 0x + 40 hex chars"
+                         + (", or XKO + 40 hex on X Layer" if chain == "xlayer" else "")
+                         + ").")
+    meta = {"chain": chain, "chain_id": CHAINS[chain]["id"], "address": address}
+    if CHAINS[chain].get("explorer"):
+        meta["explorer"] = CHAINS[chain]["explorer"]
     src, origin = fetch_evm_source(chain, address)
     if src:
         meta["source"] = origin
@@ -1309,6 +1332,390 @@ def scan_move(src):
     return summarize("move", f, {"lines": len(ls)})
 
 
+# ------------------------------------------------------------------ Zcash
+# Zcash has no general smart contracts: an address scan is transparent-
+# address hygiene (privacy/reuse/key risk), never code audit. Shielded
+# balances/history are encrypted on-chain and CANNOT be inspected from
+# the address — and viewing/spending keys must never be pasted anywhere.
+ZECBLOCK_API = "https://api.zecblock.com/v1"
+BLOCKCHAIR_API = "https://api.blockchair.com/zcash"
+ZEC_T1_PREFIX = b"\x1c\xb8"   # transparent P2PKH
+ZEC_T3_PREFIX = b"\x1c\xbd"   # transparent P2SH (multisig/script)
+
+
+def _b58check_encode(payload):
+    chk = hashlib.sha256(hashlib.sha256(payload).digest()).digest()[:4]
+    return b58encode(payload + chk)
+
+
+def _zec_transparent_kind(address):
+    """Return 'p2pkh'/'p2sh' for a checksum-valid t1/t3 address, else None."""
+    try:
+        raw = b58decode(address)
+    except ValueError:
+        return None
+    if len(raw) != 26:
+        return None
+    payload, chk = raw[:22], raw[22:]
+    want = hashlib.sha256(hashlib.sha256(payload).digest()).digest()[:4]
+    if chk != want:
+        return None
+    if payload[:2] == ZEC_T1_PREFIX:
+        return "p2pkh"
+    if payload[:2] == ZEC_T3_PREFIX:
+        return "p2sh"
+    return None
+
+
+_BECH32_CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+
+
+def _bech32_decode(addr):
+    """Minimal BIP-173 bech32 decode. Returns (hrp, data_bytes) or None."""
+    addr = addr.lower()
+    pos = addr.rfind("1")
+    if pos < 1 or len(addr) - pos - 1 < 6:
+        return None
+    hrp, data_part = addr[:pos], addr[pos + 1:]
+    try:
+        values = [_BECH32_CHARSET.index(c) for c in data_part]
+    except ValueError:
+        return None
+    # polymod checksum (bech32 constant 1)
+    chk = 1
+    expanded = [ord(c) >> 5 for c in hrp] + [0] + [ord(c) & 31 for c in hrp]
+    gen = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3]
+    for v in expanded + values:
+        top = chk >> 25
+        chk = ((chk & 0x1ffffff) << 5) ^ v
+        for i in range(5):
+            if (top >> i) & 1:
+                chk ^= gen[i]
+    if chk != 1:
+        return None
+    # 5-bit groups (minus 6 checksum chars) -> bytes
+    acc = bits = 0
+    out = bytearray()
+    for v in values[:-6]:
+        acc = (acc << 5) | v
+        bits += 5
+        while bits >= 8:
+            bits -= 8
+            out.append((acc >> bits) & 0xff)
+    return hrp, bytes(out)
+
+
+def _zec_tex_to_t1(address):
+    """ZIP-320 tex1 (transparent-only) -> equivalent t1 address, or None."""
+    decoded = _bech32_decode(address)
+    if not decoded:
+        return None
+    hrp, data = decoded
+    if hrp != "tex" or len(data) != 20:
+        return None
+    return _b58check_encode(ZEC_T1_PREFIX + data)
+
+
+def _zec_fetch(address):
+    """Transparent address stats. Returns (stats_dict, origin) or (None, err).
+
+    Primary: ZecBlock public API (keyless). Fallback: Blockchair
+    (keyless but aggressively rate-limited). Amounts in zatoshis.
+    """
+    errors = []
+    try:
+        data = http_json(f"{ZECBLOCK_API}/addresses/{address}", timeout=30)
+        d = (data or {}).get("data") or {}
+        if d:
+            return {"balance_zat": int(d.get("balanceZat") or d.get("balance") or 0),
+                    "received_zat": int(d.get("totalReceivedZat") or 0),
+                    "sent_zat": int(d.get("totalSentZat") or 0),
+                    "tx_count": int(d.get("txCount") or 0)}, "ZecBlock API"
+        errors.append("ZecBlock: empty response")
+    except Exception as e:
+        errors.append(f"ZecBlock: {e}")
+    try:
+        data = http_json(f"{BLOCKCHAIR_API}/dashboards/address/{address}",
+                         timeout=30)
+        d = (((data or {}).get("data") or {}).get(address) or {}).get("address") or {}
+        if d:
+            return {"balance_zat": int(d.get("balance") or 0),
+                    "received_zat": int(d.get("received") or 0),
+                    "sent_zat": int(d.get("spent") or 0),
+                    "tx_count": int(d.get("transaction_count") or 0)}, "Blockchair API"
+        errors.append("Blockchair: empty response")
+    except Exception as e:
+        errors.append(f"Blockchair: {e}")
+    return None, "; ".join(errors)[:300]
+
+
+def scan_zcash_address(address):
+    address = (address or "").strip()
+    low = address.lower()
+    # Never accept key material — reject before anything else.
+    if low.startswith(("uview", "zxviews", "zviewsapling", "secret-extended-key",
+                       "secret-spending-key")) or "viewing key" in low:
+        raise ValueError("That looks like a Zcash viewing/spending key. "
+                         "NEVER paste keys into a website — anyone with a "
+                         "viewing key can see your full private history. "
+                         "Paste only a public address (t1/t3/tex1/zs/u1).")
+    meta = {"address": address, "network": "Zcash mainnet",
+            "source": "Zcash has no general smart contracts; this checks "
+                      "transparent-address hygiene only, not code."}
+    # Shielded / unified: encrypted on-chain, cannot inspect.
+    shielded = None
+    if re.fullmatch(r"zs1[0-9a-z]{70,80}", low):
+        shielded = "Sapling shielded (zs)"
+    elif re.fullmatch(r"zc[0-9a-zA-Z]{90,100}", address):
+        shielded = "Sprout shielded (zc, legacy)"
+    elif re.fullmatch(r"(u1|ua1)[0-9a-z]{40,}", low):
+        shielded = "Unified Address (u1)"
+    if shielded:
+        meta["address_type"] = shielded
+        return summarize("zcash", [finding(
+            "zec-shielded-uninspectable",
+            "Shielded address: balance/history cannot be inspected publicly",
+            "medium", "high", shielded,
+            "Shielded amounts and addresses are encrypted on-chain; no "
+            "explorer or scanner can read this balance or history from the "
+            "address alone. That is the privacy working as designed — and "
+            "it also means nobody can verify funds here for you.",
+            "// To audit your OWN funds, use your wallet or your own node.\n"
+            "// NEVER paste a viewing/spending key into any website.\n"
+            "// For proof to a third party, use a payment disclosure / "
+            "transaction id from your wallet instead.")], meta)
+    # Transparent-only tex1 maps to a t1 address.
+    kind = _zec_transparent_kind(address)
+    lookup = address
+    if kind is None and low.startswith("tex1"):
+        t1 = _zec_tex_to_t1(low)
+        if t1:
+            kind, lookup = "p2pkh", t1
+            meta.update({"address_type": "transparent-only (tex1, ZIP-320)",
+                         "equivalent_t1": t1})
+    if kind is None:
+        raise ValueError("Invalid Zcash address (expected t1/t3 transparent, "
+                         "tex1 transparent-only, zs shielded, or u1 unified; "
+                         "checksum must be valid). Never paste keys.")
+    meta.setdefault("address_type",
+                    "transparent P2PKH (t1, single key)" if kind == "p2pkh"
+                    else "transparent P2SH (t3, multisig/script)")
+    stats, origin = _zec_fetch(lookup)
+    findings = [finding(
+        "zec-no-contracts", "No contract code to scan on Zcash",
+        "info", "high", meta["address_type"],
+        "Zcash addresses hold funds, not deployable smart-contract code; "
+        "below is address hygiene (privacy, reuse, key risk), not a code audit.",
+        "// For code review, paste Rust/Zcash source into this scanner.")]
+    if stats is None:
+        meta["api_error"] = origin
+        findings.append(finding(
+            "zec-api-unavailable",
+            "Address is valid, but explorer APIs did not answer",
+            "medium", "high", origin,
+            "Balance/history could not be verified right now (public APIs "
+            "rate-limit); the checksum-valid address itself is well-formed.",
+            "// Retry in a few minutes, or check the address on zecblock.com."))
+        return summarize("zcash", findings, meta)
+    meta["data_source"] = origin
+    balance_zec = stats["balance_zat"] / 1e8
+    meta.update({"balance_zec": round(balance_zec, 8),
+                 "total_received_zec": round(stats["received_zat"] / 1e8, 8),
+                 "total_sent_zec": round(stats["sent_zat"] / 1e8, 8),
+                 "tx_count": stats["tx_count"]})
+    if stats["tx_count"] == 0:
+        findings.append(finding(
+            "zec-no-history", "Valid address with no on-chain history",
+            "info", "high", "tx_count: 0",
+            "This address has never received funds; double-check it is the "
+            "address you meant before sending anything to it.",
+            "// Compare the full address character by character with your wallet."))
+        return summarize("zcash", findings, meta)
+    findings.append(finding(
+        "zec-transparent-privacy",
+        "Transparent address: balance and history are fully public",
+        "medium" if balance_zec > 0 else "low", "high",
+        f"balance: {balance_zec:g} ZEC, txs: {stats['tx_count']}",
+        "Anyone can see this address's balance, amounts and counterparties "
+        "forever, and link them to you if the address is ever tied to your "
+        "identity. Transparent Zcash has Bitcoin-level privacy.",
+        "// Shield funds to a Sapling/Orchard (zs/u1) address in your wallet,\n"
+        "// and avoid reusing transparent addresses."))
+    if stats["tx_count"] >= 50:
+        findings.append(finding(
+            "zec-address-reuse",
+            f"Heavy address reuse ({stats['tx_count']} transactions)",
+            "medium", "high", f"tx_count: {stats['tx_count']}",
+            "Reusing one transparent address links all its payments together "
+            "for any observer or chain-analysis firm.",
+            "// Use a fresh address per payment, or move activity to shielded "
+            "addresses."))
+    if kind == "p2sh":
+        findings.append(finding(
+            "zec-p2sh-script", "P2SH address (multisig/script): signers not visible",
+            "low", "high", "t3 P2SH",
+            "The m-of-n threshold and signer keys live in the redeem script, "
+            "which the address alone does not reveal; a 1-of-1 script looks "
+            "identical to a real multisig from outside.",
+            "// Verify the redeem script and threshold with all co-signers "
+            "before funding; test a small spend first."))
+    elif balance_zec >= 10:
+        findings.append(finding(
+            "zec-single-key-balance",
+            f"Large balance ({balance_zec:g} ZEC) behind a single transparent key",
+            "medium", "medium", f"balance: {balance_zec:g} ZEC",
+            "One leaked/lost key controls everything at this address, and "
+            "the public balance advertises the target.",
+            "// Split across shielded addresses and/or a t3 multisig; keep "
+            "the spending key offline (hardware wallet)."))
+    return summarize("zcash", findings, meta)
+
+
+def scan_zcash_source(src):
+    """Rust/Zcash (librustzcash/zebra) source checks; reuses generic Rust
+    hazard patterns plus Zcash-specific notes."""
+    f = []
+    if not src or not src.strip():
+        return summarize("zcash_source", [finding(
+            "empty", "Empty source", "info", "high", "", "Nothing to scan.",
+            "Paste Rust/Zcash source or scan a transparent address.")])
+    ls = lines_of(src)
+
+    def window(i, before=2, after=6):
+        return "\n".join(ls[max(0, i - 1 - before):i + after])
+
+    # key material in code/logs — worst first
+    for i, ln in find_lines(
+            src, r"secret-extended-key|uview1|zxviews|spending_key\s*=\s*\"|"
+                 r"seed_phrase\s*=\s*\"|mnemonic\s*=\s*\""):
+        f.append(finding("zec-key-in-code",
+                         "Viewing/spending key or seed material in source",
+                         "critical", "medium", ln,
+                         "A viewing key reveals the full private history; a "
+                         "spending key/seed spends the funds. Either in code "
+                         "or logs is a total compromise.",
+                         "// Load keys from the wallet/keystore at runtime; "
+                         "rotate any key that ever touched source or logs.", i))
+        break
+    for i, ln in find_lines(src, r"(println!|eprintln!|log::|tracing::|dbg!)"):
+        if re.search(r"spending|viewing|seed|mnemonic|secret|ivk|fvk", ln, re.I):
+            f.append(finding("zec-key-logged", "Key material passed to a log/print",
+                             "critical", "medium", ln,
+                             "Logs get shipped, pasted and archived; a logged "
+                             "viewing/spending key compromises the wallet.",
+                             "// Never log keys — log only txids/heights.", i))
+            break
+    # transparent-only flows where shielding was expected
+    if re.search(r"transparent|taddr|TransparentAddress", src, re.I) and not re.search(
+            r"sapling|orchard|shield|UnifiedAddress", src, re.I):
+        f.append(finding("zec-transparent-only",
+                         "Transparent-only Zcash flow (no shielded pool used)",
+                         "medium", "low", "",
+                         "Transparent amounts/addresses are public forever; if "
+                         "users expect Zcash privacy, this silently gives them "
+                         "Bitcoin-level privacy.",
+                         "// Prefer Unified Addresses with Orchard/Sapling "
+                         "receivers; warn users explicitly on transparent sends."))
+    # memo handling
+    for i, ln in find_lines(src, r"\.memo|MemoBytes|memo_bytes"):
+        if re.search(r"unwrap|expect", window(i, 0, 2)):
+            f.append(finding("zec-memo-unwrap",
+                             "Memo parsing with unwrap/expect",
+                             "medium", "medium", ln,
+                             "Memos are arbitrary 512 bytes from strangers; "
+                             "non-UTF8 or empty memos will panic this path.",
+                             "let text = memo.map(|m| String::from_utf8_lossy(&m));"
+                             "  // handle invalid UTF-8, cap length", i))
+            break
+    if re.search(r"memo", src, re.I) and not re.search(r"512|MEMO.*(LEN|SIZE)|truncate", src):
+        f.append(finding("zec-memo-length",
+                         "Memo used without a visible 512-byte length check",
+                         "low", "low", "memo",
+                         "Shielded memos are capped at 512 bytes; longer input "
+                         "fails at proving/broadcast time, after user confirmation.",
+                         "// Reject or truncate memos over 512 bytes up front, "
+                         "and warn that memos are visible to the recipient."))
+    # amount arithmetic in zatoshis
+    for i, ln in find_lines(src, r"\b(amount|balance|value|fee)\w*\s*(\+=|-=|\*=)\s*"):
+        if "checked_" not in ln and "saturating_" not in ln:
+            f.append(finding("unchecked-arithmetic",
+                             "Unchecked amount arithmetic (zatoshis)",
+                             "high", "medium", ln,
+                             "Zatoshi amounts overflow-wrap in release builds; "
+                             "a wrapped balance/fee creates or destroys value "
+                             "in your accounting.",
+                             "balance = balance.checked_add(amount)"
+                             ".ok_or(Error::Overflow)?;\n"
+                             "// or use zcash_primitives Amount (i64, range-checked)", i))
+            break
+    for i, ln in find_lines(src, r"Amount::from_(u64|i64)|\.to_u64\(\)\s*as\s|as\s+u64\b.*amount|amount.*as\s+i64"):
+        if "unwrap" in window(i, 0, 1) or " as " in ln:
+            f.append(finding("zec-amount-cast",
+                             "Amount conversion via unwrap/cast",
+                             "medium", "low", ln,
+                             "Zcash amounts are range-limited (max supply); "
+                             "unchecked casts/unwraps panic or truncate on "
+                             "out-of-range values from the network.",
+                             "let amt = Amount::from_u64(v).map_err(|_| Error::Amount)?;", i))
+            break
+    # weak randomness for keys
+    for i, ln in find_lines(src, r"thread_rng|StdRng|SmallRng|rand::random"):
+        if re.search(r"key|seed|spending|diversifier|esk|rcm", window(i, 3, 3), re.I):
+            f.append(finding("zec-weak-rng",
+                             "Non-cryptographic RNG near key generation",
+                             "high", "medium", ln,
+                             "Keys/diversifiers from a predictable RNG are "
+                             "guessable; funds can be stolen without any bug in "
+                             "the cryptography itself.",
+                             "use rand_core::OsRng;  // CSPRNG for all key material", i))
+            break
+    # 0-conf acceptance
+    for i, ln in find_lines(src, r"confirmations?\s*(==|>=?)\s*0|0[- ]conf|mempool.*(accept|credit|deposit)"):
+        f.append(finding("zec-zero-conf", "Zero-confirmation acceptance",
+                         "high", "medium", ln,
+                         "Unconfirmed Zcash transactions can be replaced/reorged; "
+                         "crediting deposits at 0-conf invites double-spends.",
+                         "// Wait for confirmations (commonly 10+ for deposits; "
+                         "more for large amounts).", i))
+        break
+    # network mismatch misalignment
+    if re.search(r"MainNetwork", src) and re.search(r"TestNetwork|testnet", src, re.I):
+        f.append(finding("zec-network-mismatch",
+                         "Misalignment: mainnet and testnet types both present",
+                         "low", "low", "MainNetwork + TestNetwork",
+                         "Mixing networks causes wrong-network addresses/txs "
+                         "that look valid but can never confirm.",
+                         "// Parameterize once (generic over Network) and assert "
+                         "the address network matches the connected chain."))
+    # generic Rust hazards
+    unwraps = find_lines(src, r"\.unwrap\(\)|\.expect\(")
+    if unwraps:
+        i, ln = unwraps[0]
+        f.append(finding("unwrap-in-program",
+                         f"unwrap()/expect() in wallet/consensus code ({len(unwraps)} occurrence(s))",
+                         "medium", "high", ln,
+                         "Network/peer input reaches these paths; a panic can "
+                         "crash the wallet/node on crafted data.",
+                         "// Propagate errors with `?` and typed error enums.", i))
+    for i, ln in find_lines(src, r"\bunsafe\s*\{|transmute|from_raw_parts"):
+        f.append(finding("unsafe-rust", "unsafe block / transmute", "high", "high", ln,
+                         "Unsafe code bypasses Rust guarantees; in key-handling "
+                         "code that is a direct fund-loss risk.",
+                         "// Prefer safe librustzcash/zebra types; document every "
+                         "unsafe invariant.", i))
+        break
+    todos = find_lines(src, r"TODO|FIXME|XXX|unimplemented!|todo!")
+    if todos:
+        i, ln = todos[0]
+        f.append(finding("todo-left",
+                         f"Misalignment: {len(todos)} TODO/FIXME/unimplemented marker(s)",
+                         "low", "high", ln,
+                         "Unfinished paths in money-handling code are untested "
+                         "behavior.",
+                         "// Finish or remove before release.", i))
+    return summarize("zcash_source", f, {"lines": len(ls), "zcash": True})
+
+
 # ------------------------------------------------------------------- server
 def handle_scan(payload):
     kind = payload.get("kind")
@@ -1329,6 +1736,10 @@ def handle_scan(payload):
         return scan_sui_address((payload.get("address") or "").strip())
     if kind == "move":
         return scan_move(payload.get("source") or "")
+    if kind == "zcash":
+        return scan_zcash_address((payload.get("address") or "").strip())
+    if kind == "zcash_source":
+        return scan_zcash_source(payload.get("source") or "")
     raise ValueError("Unknown scan kind.")
 
 

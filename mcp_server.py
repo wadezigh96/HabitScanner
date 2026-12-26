@@ -92,8 +92,8 @@ TOOLS = [
         "name": "scan_rust_source",
         "title": "Scan Rust/Anchor source code",
         "description": (
-            "Scan pasted Rust source — Anchor/Solana or near-sdk/NEAR "
-            "(auto-detected) — for bug patterns (missing "
+            "Scan pasted Rust source — Anchor/Solana, near-sdk/NEAR or "
+            "Rust/Zcash (auto-detected) — for bug patterns (missing "
             "signer/owner checks, UncheckedAccount, PDA bump issues, unchecked "
             "arithmetic, unwrap, unsafe, unchecked CPI, ...) and misaligned "
             "code (TODO/unimplemented, missing declare_id). Each finding: "
@@ -104,7 +104,7 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "source": {"type": "string",
-                           "description": "Rust source: Anchor (Solana) or near-sdk (NEAR)."},
+                           "description": "Rust source: Anchor (Solana), near-sdk (NEAR) or Zcash (librustzcash/zebra)."},
             },
             "required": ["source"],
             "additionalProperties": False,
@@ -178,6 +178,29 @@ TOOLS = [
         },
         "annotations": {"readOnlyHint": True, "openWorldHint": False},
     },
+    {
+        "name": "scan_zcash_address",
+        "title": "Scan Zcash address (transparent hygiene)",
+        "description": (
+            "Check a Zcash address. Transparent t1/t3/tex1: balance, tx "
+            "count, address reuse, P2SH multisig/script and single-key risk "
+            "via public explorer API (keyless). Shielded zs / unified u1: "
+            "balance and history are encrypted on-chain and cannot be "
+            "inspected — reported honestly. Zcash has no smart contracts, "
+            "so this is address hygiene, not a code audit. NEVER pass a "
+            "viewing/spending key."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "address": {"type": "string",
+                            "description": "Zcash address: t1/t3/tex1 transparent, zs shielded, or u1 unified. Never a key."},
+            },
+            "required": ["address"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": True, "openWorldHint": True},
+    },
 ]
 
 
@@ -210,6 +233,8 @@ def call_tool(name, args):
         return scanner.scan_sui_address(_require_str(args, "address").strip())
     if name == "scan_move_source":
         return scanner.scan_move(_require_str(args, "source"))
+    if name == "scan_zcash_address":
+        return scanner.scan_zcash_address(_require_str(args, "address").strip())
     raise KeyError(name)
 
 
@@ -241,7 +266,7 @@ def handle_mcp(message):
             "serverInfo": SERVER_INFO,
             "instructions": (
                 "HabitScanner: paste-address contract bug scanner for "
-                "Solidity/EVM, Rust/Solana, NEAR and Sui/Move. Each finding has severity, "
+                "Solidity/EVM (incl. X Layer), Rust/Solana, NEAR, Sui/Move and Zcash. "
                 "evidence and a fix snippet. Pattern scanner only — not an "
                 "audit; a clean score does not guarantee safety."),
         })

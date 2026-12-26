@@ -40,13 +40,14 @@ class Protocol(unittest.TestCase):
                          ["scan_evm_contract", "scan_solana_program",
                           "scan_solidity_source", "scan_rust_source",
                           "scan_near_contract", "scan_sui_package",
-                          "scan_move_source"])
+                          "scan_move_source", "scan_zcash_address"])
         for t in tools:
             self.assertEqual(t["inputSchema"]["type"], "object")
             self.assertTrue(t["inputSchema"]["required"])
             self.assertTrue(t["annotations"]["readOnlyHint"])
         evm = tools[0]["inputSchema"]["properties"]["chain"]
         self.assertIn("ethereum", evm["enum"])
+        self.assertIn("xlayer", evm["enum"])
     def test_tools_call_solidity(self):
         r = rpc("tools/call", {"name": "scan_solidity_source",
                                "arguments": {"source": VULN_SOL}})["result"]
@@ -78,7 +79,8 @@ class Protocol(unittest.TestCase):
         self.assertFalse(r["isError"])
         self.assertIn("move-unguarded-mint",
                       {f["id"] for f in r["structuredContent"]["findings"]})
-        for tool in ("scan_near_contract", "scan_sui_package"):
+        for tool in ("scan_near_contract", "scan_sui_package",
+                     "scan_zcash_address"):
             r = rpc("tools/call", {"name": tool,
                                    "arguments": {"address": "!!bad!!"}})["result"]
             self.assertTrue(r["isError"], tool)
@@ -109,7 +111,7 @@ class StdioClaudeHandshake(unittest.TestCase):
         # Notification gets no reply; ids come back in order.
         self.assertEqual([l["id"] for l in lines], [0, 1, 2])
         self.assertEqual(lines[0]["result"]["protocolVersion"], "2024-11-05")
-        self.assertEqual(len(lines[1]["result"]["tools"]), 7)
+        self.assertEqual(len(lines[1]["result"]["tools"]), 8)
         self.assertFalse(lines[2]["result"]["isError"])
 
 class HttpMcp(unittest.TestCase):
@@ -141,7 +143,7 @@ class HttpMcp(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(r["result"]["protocolVersion"], "2025-03-26")
         _, r = self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
-        self.assertEqual(len(r["result"]["tools"]), 7)
+        self.assertEqual(len(r["result"]["tools"]), 8)
         _, r = self.post({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
                           "params": {"name": "scan_rust_source",
                                      "arguments": {"source": VULN_RUST}}})

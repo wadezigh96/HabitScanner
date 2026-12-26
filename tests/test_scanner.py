@@ -317,5 +317,137 @@ class SuiAddress(unittest.TestCase):
         with self.assertRaises(ValueError):
             app.scan_sui_address("not-an-address")
 
+VULN_ZEC = """
+use zcash_primitives::transaction::components::Amount;
+use zcash_client_backend::wallet::WalletTransparentOutput;
+pub fn pay(amount: u64) {
+    let key = "secret-extended-key-main1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq";
+    println!("spending key: {}", key);
+    let mut balance: u64 = 0;
+    balance += amount;
+    let amt = Amount::from_u64(amount).unwrap();
+    let memo = tx.memo().unwrap();
+    let mut rng = rand::thread_rng();
+    let esk = EphemeralSecretKey::random(&mut rng);
+    // TODO: shielding
+}
+"""
+SAFE_ZEC = """
+use zcash_primitives::transaction::components::Amount;
+use orchard::keys::SpendingKey;
+pub fn pay(amount: u64, balance: u64) -> Result<u64, Error> {
+    let amt = Amount::from_u64(amount).map_err(|_| Error::Amount)?;
+    let memo_text = String::from_utf8_lossy(&memo_bytes[..512.min(memo_bytes.len())]);
+    balance.checked_add(amount).ok_or(Error::Overflow)
+}
+"""
+
+def fake_zecblock(url, payload=None, timeout=15):
+    assert "api.zecblock.com" in url, url
+    return {"data": {"balanceZat": "1500000000", "totalReceivedZat": "2000000000",
+                     "totalSentZat": "500000000", "txCount": 120}}
+
+class ZcashAddress(unittest.TestCase):
+    T1 = "t1Hsc1LR8yKnbbe3twRp88p6vFfC5t7DLbs"
+    def test_transparent_t1(self):
+        with mock.patch.object(app, "http_json", fake_zecblock):
+            r = app.scan_zcash_address(self.T1)
+        got = ids(r)
+        for want in ("zec-transparent-privacy", "zec-address-reuse",
+                     "zec-single-key-balance", "zec-no-contracts"):
+            self.assertIn(want, got, want)
+        self.assertEqual(r["meta"]["balance_zec"], 15.0)
+        self.assertEqual(r["meta"]["tx_count"], 120)
+        self.assertTrue(all(f["fix"] and f["why"] for f in r["findings"]))
+    def test_p2sh_t3(self):
+        t3 = app._b58check_encode(app.ZEC_T3_PREFIX + bytes(range(20)))
+        self.assertTrue(t3.startswith("t3"), t3)
+        with mock.patch.object(app, "http_json", fake_zecblock):
+            r = app.scan_zcash_address(t3)
+        self.assertIn("zec-p2sh-script", ids(r))
+        self.assertNotIn("zec-single-key-balance", ids(r))
+    def test_tex1_maps_to_t1(self):
+        # Build a tex1 address from the t1 hash and check the round trip.
+        raw = app.b58decode(self.T1)
+        hash20 = raw[2:22]
+        # bech32 encode (test-local, BIP-173)
+        charset = app._BECH32_CHARSET
+        def polymod(vals):
+            chk = 1
+            gen = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3]
+            for v in vals:
+                top = chk >> 25
+                chk = ((chk & 0x1ffffff) << 5) ^ v
+                for i in range(5):
+                    if (top >> i) & 1:
+                        chk ^= gen[i]
+            return chk
+        acc = bits = 0
+        data = []
+        for b in hash20:
+            acc = (acc << 8) | b; bits += 8
+            while bits >= 5:
+                bits -= 5; data.append((acc >> bits) & 31)
+        if bits:
+            data.append((acc << (5 - bits)) & 31)
+        hrp = "tex"
+        expanded = [ord(c) >> 5 for c in hrp] + [0] + [ord(c) & 31 for c in hrp]
+        const = polymod(expanded + data + [0] * 6) ^ 1
+        checksum = [(const >> 5 * (5 - i)) & 31 for i in range(6)]
+        tex = hrp + "1" + "".join(charset[d] for d in data + checksum)
+        self.assertEqual(app._zec_tex_to_t1(tex), self.T1)
+        with mock.patch.object(app, "http_json", fake_zecblock):
+            r = app.scan_zcash_address(tex)
+        self.assertEqual(r["meta"]["equivalent_t1"], self.T1)
+    def test_shielded_and_unified_no_network(self):
+        def boom(*a, **k):
+            raise AssertionError("shielded scan must not hit network")
+        with mock.patch.object(app, "http_json", boom):
+            for addr in ("zs1" + "q" * 75, "u1" + "q" * 60):
+                r = app.scan_zcash_address(addr)
+                self.assertIn("zec-shielded-uninspectable", ids(r), addr)
+    def test_keys_rejected_and_bad_checksum(self):
+        for bad in ("uview1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq",
+                    "zxviewsapling1qqqqqqqqqqqqqqqqqqqqqqqq",
+                    "t1Hsc1LR8yKnbbe3twRp88p6vFfC5t7DLbX",  # broken checksum
+                    "not-an-address"):
+            with self.assertRaises(ValueError, msg=bad):
+                app.scan_zcash_address(bad)
+    def test_api_down_honest(self):
+        with mock.patch.object(app, "http_json",
+                               side_effect=Exception("HTTP 430 rate limited")):
+            r = app.scan_zcash_address(self.T1)
+        self.assertIn("zec-api-unavailable", ids(r))
+
+class ZcashSource(unittest.TestCase):
+    def test_vuln_detected_via_rust_paste(self):
+        r = app.scan_rust(VULN_ZEC); got = ids(r)
+        self.assertEqual(r["kind"], "zcash_source")
+        for want in ("zec-key-in-code", "zec-key-logged",
+                     "unchecked-arithmetic", "unwrap-in-program", "todo-left"):
+            self.assertIn(want, got, want)
+        self.assertTrue(all(f["fix"] and f["why"] for f in r["findings"]))
+    def test_safe_cleaner(self):
+        r = app.scan_zcash_source(SAFE_ZEC)
+        self.assertGreater(r["score"], app.scan_zcash_source(VULN_ZEC)["score"])
+        for bad in ("zec-key-in-code", "zec-key-logged", "unchecked-arithmetic"):
+            self.assertNotIn(bad, ids(r), bad)
+
+class XLayer(unittest.TestCase):
+    def test_chain_registered(self):
+        self.assertEqual(app.CHAINS["xlayer"]["id"], 196)
+        self.assertEqual(app.CHAINS["xlayer"]["rpc"], "https://rpc.xlayer.tech")
+    def test_bytecode_fallback_and_xko_form(self):
+        def fake(url, payload=None, timeout=15):
+            if "sourcify" in url:
+                raise Exception("not verified")
+            assert url == "https://rpc.xlayer.tech", url
+            return {"result": "0x6000f4ff"}  # DELEGATECALL + SELFDESTRUCT bytes
+        with mock.patch.object(app, "http_json", fake):
+            r = app.scan_evm_address("xlayer", "XKO" + "1" * 40)
+        self.assertEqual(r["meta"]["address"], "0x" + "1" * 40)
+        self.assertEqual(r["meta"]["chain_id"], 196)
+        self.assertIn("unverified-source", ids(r))
+
 if __name__ == "__main__":
     unittest.main()
