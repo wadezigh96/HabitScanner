@@ -1,292 +1,303 @@
+<div align="center">
+
+<img src="assets/logo.svg" alt="HabitScanner logo — a shield crossed by a scan line" width="96">
+
 # HabitScanner
 
-Paste a contract address, get bugs + misaligned code + a fix for each finding.
-Python standard library only — no installs. Version 1.2.0 (see CHANGELOG.md).
-Live: https://habitscanner.onrender.com — result links are shareable:
-`?kind=ton&address=EQ...` (add `&chain=base` for EVM) opens and scans.
+**Paste a contract address. Get the risky patterns, why they matter,
+and a fix for each one.**
 
-## Run
-```bash
-cd ~/workspace/contract-scanner
-python3 app.py            # http://127.0.0.1:8788  (PORT env to change)
-python3 -m unittest discover -s tests -v
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/)
+[![Dependencies: none](https://img.shields.io/badge/dependencies-none%20(stdlib%20only)-brightgreen.svg)](#quick-start)
+[![Tests: 186](https://img.shields.io/badge/tests-186%20passing-brightgreen.svg)](#testing)
+[![Version 1.2.0](https://img.shields.io/badge/version-1.2.0-orange.svg)](CHANGELOG.md)
+
+**[Live demo](https://habitscanner.onrender.com)** ·
+**[MCP endpoint](https://habitscanner.onrender.com/mcp)** ·
+[Scoring](docs/SCORING.md) ·
+[Architecture](docs/ARCHITECTURE.md) ·
+[Changelog](CHANGELOG.md)
+
+</div>
+
+HabitScanner is a free, keyless contract risk scanner for **10 address
+networks** plus **pasted source** (Solidity, Rust, Move, TON). Every
+finding carries a severity, a confidence, the evidence line, a plain
+explanation, and a concrete fix snippet. Results get a 0–100 score
+with a grade — and when a scan cannot actually check anything (wallet
+pasted instead of a contract, upstream API down, shielded address),
+it says so and returns **no score** instead of a fake "safe" grade.
+
+> **Not an audit.** HabitScanner is a pattern scanner. It can
+> false-positive and it can miss logic bugs. A clean score never
+> guarantees a contract is safe. See [Honest limits](#honest-limits).
+
+Result links are shareable: `?kind=tron&address=T…` (add `&chain=base`
+for EVM) opens the site and runs the scan. Example:
+[USDT on Tron](https://habitscanner.onrender.com/?kind=tron&address=TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t).
+
+## Why it exists
+
+Most "is this token safe?" tools either need an API key, cover one
+chain, or hand out reassuring grades they cannot back up. HabitScanner
+is built the other way around:
+
+- **Honest scores.** Grade caps keep single findings honest: any
+  critical caps the score at D, any high / missing source / partial
+  coverage caps at C. Positive findings (immutable, fixed supply)
+  never deduct points. Unverifiable authority is reported as
+  unverified — never as "locked". ([Scoring details](docs/SCORING.md))
+- **Keyless and free.** All chain data comes from public RPCs and
+  explorers; no account, no API key, no wallet connection.
+- **Fixes, not just flags.** Each finding explains the risk and shows
+  a remediation snippet, so a developer can act on it directly.
+- **Agent-ready.** The same scanner is an MCP server (14 tools) for
+  Claude, Codex, Grok, and other MCP clients — locally over stdio or
+  remotely over HTTP.
+- **Zero dependencies.** Python standard library only. Clone, run,
+  done.
+
+## Supported networks
+
+### Address scans
+
+| Network | Input | What is checked | Data source (keyless) |
+|---|---|---|---|
+| EVM — Ethereum, Base, Arbitrum, Optimism, Polygon, Ink, X Layer, Injective EVM | `0x…` (+ chain) | Verified source scan (proxy implementations followed, incl. beacon), EIP-1967 admin slot, diamond facets, EIP-1167 clones, owner/tax surface; bytecode fallback labeled unverified | Sourcify, Blockscout, public RPC |
+| Solana | program / mint address | Executable + loader, upgrade authority; SPL / Token-2022 mint & freeze authority, supply, dangerous extensions (permanent delegate, transfer hook, default-frozen, mint-close, transfer fee) | Public mainnet RPC |
+| NEAR | account id (`wrap.near`) | Code hash, full-access keys that can redeploy, function-call key allowances, locked balance, privileged Wasm exports | Public mainnet RPC |
+| Sui | package / object id | Object type and owner kind, UpgradeCap / TreasuryCap / AdminCap detection, package ABI entry functions | Public mainnet GraphQL |
+| Zcash | transparent `t1` / `t3` / `tex1` | Balance, tx count, address reuse, P2SH multisig/script, single-key risk. Shielded `zs` / unified `u1` cannot be inspected and get no score | ZecBlock, Blockchair fallback |
+| Stellar (Soroban) | contract id `C…` | Executable type (Wasm / Stellar Asset Contract / CAP-85 external reference, resolved via owner tag), Wasm sha256 verification, exported-function authority risks, `contractspecv0` metadata | Public Soroban RPC |
+| Injective (CosmWasm) | contract `inj1…` | Admin who can migrate/replace code (or immutable), code id/checksum, instantiate permission, migration history, CW20/CW721 minter | Public LCD |
+| TON | `EQ…` / `UQ…` friendly or `0:…` raw | Account state, balance, jetton mintable/admin via `get_jetton_data`, wallet detection (wallets get no score), admin/owner getter probe | toncenter API |
+| Aptos | package `0x…` | Modules and entry functions, upgrade policy (arbitrary / compatible / immutable), capability resources, privileged entry functions | Public fullnode REST |
+| Tron | `T…` base58 (or `41…` / `0x…` hex) | ABI privileged surface (mint / pause / blacklist / upgrade / fee / withdraw), `owner()` / `paused()` / `totalSupply()` constant calls, TRC20 detection, creator, balance; verified source scanned when TronScan answers | TronGrid, TronScan |
+
+### Pasted source
+
+| Language | Flavors auto-detected | Example checks |
+|---|---|---|
+| Solidity | — | Reentrancy / missing guard, unchecked calls and ERC20 returns, `tx.origin`, delegatecall, selfdestruct, unguarded or uncapped mint, unprotected `initialize`, weak randomness, floating pragma, approve race, Chainlink staleness, ERC4626 inflation surface, permit nonce/deadline/domain |
+| Rust | Anchor, near-sdk, Soroban, CosmWasm, Zcash | Missing signer/owner checks, `UncheckedAccount`, PDA bump issues, privileged methods without auth, unprotected initializers, unchecked arithmetic/CPI, `unwrap`/`unsafe` |
+| Move | Sui, Aptos | Unguarded mint/admin without capability, copyable assets, shared capability, sender-based auth, weak randomness |
+| TON | Tact, FunC | `set_code` upgrade path, drain-all send modes, privileged ops without sender check, bounced-message and reserve handling |
+
+Comments, string literals, and interface declarations do not trigger
+findings; a reentrancy guard only covers the function it is attached
+to; `#[cfg(test)]` modules are excluded. **Never paste a private key,
+seed phrase, or viewing/spending key** — the scanner rejects key
+material, and pasted source is sent to the server only to be scanned
+(it is not stored; scan logs contain kind/score/ms only).
+
+## How a scan works
+
+```mermaid
+flowchart LR
+    A[Address or source] --> B{Validate input<br/>checksum, kind,<br/>key-material reject}
+    B --> C[Fetch public chain data<br/>keyless RPC / explorer<br/>fallback upstream + 1 retry]
+    C --> D[Pattern checks<br/>authority, privileged<br/>functions, source rules]
+    D --> E[Score 0-100 + grade caps<br/>coverage label<br/>or honest no-score]
+    E --> F[Findings: severity,<br/>confidence, evidence,<br/>why, fix snippet]
 ```
 
-## Modes
-1. **EVM address** (Ethereum, Base, Arbitrum, Optimism, Polygon,
-   Ink, X Layer, Injective EVM): verified source from Sourcify, then Blockscout (both keyless;
-   Ink — Kraken's OP-Stack L2, $INK, chainId 57073, public RPC
-   `rpc-gel.inkonchain.com` — has Sourcify support, but its Blockscout
-   explorer API answers 403 to keyless clients, so source comes from
-   Sourcify or bytecode fallback; X Layer chainId 196 has Sourcify +
-   OKLink explorer, no Blockscout, and accepts the `XKO…` address form;
-   Injective EVM chainId 1776 — Sourcify does not list it, but
-   Injective's Blockscout serves verified source and the public RPC
-   `sentry.evm-rpc.injective.network` answers, both verified live);
-   fallback bytecode-only checks via public RPC, labeled unverified.
-2. **Solana address**: executable/loader check + upgrade authority parsing
-   via public mainnet RPC; SPL/Token-2022 **mint** accounts are parsed too
-   (mint/freeze authority, supply, dangerous extensions: permanent
-   delegate, transfer hook, default-frozen, mint-close, transfer fee).
-   Rust source is usually not on-chain, so this is authority risk only —
-   paste source for code checks.
-3. **NEAR address** (account id, e.g. `wrap.near`): contract code hash,
-   full-access keys that can redeploy it, function-call key allowances,
-   locked balance, storage, and privileged Wasm exports
-   (mint/withdraw/set_owner/upgrade/pause/...) — via public mainnet RPC.
-   Wasm source is not
-   on-chain, so this is authority risk only.
-4. **Sui address** (package/object id): object type, owner kind
-   (shared/immutable/address), UpgradeCap/TreasuryCap/AdminCap detection
-   via public mainnet GraphQL (Sui deprecated public JSON-RPC).
-   For a package, the UpgradeCap holder is not
-   visible from the package id and is flagged as unverified trust;
-   package ABI entry functions are listed and privileged-looking ones
-   flagged. Generic objects and plain Coin objects get **no score**
-   (nothing scannable).
-5. **Zcash address**: transparent `t1`/`t3`/`tex1` — balance, tx count,
-   address reuse, P2SH multisig/script, single-key risk via public
-   explorer API (ZecBlock, Blockchair fallback; keyless). Shielded `zs`
-   and Unified `u1` addresses are encrypted on-chain and cannot be
-   inspected — reported honestly. Zcash has no smart contracts, so this
-   is address hygiene, not a code audit. **Never paste a viewing or
-   spending key** — the scanner rejects key material.
-6. **Stellar address (XLM/Soroban)** (contract id `C…`, 56 chars):
-   executable type (Wasm, built-in Stellar Asset Contract, or external
-   reference — CAP-85 external refs are resolved through the owner tag
-   to the Wasm hash when possible), instance storage, Wasm sha256
-   verification, exported
-   function authority risks (upgrade/mint/set_admin/pause/clawback) and
-   `contractspecv0` metadata — via public mainnet Soroban RPC
-   (`mainnet.sorobanrpc.com`, keyless). Rust source is not on-chain, so
-   this is authority/metadata risk only. Account addresses (`G…`) are
-   rejected with guidance; **never paste a secret key (`S…`)** — the
-   scanner rejects it.
-7. **Injective address (INJ/CosmWasm)** (contract `inj1…`): admin who
-   can migrate/replace the code (or immutable when no admin),
-   code_id/checksum, instantiate permission, migration history
-   (paginated), IBC port, and CW20/CW721 token/minter detection via
-   read-only smart queries —
-   via public mainnet LCD (`lcd.injective.network`, keyless). Injective
-   contract addresses are 20 bytes, the same shape as account
-   addresses, so an account address honestly returns not-found. Rust
-   source is not on-chain. **Never paste a seed phrase/private key** —
-   the scanner rejects key material. (Injective EVM `0x…` contracts:
-   use EVM mode, chain Injective EVM.)
-8. **TON address** (contract `EQ…`/`UQ…` friendly or `0:…` raw):
-   account state (active/frozen/uninit), balance, jetton master
-   mintable/admin via read-only `get_jetton_data`, jetton-wallet and
-   plain-wallet detection (wallets get **no score**), admin/owner
-   getter probe for non-jetton contracts; testnet addresses are
-   rejected (mainnet only) — via public toncenter API (keyless,
-   rate-limited). Tact/FunC source is not verified on-chain.
-   **Never paste a seed phrase/private key** — the scanner rejects
-   key material.
-9. **Aptos address** (package `0x…`): modules (paginated) and entry
-   functions, package upgrade policy (arbitrary/compatible/immutable),
-   capability/admin resources held at the address, privileged entry
-   functions (mint/burn/pause/set_admin/withdraw) —
-   via public fullnode REST (`fullnode.mainnet.aptoslabs.com`,
-   keyless). Move source is not verified from the address.
-   **Never paste a seed phrase/private key.**
-10. **Tron address (TRX/TRC20)** (contract `T…` base58, or `41…`/`0x…`
-    hex form): ABI privileged surface (mint/pause/blacklist/upgrade/
-    fee/withdraw), `owner()`/`paused()`/`totalSupply()` constant calls,
-    TRC20 detection, creator, balance — via TronGrid public API
-    (`api.trongrid.io`, keyless). Verified source is fetched from
-    TronScan when it answers (keyless TronScan is aggressively
-    rate-limited, so source-unverified is reported honestly) and
-    scanned with the Solidity checks. Wallet/not-found/API-failure
-    get **no score**. **Never paste a seed phrase/private key.**
-11. **Paste Solidity** / **Paste Rust** (Anchor, near-sdk, Soroban,
-    CosmWasm or Zcash, auto-detected) / **Paste Move** (Sui or Aptos,
-    auto-detected) / **Paste TON** (Tact/FunC) source for pattern
-    checks.
+## Example results (real scans, abridged)
 
-## MCP (Claude, Codex, Grok, ...)
-`mcp_server.py` is an MCP server (stdlib only, JSON-RPC 2.0) with tools
-`scan_evm_contract(address, chain)`, `scan_solana_program(address)`,
-`scan_solidity_source(source)`, `scan_rust_source(source)` (Anchor,
-near-sdk, Soroban, CosmWasm or Zcash), `scan_near_contract(address)`, `scan_sui_package(address)`,
-`scan_move_source(source)`, `scan_zcash_address(address)`,
-`scan_stellar_contract(address)`, `scan_injective_contract(address)`,
-`scan_ton_contract(address)`, `scan_ton_source(source)`,
-`scan_aptos_contract(address)`, `scan_tron_contract(address)`
-(14 tools).
-`scan_evm_contract` chains include `ink`, `xlayer` and `injective`
-(Injective EVM). It works over
-stdio locally, and remotely over Streamable HTTP at `POST /mcp` on the web
-app (https://habitscanner.onrender.com/mcp once deployed).
+Scores reflect centralization and pattern risk at scan time — they are
+not scam verdicts, and they change as contracts and upstreams change.
 
-**Claude Code** (local stdio):
+**USDT on Tron** (`TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t`) — **0/F**.
+The owner account is active and the ABI exposes `issue` (mint),
+`pause`/`unpause`, `addBlackList`/`destroyBlackFunds`, `deprecate`,
+and `setParams`. That is full issuer control, typical of a
+centralized stablecoin — the scanner shows it plainly instead of
+calling it safe.
+
+**USDC on Ethereum** (`0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48`) —
+**27/F**, three high findings, proxy implementation source scanned.
+Again: a regulated, issuer-controlled token scores low on
+decentralization-style checks by design.
+
+## Quick start
+
+Python 3.11+, standard library only — nothing to install.
+
 ```bash
-claude mcp add habitscanner -- python3 /path/to/contract-scanner/mcp_server.py
-# or remote, no clone needed:
+git clone https://github.com/wadezigh96/HabitScanner.git
+cd HabitScanner
+python3 app.py            # http://127.0.0.1:8788  (PORT env to change)
+```
+
+The hosted demo runs the same code:
+**https://habitscanner.onrender.com** (free tier — it may sleep when
+idle, so the first load can take a while).
+
+### HTTP API
+
+```bash
+# Tron address scan
+curl -s https://habitscanner.onrender.com/api/scan \
+  -H 'Content-Type: application/json' \
+  -d '{"kind":"tron","address":"TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t"}'
+
+# EVM address scan (chain: ethereum, base, arbitrum, optimism,
+# polygon, ink, xlayer, injective)
+curl -s https://habitscanner.onrender.com/api/scan \
+  -H 'Content-Type: application/json' \
+  -d '{"kind":"evm","chain":"ethereum","address":"0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"}'
+
+# Pasted Solidity source
+curl -s https://habitscanner.onrender.com/api/scan \
+  -H 'Content-Type: application/json' \
+  -d '{"kind":"solidity","source":"contract C { function f() public { msg.sender.call(\"\"); } }"}'
+
+curl -s https://habitscanner.onrender.com/api/health
+```
+
+Kinds: `evm`, `solana`, `near`, `sui`, `zcash`, `stellar`,
+`injective`, `ton`, `aptos`, `tron` (address), and `solidity`,
+`rust`, `near_source`, `zcash_source`, `move`, `ton_source` (pasted
+source; the `rust` kind also auto-detects Anchor / near-sdk /
+Soroban / CosmWasm / Zcash flavors).
+
+## Use it from your AI agent (MCP)
+
+`mcp_server.py` is an MCP server (stdlib only, JSON-RPC 2.0) with
+**14 tools**: `scan_evm_contract`, `scan_solana_program`,
+`scan_near_contract`, `scan_sui_package`, `scan_zcash_address`,
+`scan_stellar_contract`, `scan_injective_contract`,
+`scan_ton_contract`, `scan_aptos_contract`, `scan_tron_contract`,
+`scan_solidity_source`, `scan_rust_source`, `scan_move_source`,
+`scan_ton_source`. It runs over stdio locally, and remotely over
+Streamable HTTP at `POST /mcp` on the web app.
+
+**Claude Code** (local stdio, or remote with no clone):
+
+```bash
+claude mcp add habitscanner -- python3 /path/to/HabitScanner/mcp_server.py
 claude mcp add --transport http habitscanner https://habitscanner.onrender.com/mcp
 ```
 
 **Muse** — add to `claude_desktop_config.json`
 (macOS: `~/Library/Application Support/Claude/`,
 Windows: `%APPDATA%\Claude\`), then restart Muse:
+
 ```json
 {
   "mcpServers": {
     "habitscanner": {
       "command": "python3",
-      "args": ["/path/to/contract-scanner/mcp_server.py"]
+      "args": ["/path/to/HabitScanner/mcp_server.py"]
     }
   }
 }
 ```
 
 **Codex** — add to `~/.codex/config.toml`:
+
 ```toml
 [mcp_servers.habitscanner]
 command = "python3"
-args = ["/path/to/contract-scanner/mcp_server.py"]
+args = ["/path/to/HabitScanner/mcp_server.py"]
 ```
 
 **Grok / other MCP clients** — same stdio shape as Muse
 (`command` + `args`), or point an HTTP-capable client at
 `https://habitscanner.onrender.com/mcp`.
 
-Then ask e.g. *"Scan 0xA0b8...eB48 on ethereum with habitscanner and
-explain the fixes."* Verified handshake: `initialize`
-(protocol `2024-11-05`/`2025-03-26`/`2025-06-18`) →
-`notifications/initialized` → `tools/list` → `tools/call`.
+Then ask e.g. *"Scan 0xA0b8…eB48 on ethereum with habitscanner and
+explain the fixes."* Tools declare an `outputSchema`, reject unknown
+arguments, and mark on-chain strings as untrusted data.
 
-## Scoring (v1.1.0+)
-0-100, higher = fewer known risky patterns. Severity weights
+## Scoring, briefly
+
+0–100, higher = fewer known risky patterns. Severity weights
 (critical 45 / high 30 / medium 14 / low 5 / info 0) are scaled by
-finding confidence; **info findings (immutable, fixed supply) never
-deduct**. Grade caps keep single findings honest: any critical caps
-the score at D (<=54); any high, missing/unverified source, or partial
-coverage caps at C (<=74). Every result carries a `coverage` label
-(full / address-only / partial) separate from the score, and counts
-are computed from all findings before display truncation. Wrong-paste
-paths (wallet, not-a-contract, generic object), shielded Zcash, API
-failures and unverifiable authority return **no score** — never a
-fake "safe" grade. Partial results are never cached.
+finding confidence; info findings never deduct. Grade caps: any
+critical → at most D (≤54); any high, missing/unverified source, or
+partial coverage → at most C (≤74). Every result carries a separate
+`coverage` label (full / address-only / partial). Wrong-paste paths,
+shielded Zcash, API failures, and unverifiable authority return **no
+score**. Full rules: [docs/SCORING.md](docs/SCORING.md).
 
-## Checks (each: severity, confidence, evidence line, why, fix snippet)
-- Solidity: reentrancy/no guard, unchecked call & ERC20 returns, tx.origin,
-  delegatecall, selfdestruct, unguarded/uncapped mint, unguarded setters,
-  upgradeable proxy (EIP-1967 and beacon-proxy implementations are scanned too), unprotected
-  initialize, timestamp/blockhash randomness, pre-0.8 overflow, floating
-  pragma, missing zero-address check, approve race, inline assembly,
-  unchecked ecrecover, encodePacked hash collisions, spot-price oracle reads,
-  blacklist/owner-token-rescue centralization, Chainlink
-  latestRoundData without staleness check, ERC4626 share-inflation
-  surface, permit() without visible nonce/deadline/domain checks,
-  reentrancy via token/interface callbacks, owner()/tax/honeypot
-  setter surface; EVM address mode also reads the EIP-1967 admin
-  slot, detects diamond proxies (loupe facets()) and EIP-1167
-  minimal-proxy clones; misalignment: unused
-  imports/vars, missing visibility, pragma-vs-feature mismatch, redundant
-  SafeMath, deprecated syntax. Comments, string literals and interface declarations do not
-  trigger findings; multi-line function headers are checked; a
-  reentrancy guard only covers the function it is attached to; bytecode opcode checks skip PUSH data.
-- Rust/Anchor: missing signer check, UncheckedAccount, missing owner check,
-  Anchor accounts without constraint/has_one/seeds, PDA bump issues,
-  unchecked arithmetic, unwrap/expect, unsafe/transmute, unchecked CPI,
-  close without authority, init_if_needed reinitialization, truncating
-  casts; misalignment: TODO/unimplemented, missing declare_id.
-  #[cfg(test)] modules are excluded.
-- Rust/near-sdk: signer-based auth (use predecessor), privileged methods
-  without predecessor/owner check, #[payable] without attached-deposit check,
-  deposit logic without #[payable], storage_deposit without deposit check,
-  unprotected initializer, promise callbacks without #[private] or result
-  handling, unchecked NEAR transfers, arithmetic/unwrap/unsafe;
-  misalignment: missing Borsh derive, TODOs.
-- Rust/Zcash: viewing/spending key or seed in code or logs, transparent-only
-  flows, memo parsing/length (512-byte cap), unchecked zatoshi arithmetic,
-  amount casts, weak RNG near key generation, zero-confirmation acceptance,
-  mainnet/testnet misalignment, unwrap/unsafe; misalignment: TODOs.
-- Rust/Soroban: privileged functions (set_admin/upgrade/mint/pause/
-  clawback/set_*) without require_auth nearby, unguarded
-  update_current_contract_wasm, unchecked arithmetic, unwrap/expect;
-  misalignment: TODOs.
-- Stellar address: SAC issuer/admin control (mint/freeze/clawback),
-  external-reference executable (code unverified), upgrade/mint/
-  set_admin/pause/clawback/burn/sweep exports, missing contractspecv0
-  metadata, source unavailable from contract id.
-- Rust/CosmWasm: privileged execute handlers without info.sender check,
-  migrate entry point (chain admin-gated), unchecked arithmetic,
-  unwrap/expect; misalignment: TODOs.
-- Injective address: admin can migrate/replace code (or immutable, no
-  admin), migration history, CW20 minter (uncapped = high), IBC port,
-  anybody-can-instantiate lookalike note, source unavailable from
-  contract address.
-- TON address: frozen/suspended account, jetton mintable + admin
-  (or renounced/fixed supply), jetton-wallet/plain-wallet detection,
-  large balance, source unavailable from address.
-- Tact/FunC: set_code upgrade path, drain-all send modes (128/160),
-  privileged ops without sender check, missing throw_unless guards;
-  misalignment: TODOs.
-- Tron address: owner-controlled mint/pause/blacklist/upgrade/
-  destroy (high), fee/withdraw/owner-setter (medium), currently
-  paused, renounced-owner note, TRC20 detection, verified-source
-  scan via TronScan when available, source unavailable otherwise.
-- Aptos address: arbitrary/compatible/immutable upgrade policy,
-  privileged entry functions exposed, no-package-registry note,
-  source unavailable from address.
-- Move/Aptos: mint entry without signer/admin check, admin entry
-  taking a signer it never checks; misalignment: TODOs.
-- Move/Sui: unguarded mint/admin functions without capability, public entry
-  transfers, shared capability, copyable assets, unchecked coin split,
-  sender-based auth, weak epoch/clock randomness, public init, &mut state
-  leaks; misalignment: magic abort codes, capability with `store`, missing
-  events, TODOs.
+## Project layout
 
-## Service limits (public deployment)
-Unauthenticated by design (it only reads public chain data), so abuse is
-bounded instead: per-client-IP rate limit (30 scans/min,
-`HABIT_RATE_PER_MIN`; client IP from `CF-Connecting-IP`, else
-`X-Forwarded-For` second-from-right — the first entry is spoofable —
-429s carry `Retry-After`), browser `Origin` must match the host and
-`Content-Type: application/json` is required on both `/api/scan` and
-`/mcp` (DNS-rebinding / simple-request guard),
-max concurrent scans (8, `HABIT_MAX_CONCURRENT_SCANS`), 1 MB request body,
-400k-char source (pasted AND verified), 8 MB upstream responses,
-https-only upstream calls with same-host redirects only, fallback
-upstreams + one transient retry (never on 429), 45s total scan
-deadline, 2-minute cache for complete address scans (web and MCP share
-it; partial/unscored results are not cached), one log line per scan
-(kind/score/ms, never source), `/api/health` reports version/chains,
-and security headers (CSP, nosniff, frame-deny, HSTS, COOP).
-CI runs the full unittest suite on push/PR (`.github/workflows/tests.yml`). Addresses that
-are not found, or scans where the upstream API did not answer, return
-**no score** rather than a misleading grade. If an authority check itself
-fails (NEAR access keys, Solana programdata), the result says
-"authority unverified" — never "locked"/"immutable". MCP tools declare an
-`outputSchema` and reject unknown arguments.
+```text
+app.py                  Web server, JSON API, all scanners and scoring
+mcp_server.py           MCP server (stdio + remote HTTP via app.py)
+static/index.html       Mobile-first web UI (grouped tabs, deep links)
+assets/logo.svg         Logo
+docs/ARCHITECTURE.md    Request flow, upstreams, cache, rate limits
+docs/SCORING.md         Score, grade caps, coverage, no-score rules
+tests/                  186 unittest tests (mocked upstreams, no network)
+CHANGELOG.md            Release history
+.github/workflows/      CI test workflow (see Testing)
+```
+
+## Testing
+
+```bash
+python3 -m unittest discover -s tests -v   # 186 tests, ~2 seconds
+```
+
+Tests mock every upstream — no network, no keys. A GitHub Actions
+workflow (`.github/workflows/tests.yml`, Python 3.11/3.12) is included
+in this repo; it starts running once the workflow file is pushed with
+Workflows permission enabled on the GitHub App.
+
+## Deployment
+
+The public instance runs on Render as a plain Python web service:
+start command `python3 app.py`, port from the `PORT` environment
+variable, auto-deploy on push to `main`. No build step, no secrets —
+all upstreams are keyless. Optional tuning via environment:
+`HABIT_RATE_PER_MIN` (default 30 scans/min per client IP) and
+`HABIT_MAX_CONCURRENT_SCANS` (default 8).
+
+Abuse bounds on the public deployment: per-IP rate limit (client IP
+from `CF-Connecting-IP`, else `X-Forwarded-For` second-from-right —
+the first entry is spoofable), browser `Origin` must match the host,
+`Content-Type: application/json` required, 1 MB request body,
+400k-char source cap, 8 MB upstream cap, https-only upstreams with
+same-host redirects, 45s scan deadline, 2-minute cache for complete
+address scans (partial/unscored results are never cached), and
+security headers (CSP, nosniff, frame-deny, HSTS, COOP). Details:
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Honest limits
-Pattern scanner, **not an audit**. Regex-level checks can false-positive and
-miss logic bugs. A clean score does not guarantee safety. Solana addresses
-reveal upgrade authority, not source. NEAR addresses reveal code hash and
-access keys, not Rust source. Sui package ids do not reveal who holds the
-UpgradeCap. EVM contracts without verified source only get shallow bytecode
-checks. Stellar contract ids reveal executable type, Wasm exports and
-metadata, not Rust source or whether exported functions actually check
-require_auth; archived instance/code entries cannot be scanned until
-restored. Injective contract addresses reveal admin/code metadata and
-CW20 minter, not Rust source or whether execute handlers check
-info.sender; account and contract addresses share the inj1… shape, so
-only the LCD lookup distinguishes them. TON addresses reveal account
-state and standard jetton/wallet get-methods, not Tact/FunC source or
-non-standard admin paths; keyless toncenter is rate-limited, so scans
-can return api-unavailable under load. Aptos addresses reveal module
-ABIs and upgrade policy, not whether entry functions check the signer
-inside. Tron addresses reveal ABI surface and owner/pause state, not
-whether privileged functions actually check the caller; verified
-source depends on TronScan answering (keyless rate limits), and
-honeypot transfer rules need source. Zcash shielded (zs/u1) balances and history are encrypted and
-cannot be inspected from an address; transparent-address checks are
-hygiene only, since Zcash has no general smart contracts.
+
+- Pattern scanner, **not an audit**. Regex-level checks can
+  false-positive and miss logic bugs. A clean score does not
+  guarantee safety.
+- Address scans see authority and metadata, not always source:
+  Solana/NEAR/Stellar/Injective/TON/Aptos/Tron addresses reveal who
+  *can* act, not whether each function actually checks the caller.
+  Paste source for code-level checks.
+- Sui package ids do not reveal who holds the UpgradeCap; that trust
+  is flagged as unverified rather than assumed away.
+- EVM contracts without verified source get shallow bytecode checks
+  only, labeled unverified. Ink's explorer API rejects keyless
+  clients, so Ink source comes from Sourcify or bytecode fallback.
+- Keyless upstreams rate-limit: toncenter and TronScan especially.
+  Under load a scan can honestly return `api-unavailable` (no score)
+  or partial coverage instead of guessing.
+- Zcash shielded (`zs`/`u1`) balances and history are encrypted and
+  cannot be inspected from an address; transparent checks are hygiene
+  only — Zcash has no general smart contracts.
+- Mainnet only. Testnet addresses are rejected where they can be
+  detected (e.g. TON).
+
+## Contributing
+
+Bug reports, false-positive reports, and new checks are welcome — see
+[CONTRIBUTING.md](CONTRIBUTING.md). Security issues:
+[SECURITY.md](SECURITY.md). Please keep the honesty rules intact: a
+check that cannot verify something must say so, never guess "safe".
 
 ## License
-MIT — see LICENSE.
+
+MIT — see [LICENSE](LICENSE).
 
 ## Feedback
 

@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+- Repository polish (docs only, no scanner behavior change): rewritten
+  README with logo, honest badges, network table, API examples and
+  example results; `docs/ARCHITECTURE.md` and `docs/SCORING.md`;
+  `CONTRIBUTING.md`, `SECURITY.md`, `CODE_OF_CONDUCT.md`; GitHub issue
+  and pull-request templates; fuller `.gitignore`.
+
 ## 1.2.0 — 2026-12-27
 - Tron (TRX/TRC20) address scanner: base58check `T…` (plus `41…`/`0x…`
   hex forms, checksum validated, key material rejected), ABI
@@ -21,7 +28,10 @@ Full audit fix release (batches 1-7):
   ~26s -> <1s); verified source capped at 400k chars; rate-limit IP via
   CF-Connecting-IP / X-Forwarded-For second-from-right; Origin +
   Content-Type checks on /api/scan; per-kind cache keys; scan deadline.
-- CI: GitHub Actions runs the full unittest suite on push/PR.
+- CI: GitHub Actions workflow added (`.github/workflows/tests.yml`)
+  to run the full unittest suite on push/PR. Note: the workflow file
+  itself is still pending push — the GitHub App needs Workflows
+  permission enabled before GitHub accepts it, so CI is not live yet.
 - Partial failures are explicit findings and are never cached.
 - Product: shareable result links (?kind=&address=&chain=), compact
   grouped tabs for phones, one-click examples, severity filter,
