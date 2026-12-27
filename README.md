@@ -10,7 +10,7 @@ and a fix for each one.**
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/)
 [![Dependencies: none](https://img.shields.io/badge/dependencies-none%20(stdlib%20only)-brightgreen.svg)](#quick-start)
-[![Tests: 216](https://img.shields.io/badge/tests-216%20passing-brightgreen.svg)](#testing)
+[![Tests: 232](https://img.shields.io/badge/tests-232%20passing-brightgreen.svg)](#testing)
 [![Version 1.6.0](https://img.shields.io/badge/version-1.6.0-orange.svg)](CHANGELOG.md)
 
 **[Live demo](https://habitscanner.onrender.com)** ·
@@ -41,6 +41,50 @@ it says so and returns **no score** instead of a fake "safe" grade.
 Result links are shareable: `?kind=tron&address=T…` (add `&chain=base`
 for EVM) opens the site and runs the scan. Example:
 [USDT on Tron](https://habitscanner.onrender.com/?kind=tron&address=TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t).
+
+## Why developers use it
+
+One scan turns a contract address or pasted source into a report you
+can act on immediately — before deployment, before integrating a
+third-party contract, or when reviewing code you inherited.
+
+- **Bugs and risky control surface, small to critical.** Unguarded
+  or uncapped mint, withdraw/sweep paths anyone can call,
+  reentrancy, stale oracle reads, re-runnable `initialize`,
+  signature replay gaps — plus misaligned controls such as unbounded
+  fees, one-sided blacklist/pause switches, and upgrade authority
+  that can replace the code under users.
+- **Bypasses, not just missing guards.** Guards that look right but
+  can be walked around: access checks on a parameter instead of
+  `msg.sender`, tautology/`tx.origin` checks, self-call guards
+  reachable from a public function, recovered signers that are never
+  checked, allowances that are only checked `> 0` or never spent,
+  and pause/blacklist/fee/reentrancy protections applied on one
+  transfer path but missing on an equivalent one — including direct
+  setters that skip the timelock and unguarded role grants.
+- **Evidence, not guesses.** Every finding shows its severity and
+  confidence, the evidence behind it (the exact source line when
+  source is scanned), and a plain explanation of why it matters.
+- **A fix for every finding.** Each finding carries a concrete
+  remediation snippet, ready to copy and adapt, so the report is a
+  to-do list instead of just a list of warnings.
+- **Risk at a glance.** A 0–100 score with a grade and a coverage
+  label — and an honest **no score** when a scan cannot actually
+  check anything, instead of a reassuring grade it cannot back up.
+- **Many networks, one tool.** 9 EVM chains (Ethereum, Base,
+  Arbitrum, Optimism, Polygon, Ink, X Layer, Injective EVM,
+  Robinhood Chain) plus Solana, NEAR, Sui, Zcash, Stellar,
+  Injective, TON, Aptos and Tron — 16 scan kinds in total,
+  including pasted Solidity, Rust, Move and TON source.
+- **Free, no sign-up, no API key.** Use the website, the CLI in
+  your terminal or CI, or the MCP server (14 tools) from your AI
+  agent.
+
+HabitScanner is still in its early stage. It is a scanner, **not an
+audit**: it cannot catch every bug, and a clean result never
+guarantees a contract is safe. Use it to find and fix known risky
+patterns fast — then still get a real audit before handling serious
+value.
 
 ## Why it exists
 
@@ -120,7 +164,9 @@ centralized stablecoin — the scanner shows it plainly instead of
 calling it safe.
 
 **USDC on Ethereum** (`0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48`) —
-**27/F**, three high findings, proxy implementation source scanned.
+**45/D**, one high finding (pre-0.8 Solidity, no built-in overflow
+checks), proxy implementation source scanned with Deep Audit
+(18 functions analyzed).
 Again: a regulated, issuer-controlled token scores low on
 decentralization-style checks by design.
 
@@ -256,7 +302,7 @@ static/index.html       Mobile-first web UI (grouped tabs, deep links)
 assets/logo.svg         Logo
 docs/ARCHITECTURE.md    Request flow, upstreams, cache, rate limits
 docs/SCORING.md         Score, grade caps, coverage, no-score rules
-tests/                  216 unittest tests (mocked upstreams, no network)
+tests/                  232 unittest tests (mocked upstreams, no network)
 CHANGELOG.md            Release history
 .github/workflows/      CI test workflow (see Testing)
 ```
@@ -264,13 +310,12 @@ CHANGELOG.md            Release history
 ## Testing
 
 ```bash
-python3 -m unittest discover -s tests -v   # 216 tests, ~2 seconds
+python3 -m unittest discover -s tests -v   # 232 tests, ~5 seconds
 ```
 
 Tests mock every upstream — no network, no keys. A GitHub Actions
-workflow (`.github/workflows/tests.yml`, Python 3.11/3.12) is included
-in this repo; it starts running once the workflow file is pushed with
-Workflows permission enabled on the GitHub App.
+workflow (`.github/workflows/tests.yml`, Python 3.11/3.12) runs the
+suite on every push.
 
 ## Deployment
 

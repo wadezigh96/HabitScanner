@@ -86,6 +86,95 @@ VULN = [
      'module a::m { public struct State has key {id:UID,total:u64} '
      'public entry fun mint(s:&mut State,a:u64){s.total+=a;} }',
      ("unguarded-mint",)),
+    # --- bypass patterns (28 Dec 2026, user: "Bypass juga") ---
+    ("sol self-call guard bypass", "solidity",
+     S + 'function admin() external {require(msg.sender==address(this));'
+         'fee=99;} function poke() external {this.admin();} }',
+     ("auth-bypass-self-call",)),
+    ("sol param guard bypass", "solidity",
+     S + 'modifier onlyOwner(address user){require(user==owner);_;} '
+         'function setFee(uint256 f) external onlyOwner(owner)'
+         '{require(f<=1000);fee=f;} }', ("auth-bypass-param-guard",)),
+    ("sol tautology guard bypass", "solidity",
+     S + 'modifier onlyOwner(){require(msg.sender!=address(0));_;} '
+         'function mint(uint256 a) external onlyOwner'
+         '{total+=a;bal[msg.sender]+=a;} }',
+     ("auth-bypass-weak-guard",)),
+    ("sol signature signer unchecked", "solidity",
+     S + 'mapping(address=>uint256) public nonces; '
+         'function claim(uint256 a,uint8 v,bytes32 r,bytes32 s) external '
+         '{address signer=ecrecover(keccak256(abi.encode(a,'
+         'nonces[msg.sender]++)),v,r,s); bal[msg.sender]+=a; total+=a;} }',
+     ("signature-signer-bypass",)),
+    ("sol allowance only gt zero", "solidity",
+     S + 'mapping(address=>mapping(address=>uint256)) public allowance; '
+         'function transferFrom(address from,address to,uint256 a) '
+         'external returns(bool){require(allowance[from][msg.sender]>0);'
+         'bal[from]-=a;bal[to]+=a;return true;} }',
+     ("allowance-bypass",)),
+    ("sol allowance never spent", "solidity",
+     S + 'mapping(address=>mapping(address=>uint256)) public allowance; '
+         'function transferFrom(address from,address to,uint256 a) '
+         'external returns(bool){require(allowance[from][msg.sender]>=a);'
+         'bal[from]-=a;bal[to]+=a;return true;} }',
+     ("allowance-bypass",)),
+    ("sol pause bypass alt path", "solidity",
+     S + 'bool public paused; modifier whenNotPaused(){require(!paused);_;} '
+         'modifier onlyOwner(){require(msg.sender==owner);_;} '
+         'function pause() external onlyOwner{paused=true;} '
+         'function withdraw() external whenNotPaused'
+         '{uint256 a=bal[msg.sender];bal[msg.sender]=0;'
+         'payable(msg.sender).transfer(a);} '
+         'function claim() external {uint256 a=bal[msg.sender];'
+         'bal[msg.sender]=0;payable(msg.sender).transfer(a);} }',
+     ("pause-bypass",)),
+    ("sol blacklist bypass transferFrom", "solidity",
+     S + 'mapping(address=>bool) public blacklist; '
+         'mapping(address=>mapping(address=>uint256)) public allowance; '
+         'function transfer(address to,uint256 a) external returns(bool)'
+         '{require(!blacklist[msg.sender]);bal[msg.sender]-=a;'
+         'bal[to]+=a;return true;} '
+         'function transferFrom(address from,address to,uint256 a) '
+         'external returns(bool){require(allowance[from][msg.sender]>=a);'
+         'allowance[from][msg.sender]-=a;bal[from]-=a;bal[to]+=a;'
+         'return true;} }', ("blacklist-bypass",)),
+    ("sol fee bypass gift path", "solidity",
+     S + 'function transfer(address to,uint256 a) external returns(bool)'
+         '{uint256 f=a*fee/100;bal[msg.sender]-=a;bal[to]+=a-f;'
+         'return true;} '
+         'function gift(address to,uint256 a) external '
+         '{bal[msg.sender]-=a;bal[to]+=a;} }', ("fee-bypass",)),
+    ("sol cross-function reentrancy guard bypass", "solidity",
+     S + 'bool locked; modifier nonReentrant(){require(!locked);'
+         'locked=true;_;locked=false;} '
+         'function withdraw() external nonReentrant'
+         '{uint256 a=bal[msg.sender];bal[msg.sender]=0;'
+         '(bool ok,)=msg.sender.call{value:a}("");require(ok);} '
+         'function claim() external {uint256 a=bal[msg.sender];'
+         'bal[msg.sender]=0;(bool ok,)=msg.sender.call{value:a}("");'
+         'require(ok);} }', ("reentrancy-guard-bypass",)),
+    ("sol oracle constant fallback", "solidity",
+     S + 'interface F{function latestRoundData() external view returns'
+         '(uint80,int256,uint256,uint256,uint80);} F feed; '
+         'function price() external view returns(int256)'
+         '{try feed.latestRoundData() returns(uint80,int256 p,uint256,'
+         'uint256 updatedAt,uint80){require(block.timestamp-updatedAt'
+         '<=3600);return p;}catch{return 1;}} }',
+     ("oracle-fallback-bypass",)),
+    ("sol role grant bypass", "solidity",
+     S + 'mapping(address=>bool) public admins; '
+         'modifier onlyOwner(){require(msg.sender==owner);_;} '
+         'function grantAdmin(address u) external onlyOwner'
+         '{admins[u]=true;} '
+         'function addAdmin(address u) external {admins[u]=true;} }',
+     ("role-bypass",)),
+    ("sol timelock direct setter bypass", "solidity",
+     S + 'uint256 public delay; mapping(bytes32=>uint256) public eta; '
+         'modifier onlyOwner(){require(msg.sender==owner);_;} '
+         'function queue() external onlyOwner'
+         '{eta[bytes32(0)]=block.timestamp+delay;} '
+         'function setFee(uint256 f) external {require(f<=1000);fee=f;} }',
+     ("timelock-bypass",)),
     ("ton tact mint no sender check", "ton_source",
      'contract C { total:Int as uint64; '
      'receive("mint"){self.total+=100;} }', ("ton-unguarded",)),
@@ -138,6 +227,63 @@ SAFE = [
      'public struct State has key {id:UID,total:u64} '
      'public entry fun mint(_:&AdminCap,s:&mut State,a:u64)'
      '{s.total+=a;} }'),
+    ("sol param guard passes sender", "solidity",
+     S + 'modifier onlyOwner(address user){require(user==owner);_;} '
+         'function setFee(uint256 f) external onlyOwner(msg.sender)'
+         '{require(f<=1000);fee=f;} }'),
+    ("sol self-call via guarded entry", "solidity",
+     S + 'modifier onlyOwner(){require(msg.sender==owner);_;} '
+         'function admin() external {require(msg.sender==address(this));'
+         'fee=99;} function poke() external onlyOwner{this.admin();} }'),
+    ("sol signature signer bound", "solidity",
+     S + 'mapping(address=>uint256) public nonces; '
+         'function claim(uint256 a,uint8 v,bytes32 r,bytes32 s) external '
+         '{address signer=ecrecover(keccak256(abi.encode(a,'
+         'nonces[msg.sender]++)),v,r,s); '
+         'require(signer!=address(0)&&signer==owner);'
+         'bal[msg.sender]+=a;} }'),
+    ("sol pause on both paths", "solidity",
+     S + 'bool public paused; bool locked; '
+         'modifier whenNotPaused(){require(!paused);_;} '
+         'modifier nonReentrant(){require(!locked);locked=true;_;'
+         'locked=false;} '
+         'modifier onlyOwner(){require(msg.sender==owner);_;} '
+         'function pause() external onlyOwner{paused=true;} '
+         'function withdraw() external whenNotPaused nonReentrant'
+         '{uint256 a=bal[msg.sender];bal[msg.sender]=0;'
+         '(bool ok,)=msg.sender.call{value:a}("");require(ok);} '
+         'function claim() external whenNotPaused nonReentrant'
+         '{uint256 a=bal[msg.sender];bal[msg.sender]=0;'
+         '(bool ok,)=msg.sender.call{value:a}("");require(ok);} }'),
+    ("sol blacklist on both paths", "solidity",
+     S + 'mapping(address=>bool) public blacklist; '
+         'mapping(address=>mapping(address=>uint256)) public allowance; '
+         'function transfer(address to,uint256 a) external returns(bool)'
+         '{require(!blacklist[msg.sender]);bal[msg.sender]-=a;'
+         'bal[to]+=a;return true;} '
+         'function transferFrom(address from,address to,uint256 a) '
+         'external returns(bool){require(!blacklist[from]);'
+         'require(allowance[from][msg.sender]>=a);'
+         'allowance[from][msg.sender]-=a;bal[from]-=a;bal[to]+=a;'
+         'return true;} }'),
+    ("sol fee on both paths", "solidity",
+     S + 'function transfer(address to,uint256 a) external returns(bool)'
+         '{uint256 f=a*fee/100;bal[msg.sender]-=a;bal[to]+=a-f;'
+         'return true;} '
+         'function gift(address to,uint256 a) external '
+         '{uint256 f=a*fee/100;bal[msg.sender]-=a;bal[to]+=a-f;} }'),
+    ("sol role grant guarded", "solidity",
+     S + 'mapping(address=>bool) public admins; '
+         'modifier onlyOwner(){require(msg.sender==owner);_;} '
+         'function grantAdmin(address u) external onlyOwner'
+         '{require(u!=address(0));admins[u]=true;} }'),
+    ("sol timelock only setter", "solidity",
+     S + 'uint256 public delay; mapping(bytes32=>uint256) public eta; '
+         'modifier onlyOwner(){require(msg.sender==owner);_;} '
+         'function queue() external onlyOwner'
+         '{eta[bytes32(0)]=block.timestamp+delay;} '
+         'function setFee(uint256 f) external onlyTimelock'
+         '{require(f<=1000);fee=f;} }'),
     ("ton tact sender check", "ton_source",
      'contract C { owner:Address; total:Int as uint64; '
      'receive("mint"){require(sender()==self.owner,"no");'

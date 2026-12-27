@@ -95,12 +95,52 @@ class _Lines:
 
 # ------------------------------------------------------------------ model
 
-_SENDER_CHECK = re.compile(
-    r"_checkOwner|_checkRole|checkOwner|hasRole\s*\([^)]*msg\.sender|"
-    r"msg\.sender\s*(==|!=)|==\s*msg\.sender|!=\s*msg\.sender|"
-    r"_msgSender\s*\(\s*\)\s*(==|!=)|owner\s*\(\s*\)\s*==\s*msg\.sender|"
-    r"require\s*\([^;]*(msg\.sender|_msgSender)|"
-    r"if\s*\([^)]*(msg\.sender|_msgSender)[^)]*\)\s*(revert|throw)")
+def _sender_check(body):
+    """True only for a check that binds msg.sender to a privileged
+    identity. Tautologies (msg.sender != address(0)), self-call checks
+    (msg.sender == address(this)) and tx.origin are NOT auth guards:
+    they are classic bypass shapes, handled by the bypass checks."""
+    if re.search(r"_checkOwner|_checkRole|checkOwner|"
+                 r"hasRole\s*\([^)]*msg\.sender|"
+                 r"require\s*\(\s*\w+\s*\[\s*msg\.sender\s*\]|"
+                 r"if\s*\(\s*!\s*\w+\s*\[\s*msg\.sender\s*\]\)"
+                 r"\s*(revert|throw)|"
+                 r"\b(isAdmin|isOwner|isOperator|isMinter|isPauser|"
+                 r"isGuardian)\s*\(\s*msg\.sender\s*\)", body):
+        return True
+    for m in re.finditer(
+            r"(?:msg\.sender|_msgSender\s*\(\s*\))\s*==\s*"
+            r"(address\s*\([^)]*\)|[A-Za-z_]\w*(?:\s*\(\s*\))?)|"
+            r"([A-Za-z_]\w*(?:\s*\(\s*\))?)\s*==\s*"
+            r"(?:msg\.sender|_msgSender\s*\(\s*\))", body):
+        other = (m.group(1) or m.group(2) or "").replace(" ", "")
+        if other not in ("address(0)", "address(this)", "tx.origin"):
+            return True
+    # if (msg.sender != admin) revert(); — inequality guard with revert
+    for m in re.finditer(
+            r"if\s*\(\s*(?:msg\.sender|_msgSender\s*\(\s*\))\s*!="
+            r"\s*([A-Za-z_]\w*(?:\s*\(\s*\))?|address\s*\([^)]*\))"
+            r"\s*\)\s*(?:\{\s*)?(revert|throw)", body):
+        other = m.group(1).replace(" ", "")
+        if other not in ("address(0)", "address(this)", "tx.origin"):
+            return True
+    return False
+
+
+class _SenderCheck:
+    """Drop-in for the old _SENDER_CHECK regex: .search returns a
+    match-like object (truthy, .start()) or None."""
+    @staticmethod
+    def search(body):
+        body = body or ""
+        if not _sender_check(body):
+            return None
+        m = re.search(r"msg\.sender|_msgSender|_checkOwner|_checkRole",
+                      body)
+        return m if m else re.match("", body)
+
+
+_SENDER_CHECK = _SenderCheck
 _GUARD_MOD = re.compile(
     r"^only[A-Z_]|^only$|auth|guard|restricted|governance|multisig", re.I)
 _REENTRANCY_MOD = re.compile(r"nonReentrant|reentrancy|lock", re.I)
@@ -126,6 +166,11 @@ _SENSITIVE = [
                 re.I), "high", "fund recipient"),
     (re.compile(r"maxTx|maxWallet|limit|threshold", re.I),
      "medium", "trading limit"),
+    (re.compile(r"^(roles?|admins|operators|minters|pausers|permissions|"
+                r"isAdmin|isOperator)$", re.I),
+     "critical", "role/admin membership"),
+    (re.compile(r"^(delay|timelockDelay|minDelay|eta|queued|timelock)$",
+                re.I), "high", "timelock"),
 ]
 
 
@@ -165,13 +210,14 @@ class Function:
 
 class Contract:
     __slots__ = ("name", "kind", "bases", "state_vars", "functions",
-                 "modifiers")
+                 "modifiers", "modifier_params")
 
     def __init__(self, name, kind, bases):
         self.name, self.kind, self.bases = name, kind, bases
         self.state_vars = {}    # name -> declaration text
         self.functions = []
         self.modifiers = {}     # name -> body
+        self.modifier_params = {}  # name -> [param names]
 
 
 def _parse_header(header):
@@ -304,6 +350,9 @@ def parse(src):
                 body = src[j + 1:block_end]
                 if fkind == "modifier":
                     c.modifiers[fname] = body
+                    c.modifier_params[fname] = [
+                        t.strip().split()[-1].lstrip("*")
+                        for t in params.split(",") if t.strip()]
                 else:
                     vis, mut, mods = _tail_tokens(tail)
                     _payable = bool(re.search(r"\bpayable\b", tail))
@@ -477,6 +526,183 @@ def deep_audit(src):
             if cat:
                 writers.setdefault((c.name, var), []).append(f)
 
+    # ---- bypass pre-analysis: guards that look like access control
+    # but can be walked around. A specific bypass finding replaces the
+    # generic unguarded finding for the same function (no double count).
+    bypass_replace = set()
+    _timelock_cache = {}
+
+    def _mod_args(f, mname):
+        m = re.search(r"\b" + re.escape(mname) + r"\s*\(([^)]*)\)",
+                      f.header)
+        if not m:
+            return []
+        return [a.strip() for a in m.group(1).split(",") if a.strip()]
+
+    def _sensitive_action(c, f):
+        if any(cat for _v, _p, cat in f.writes) or re.match(
+                r"mint|burn|withdraw|sweep|rescue|recover|drain|"
+                r"upgrade|setImplementation|claim", f.name):
+            return True
+        body_all = _body_plus_helpers(c, f)
+        return "_mint(" in body_all or "_burn(" in body_all
+
+    # self-call targets: require(msg.sender == address(this))
+    _self_rx = re.compile(
+        r"msg\.sender\s*==\s*address\s*\(\s*this\s*\)|"
+        r"address\s*\(\s*this\s*\)\s*==\s*msg\.sender")
+    _this_callers = {}
+    for _c2, _g in pairs:
+        if _g.public:
+            for _t in re.findall(r"this\s*\.\s*(\w+)\s*\(", _g.body):
+                _this_callers.setdefault(_t, []).append(_g)
+    for c, f in pairs:
+        if not f.public or c.kind == "interface":
+            continue
+        mod_bodies = [c.modifiers[m] for m in f.modifiers
+                      if m in c.modifiers]
+        if not (_self_rx.search(f.body)
+                or any(_self_rx.search(b) for b in mod_bodies)):
+            continue
+        callers = [g for g in _this_callers.get(f.name, [])
+                   if g is not f]
+        if callers and all(g.guarded for g in callers):
+            f.guarded = True  # only reachable via a guarded entry
+            continue
+        if callers and _sensitive_action(c, f):
+            bypass_replace.add(id(f))
+            add(("bypass-self", c.name, f.name),
+                "deep-auth-bypass-self-call",
+                f"Deep audit: {f.name}() self-call guard is bypassable "
+                f"via public {callers[0].name}()",
+                "critical", "high", f.header,
+                "Bypass check: this function trusts "
+                "msg.sender == address(this), but a public unguarded "
+                f"function ({callers[0].name}()) calls it via this., "
+                "so anyone can trigger the privileged path.",
+                "// Check the real caller, and make the helper internal:\n"
+                "function _admin() internal { /* privileged logic */ }\n"
+                "function admin() external onlyOwner { _admin(); }",
+                f.line, f.end_line)
+
+    for c, f in pairs:
+        if not f.public or c.kind == "interface" or f.view:
+            continue
+        if id(f) in bypass_replace or not _sensitive_action(c, f):
+            continue
+        body_all = _body_plus_helpers(c, f)
+        # parameter guard: modifier checks a parameter against the
+        # privileged identity; safe only if msg.sender is passed.
+        param_bypass = None
+        for mname in f.modifiers:
+            if mname not in c.modifiers:
+                continue
+            mbody = c.modifiers[mname]
+            for idx, pname in enumerate(
+                    c.modifier_params.get(mname, [])):
+                if re.search(r"\b" + re.escape(pname) +
+                             r"\s*==\s*\w+|\w+\s*==\s*" +
+                             re.escape(pname) + r"\b", mbody):
+                    args = _mod_args(f, mname)
+                    arg = args[idx] if idx < len(args) else ""
+                    if arg.replace(" ", "") in (
+                            "msg.sender", "_msgSender()"):
+                        f.guarded = True
+                    elif arg:
+                        param_bypass = (mname, pname, arg)
+        if f.guarded:
+            continue
+        if param_bypass:
+            mname, pname, arg = param_bypass
+            bypass_replace.add(id(f))
+            add(("bypass-param", c.name, f.name),
+                "deep-auth-bypass-param-guard",
+                f"Deep audit: {f.name}() guard checks parameter "
+                f"'{pname}', called with '{arg}' — not msg.sender",
+                "critical", "high", f.header,
+                "Bypass check: the modifier compares its parameter to "
+                "the privileged identity, but this call site passes "
+                f"'{arg}' instead of msg.sender, so the check passes "
+                "for every caller.",
+                f"// Pass the caller, or check msg.sender in the "
+                f"modifier:\nmodifier {mname}() {{\n"
+                "    require(msg.sender == owner, \"not owner\"); _; }",
+                f.line, f.end_line)
+            continue
+        # weak/tautology guard: guard-like modifier or body check that
+        # binds nobody (msg.sender != address(0), tx.origin).
+        weak = None
+        for mname in f.modifiers:
+            if mname in c.modifiers and _GUARD_MOD.search(mname):
+                mbody = c.modifiers[mname]
+                if not _sender_check(mbody) and re.search(
+                        r"msg\.sender\s*!=\s*address\s*\(\s*0\s*\)|"
+                        r"tx\.origin", mbody):
+                    weak = mname
+        if weak is None and re.search(
+                r"require\s*\([^;]*tx\.origin\s*==", f.body):
+            weak = "tx.origin"
+        if weak:
+            bypass_replace.add(id(f))
+            add(("bypass-weak", c.name, f.name),
+                "deep-auth-bypass-weak-guard",
+                f"Deep audit: {f.name}() guard ({weak}) does not bind "
+                "the caller — bypassable by anyone",
+                "critical", "high", f.header,
+                "Bypass check: the only access check is a tautology "
+                "(msg.sender != address(0)) or tx.origin, neither of "
+                "which identifies a privileged caller.",
+                "modifier onlyOwner() {\n"
+                "    require(msg.sender == owner, \"not owner\"); _; }",
+                f.line, f.end_line)
+            continue
+        # role-membership bypass: writing roles/admins unguarded
+        role_vars = [var for var, _p, cat in f.writes
+                     if cat and cat[1] == "role/admin membership"]
+        if role_vars and not f.guarded:
+            bypass_replace.add(id(f))
+            add(("bypass-role", c.name, f.name),
+                "deep-role-bypass",
+                f"Deep audit: {f.name}() grants role/admin membership "
+                f"('{role_vars[0]}') without access control",
+                "critical", "high", f.header,
+                "Bypass check: anyone can write themselves into the "
+                "role/admin set through this public function, whatever "
+                "guard the official grant function has.",
+                "function grantAdmin(address u) external onlyOwner {\n"
+                "    require(u != address(0), \"zero\");\n"
+                "    admins[u] = true;\n}",
+                f.line, f.end_line)
+            continue
+        # timelock bypass: direct sensitive write while a timelock /
+        # queue exists in the same contract
+        if id(c) not in _timelock_cache:
+            _timelock_cache[id(c)] = bool(
+                re.search(r"timelock|queue|eta|delay",
+                          " ".join(c.state_vars), re.I)
+                or any(re.match(r"queue|execute|schedule", g.name)
+                       for g in c.functions))
+        has_timelock = _timelock_cache[id(c)]
+        sens_vars = [var for var, _p, cat in f.writes if cat]
+        if (has_timelock and sens_vars and not f.guarded
+                and not re.match(r"queue|execute|schedule|cancel",
+                                 f.name)):
+            bypass_replace.add(id(f))
+            add(("bypass-timelock", c.name, f.name),
+                "deep-timelock-bypass",
+                f"Deep audit: {f.name}() writes '{sens_vars[0]}' "
+                "directly, bypassing the timelock/queue",
+                "high", "high", f.header,
+                "Bypass check: this contract has a timelock/queue, but "
+                "a public unguarded function changes the same sensitive "
+                "state immediately, so the delay protects nothing.",
+                "// Route the change through the timelock only:\n"
+                "function setFee(uint256 f) external onlyTimelock {\n"
+                "    require(f <= MAX_FEE_BPS, \"fee too high\");\n"
+                "    fee = f;\n}",
+                f.line, f.end_line)
+            continue
+
     for c, f in pairs:
         if c.kind == "interface":
             continue
@@ -523,7 +749,7 @@ def deep_audit(src):
             continue
 
         # -- upgrade authority
-        if is_upgrade:
+        if is_upgrade and id(f) not in bypass_replace:
             empty_auth = (f.name == "_authorizeUpgrade"
                           and not f.guarded
                           and len(re.sub(r"\s|//.*", "", f.body)) < 40)
@@ -547,7 +773,7 @@ def deep_audit(src):
                                      "fallback"))
         if is_mint and backed_mint:
             is_mint = False  # 1:1 ETH-backed wrap, public by design
-        if is_mint:
+        if is_mint and id(f) not in bypass_replace:
             if not f.guarded:
                 add(("mint", c.name, f.name),
                     "deep-unguarded-mint",
@@ -576,7 +802,7 @@ def deep_audit(src):
                         "can inflate without limit.",
                         "// Immutable MAX_SUPPLY checked inside mint().",
                         f.line, f.end_line)
-        if is_burn and not f.guarded and re.search(
+        if is_burn and id(f) not in bypass_replace and not f.guarded and re.search(
                 r"_burn\s*\(\s*(?!msg\.sender)", body_all):
             add(("burn", c.name, f.name),
                 "deep-unguarded-burn",
@@ -589,7 +815,7 @@ def deep_audit(src):
                 f.line, f.end_line)
 
         # -- withdraw / sweep without guard (own-balance excluded)
-        if is_withdraw and not f.guarded:
+        if is_withdraw and id(f) not in bypass_replace and not f.guarded:
             own_balance = bool(re.search(
                 r"\w+\s*\[\s*msg\.sender\s*\]|"
                 r"_burn\s*\(\s*msg\.sender", body_all))
@@ -608,7 +834,8 @@ def deep_audit(src):
                     f.line, f.end_line)
 
         # -- unguarded sensitive state writes (+ paired-setter asymmetry)
-        if not f.guarded and f.name not in ("constructor",):
+        if (not f.guarded and id(f) not in bypass_replace
+                and f.name not in ("constructor",)):
             done_vars = set()
             for var, _pos, cat in f.writes:
                 if not cat or var in done_vars:
@@ -843,6 +1070,222 @@ def deep_audit(src):
                 "// Fixed trusted implementation only, guarded upgrade "
                 "path (proxy pattern).",
                 f.line, f.end_line)
+
+    # ---- bypass checks across functions / mechanisms ----
+    def _param_names(f):
+        return re.findall(r"\b(?:address|uint\d*|int\d*|bool|bytes32)"
+                          r"(?:\s+(?:calldata|memory))?\s+(\w+)", f.params)
+
+    def _balance_vars(f):
+        body = f.body_all or f.body
+        deb = set(re.findall(r"(\w+)\s*\[[^\]]+\]\s*(?:-=|=\s*0\b)", body))
+        cred = set(re.findall(r"(\w+)\s*\[[^\]]+\]\s*\+=", body))
+        return deb, cred
+
+    def _pause_checked(c, f):
+        if any(re.search(r"whenNotPaused|notPaused", m, re.I)
+               for m in f.modifiers):
+            return True
+        body = f.body_all or f.body
+        if re.search(r"require\s*\(\s*!\s*\w*[Pp]aused|"
+                     r"if\s*\(\s*\w*[Pp]aused\s*\)\s*(revert|throw)|"
+                     r"_requireNotPaused|requireNotPaused", body):
+            return True
+        return any(m in c.modifiers and re.search(
+            r"!\s*\w*[Pp]aused|\w*[Pp]aused\s*\)\s*(revert|throw)",
+            c.modifiers[m]) for m in f.modifiers)
+
+    for c, f in pairs:
+        if not f.public or c.kind == "interface":
+            continue
+        body_all = _body_plus_helpers(c, f)
+        ev = f.header
+
+        # -- signature signer bypass: recovered signer never bound to
+        # an expected identity (only != address(0), or not checked)
+        rec = re.search(
+            r"(?:address\s+)?(\w+)\s*=\s*(?:ecrecover|ECDSA\.recover|"
+            r"tryRecover)\s*\(", body_all) if (
+            "ecrecover" in body_all or "recover" in body_all) else None
+        if rec or ("ecrecover" in body_all
+                   and re.search(r"ecrecover\s*\(|ECDSA\.recover",
+                                 body_all)):
+            var = rec.group(1) if rec else None
+            bound = False
+            if var:
+                bound = bool(re.search(
+                    r"\b" + re.escape(var) + r"\s*==\s*(?!address\s*\(\s*0)"
+                    r"\w+|\w+\s*==\s*" + re.escape(var) + r"\b|"
+                    r"\w+\s*\[\s*" + re.escape(var) + r"\s*\]", body_all))
+            else:
+                bound = bool(re.search(
+                    r"(?:ecrecover|ECDSA\.recover)\s*\([^;]*\)\s*==\s*"
+                    r"(?!address\s*\(\s*0)\w+", body_all))
+            if not bound:
+                add(("bypass-sig", c.name, f.name),
+                    "deep-signature-signer-bypass",
+                    f"Deep audit: {f.name}() recovers a signer but "
+                    "never checks who it is",
+                    "critical", "high", ev,
+                    "Bypass check: signature recovery runs, but the "
+                    "recovered address is never compared to the "
+                    "expected signer/owner/caller (a != address(0) "
+                    "check is not identity), so any valid signature "
+                    "from anyone is accepted.",
+                    "address signer = ECDSA.recover(hash, signature);\n"
+                    "require(signer != address(0) && signer == owner,\n"
+                    "        \"bad signer\");",
+                    f.line, f.end_line)
+
+        # -- allowance bypass in transferFrom implementations
+        if f.name == "transferFrom" and f.writes:
+            names = _param_names(f)
+            frm = names[0] if names else "from"
+            amt = names[2] if len(names) > 2 else "amount"
+            self_only = bool(re.search(
+                re.escape(frm) + r"\s*==\s*msg\.sender|"
+                r"msg\.sender\s*==\s*" + re.escape(frm), body_all))
+            spent = bool(re.search(
+                r"_spendAllowance|super\.transferFrom|"
+                r"allowances?\s*\[[^\]]+\]\s*\[[^\]]+\]\s*"
+                r"(-=|=[^;]*-\s*" + re.escape(amt) + r"\b)|"
+                r"_decreaseAllowance", body_all))
+            correct_key = bool(re.search(
+                r"allowances?\s*\[\s*" + re.escape(frm) +
+                r"\s*\]\s*\[\s*msg\.sender\s*\]|_spendAllowance|"
+                r"super\.transferFrom", body_all))
+            any_key = bool(re.search(
+                r"allowances?\s*\[[^\]]+\]\s*\[[^\]]+\]", body_all))
+            weak_check = bool(re.search(
+                r"allowances?\s*\[[^\]]+\]\s*\[[^\]]+\]\s*"
+                r"(>\s*0|!=\s*0|>=\s*1\b)", body_all)) and not re.search(
+                r">=\s*" + re.escape(amt) + r"\b|<\s*" +
+                re.escape(amt) + r"\b[^;]*revert", body_all)
+            if not self_only and any_key and (
+                    weak_check or not correct_key or not spent):
+                why = ("only checks allowance > 0, not >= amount"
+                       if weak_check else
+                       "reads the wrong allowance key (not "
+                       f"allowance[{frm}][msg.sender])"
+                       if not correct_key else
+                       "checks the allowance but never spends/"
+                       "decrements it, so one approval can be reused "
+                       "until the balance is empty")
+                add(("bypass-allowance", c.name, f.name),
+                    "deep-allowance-bypass",
+                    f"Deep audit: transferFrom() allowance bypass — "
+                    f"{why}",
+                    "critical", "high", ev,
+                    "Bypass check: this transferFrom " + why + ".",
+                    "uint256 allowed = allowance[from][msg.sender];\n"
+                    "require(allowed >= amount, \"allowance\");\n"
+                    "if (allowed != type(uint256).max)\n"
+                    "    allowance[from][msg.sender] = allowed - amount;",
+                    f.line, f.end_line)
+
+        # -- oracle fallback bypass: constant or spot price on failure
+        if "latestRoundData" in body_all and re.search(
+                r"latestRoundData\s*\(", body_all) and (
+                re.search(r"catch[^{]*\{[^}]*return\s+\d", body_all)
+                or re.search(r"getReserves\s*\(|\.slot0\s*\(",
+                             body_all)):
+            add(("bypass-oracle", c.name, f.name),
+                "deep-oracle-fallback-bypass",
+                f"Deep audit: {f.name}() falls back to a constant/spot "
+                "price when the feed fails",
+                "high", "high", ev,
+                "Bypass check: when Chainlink reverts or is stale this "
+                "function returns a hardcoded or spot-pool price "
+                "instead of reverting, so valuation can be forced to "
+                "a wrong price.",
+                "// Revert on feed failure/staleness, or fall back to a\n"
+                "// second checked feed — never a constant/spot price:\n"
+                "require(updatedAt != 0 && block.timestamp - updatedAt\n"
+                "        <= heartbeat, \"stale\");",
+                f.line, f.end_line)
+
+    # Paired-path bypasses: pause / blacklist / fee / reentrancy guard
+    # applied on one balance-moving path, absent on an equivalent one.
+    for c in contracts:
+        if c.kind == "interface" or len(c.functions) > 1500:
+            continue  # paired-path analysis is bounded (perf)
+        pub = [f for f in c.functions if f.public and not f.view]
+        movers = []
+        for f in pub:
+            deb, cred = _balance_vars(f)
+            if deb and (cred or f.calls):
+                movers.append((f, deb, cred))
+        paused_paths = [(f, deb) for f, deb, _cr in movers
+                        if _pause_checked(c, f)]
+        blacklist_paths = [
+            (f, deb) for f, deb, _cr in movers
+            if re.search(r"blacklist|blocklist|denylist|banned",
+                         f.body_all or f.body, re.I)
+            and re.search(r"require\s*\(\s*!\s*\w*(blacklist|blocklist|"
+                          r"denylist|banned)|if\s*\([^)]*(blacklist|"
+                          r"blocklist|denylist)[^)]*\)\s*(revert|throw)",
+                          f.body_all or f.body, re.I)]
+        fee_paths = [
+            (f, deb) for f, deb, _cr in movers
+            if re.search(r"\*\s*\w*(fee|tax)\w*\s*/|"
+                         r"(fee|tax)\w*\s*=\s*[^;]*\*",
+                         f.body_all or f.body, re.I)]
+        for f, deb, _cred in movers:
+            if re.match(r"pause|unpause|set|update|grant|revoke",
+                        f.name):
+                continue
+            for label, paths, checked, fid, sev, fix in (
+                ("pause", paused_paths, _pause_checked(c, f),
+                 "deep-pause-bypass", "high",
+                 "function claim() external whenNotPaused { ... }\n"
+                 "// apply the pause check to every fund-moving path"),
+                ("blacklist", blacklist_paths, bool(re.search(
+                    r"blacklist|blocklist|denylist|banned",
+                    f.body_all or f.body, re.I)),
+                 "deep-blacklist-bypass", "high",
+                 "require(!blacklist[from], \"blacklisted\");\n"
+                 "// check the debited account on every transfer path"),
+                ("fee", fee_paths, bool(re.search(
+                    r"fee|tax", f.body_all or f.body, re.I)),
+                 "deep-fee-bypass", "medium",
+                 "// Apply the same fee on every transfer path, or\n"
+                 "// remove the fee-free equivalent function."),
+            ):
+                others = [g for g, gdeb in paths
+                          if g is not f and (gdeb & deb)]
+                if others and not checked:
+                    add((fid, c.name, f.name), fid,
+                        f"Deep audit: {f.name}() bypasses the {label} "
+                        f"applied in {others[0].name}()",
+                        sev, "high" if label != "fee" else "medium",
+                        f.header,
+                        f"Bypass check: {others[0].name}() enforces "
+                        f"the {label} on the same balances, this "
+                        "equivalent public path does not, so the "
+                        f"{label} can be walked around.",
+                        fix, f.line, f.end_line)
+        # cross-function reentrancy-guard bypass
+        nr_paths = [(f, {v for v, _p, _cat in f.writes})
+                    for f in pub if f.non_reentrant and f.calls]
+        for f in pub:
+            if f.non_reentrant or not f.calls:
+                continue
+            fvars = {v for v, _p, _cat in f.writes}
+            others = [g for g, gvars in nr_paths
+                      if g is not f and (gvars & fvars)]
+            if others:
+                add(("bypass-xreentrancy", c.name, f.name),
+                    "deep-reentrancy-guard-bypass",
+                    f"Deep audit: {f.name}() has no reentrancy guard "
+                    f"while {others[0].name}() does (shared state)",
+                    "medium", "medium", f.header,
+                    "Bypass check: both functions move funds against "
+                    "the same state, but only one is nonReentrant — "
+                    "a receiver can re-enter through the unguarded "
+                    "path while the guarded one is mid-call.",
+                    "function claim() external nonReentrant { ... }\n"
+                    "// one shared guard for every fund-moving path",
+                    f.line, f.end_line)
 
     # Access matrix + fund-flow summary (meta only, no score impact):
     # which public functions are sensitive / can move funds out, and

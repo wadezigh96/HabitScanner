@@ -691,6 +691,17 @@ def scan_solidity(src):
         "deep-unguarded-upgrade": {"unguarded-setter"},
         "deep-unguarded-delegatecall": {"delegatecall"},
         "deep-signature-replay": {"ecrecover-unchecked", "permit-replay"},
+        "deep-auth-bypass-weak-guard": {"tx-origin", "unguarded-setter",
+                                        "unguarded-mint", "uncapped-mint"},
+        "deep-auth-bypass-param-guard": {"unguarded-setter",
+                                         "unguarded-mint", "uncapped-mint"},
+        "deep-auth-bypass-self-call": {"unguarded-setter",
+                                       "unguarded-mint", "uncapped-mint"},
+        "deep-role-bypass": {"unguarded-setter"},
+        "deep-timelock-bypass": {"unguarded-setter"},
+        "deep-signature-signer-bypass": {"ecrecover-unchecked"},
+        "deep-oracle-fallback-bypass": {"spot-price-oracle",
+                                        "chainlink-staleness"},
     }
     # Structural proof beats regex suspicion: if deep audit proved a
     # function guarded / nonReentrant, drop regex findings inside it

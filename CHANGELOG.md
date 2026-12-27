@@ -1,5 +1,36 @@
 # Changelog
 
+## Unreleased
+- Bypass detection (Solidity Deep Audit): guards that look like access
+  control but can be walked around are now flagged with specific
+  remediation — parameter guards called with something other than
+  msg.sender, tautology (msg.sender != address(0)) / tx.origin guards,
+  self-call guards (msg.sender == address(this)) reachable via a
+  public function, recovered signers never bound to an expected
+  identity, transferFrom allowance bypasses (only > 0 checked, wrong
+  allowance key, or allowance never spent), pause/blacklist/fee and
+  reentrancy-guard protections missing on an equivalent balance-moving
+  path, oracle constant/spot-price fallbacks, unguarded role/admin
+  grants, and direct sensitive setters that skip an existing
+  timelock/queue. Corpus vulnerable/safe pairs added for each pattern;
+  specific bypass findings replace the generic unguarded finding for
+  the same function (no double count). Benchmarks unchanged: USDC
+  Ethereum 45/D, WETH Robinhood 0/F, no new bypass findings on either.
+  README "Why developers use it" now mentions bypass detection.
+  Still a scanner, not an audit; it cannot catch every bypass.
+- README: added a "Why developers use it" section near the top —
+  one-scan benefits (bugs and risky controls from small to critical,
+  evidence line + severity + explanation per finding, a
+  copy-ready fix/remediation for every finding, 0–100 risk score,
+  9 EVM chains / 16 scan kinds, free with no sign-up or API key,
+  website + CLI + MCP), with the honest limits stated in the same
+  section: early stage, not an audit, cannot catch every bug, a
+  clean result never guarantees safety.
+- README/docs numbers aligned with v1.6.0: test count 216/229 -> 232
+  (badge, layout, testing, architecture), USDC example updated to the
+  verified Deep Audit benchmark 45/D (was 27/F), CI described as
+  running on every push.
+
 ## 1.6.0 — 2026-12-28
 - Corpus accuracy pass (vulnerable vs safe pairs per language in
   `tests/test_corpus.py`, now permanent): fixed real false negatives —
