@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Contract Bug Scanner — pattern-based scanner for Solidity/EVM (incl.
-X Layer), Rust/Solana, NEAR (Rust/near-sdk), Sui (Move) and Zcash
-(transparent-address hygiene + Rust/Zcash source).
+X Layer), Rust/Solana, NEAR (Rust/near-sdk), Sui (Move), Zcash
+(transparent-address hygiene + Rust/Zcash source) and Stellar/Soroban
+(contract-id instance/Wasm checks + Rust/soroban-sdk source).
 
 Python standard library only. This is NOT an audit: it flags known risky
 patterns and code misalignment, each with remediation guidance. A clean
@@ -485,6 +486,10 @@ def scan_rust(src):
             r"near_sdk|#\[near_bindgen\]|env::predecessor_account_id|"
             r"near_contract_standards", src):
         return scan_near_source(src)
+    if not is_anchor and re.search(
+            r"soroban_sdk|#\[contract\]|#\[contractimpl\]|"
+            r"soroban_token_sdk|Env::default\(\)\.register", src):
+        return scan_soroban_source(src)
     _todo = todo_finding(src)
     src = strip_rust_test_modules(strip_comments(src))
 
@@ -2079,8 +2084,440 @@ def scan_zcash_source(src):
     return summarize("zcash_source", f, {"lines": len(ls), "zcash": True})
 
 
+# ------------------------------------------------------------ Stellar/XLM
+# Soroban contract ids are strkeys: version byte + 32-byte payload +
+# CRC16-XModem (little-endian), base32 without padding (56 chars).
+# Version bytes: contract C... = 16, account G... = 48, secret S... = 144,
+# muxed account M... = 96. Instance/code entries are read from the public
+# mainnet Soroban RPC (getLedgerEntries) and the XDR is parsed by hand.
+STELLAR_RPC = "https://mainnet.sorobanrpc.com"
+_STRKEY_VERSIONS = {16: "contract", 48: "account", 144: "secret", 96: "muxed"}
+
+
+def _crc16_xmodem(data):
+    crc = 0
+    for b in data:
+        crc ^= b << 8
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x1021) & 0xFFFF if crc & 0x8000 else (crc << 1) & 0xFFFF
+    return crc
+
+
+def parse_stellar_contract_id(address):
+    """Validate a Soroban contract id; return its 32-byte payload."""
+    address = (address or "").strip()
+    if address.startswith(("S", "s")) and len(address) == 56:
+        raise ValueError("That looks like a Stellar SECRET key (S...). Never "
+                         "paste it anywhere — rotate the account if you shared "
+                         "it. Paste the contract id (C...) instead.")
+    if len(address) != 56 or not re.fullmatch(r"[A-Z2-7]{56}", address):
+        raise ValueError("Invalid Stellar contract id (expected 56 chars, "
+                         "starting with C).")
+    try:
+        raw = base64.b32decode(address)
+    except Exception:
+        raise ValueError("Invalid Stellar contract id (not valid base32).")
+    if len(raw) != 35:
+        raise ValueError("Invalid Stellar contract id (wrong length).")
+    version, payload = raw[0], raw[1:33]
+    if _crc16_xmodem(raw[:33]) != int.from_bytes(raw[33:], "little"):
+        raise ValueError("Invalid Stellar contract id (checksum mismatch — "
+                         "check for typos).")
+    if version == 48:
+        raise ValueError("That is a Stellar account address (G...), not a "
+                         "contract. Paste the Soroban contract id (C...) — "
+                         "accounts have no contract code to scan.")
+    if version == 144:
+        raise ValueError("That is a Stellar SECRET key (S...). Never paste it "
+                         "anywhere — rotate the account if you shared it. "
+                         "Paste the contract id (C...) instead.")
+    if version != 16:
+        kind = _STRKEY_VERSIONS.get(version, f"version {version}")
+        raise ValueError(f"That is a Stellar {kind} strkey, not a contract. "
+                         "Paste the Soroban contract id (C...).")
+    return payload
+
+
+class _Xdr:
+    """Minimal big-endian XDR reader (u32 + fixed bytes only)."""
+    def __init__(self, data):
+        self.data, self.off = data, 0
+
+    def u32(self):
+        if self.off + 4 > len(self.data):
+            raise ValueError("truncated XDR")
+        v = int.from_bytes(self.data[self.off:self.off + 4], "big")
+        self.off += 4
+        return v
+
+    def take(self, n):
+        if self.off + n > len(self.data):
+            raise ValueError("truncated XDR")
+        v = self.data[self.off:self.off + n]
+        self.off += n
+        return v
+
+
+def _stellar_ledger_entries(keys):
+    """getLedgerEntries for raw LedgerKey bytes; returns {key_b64: entry}."""
+    payload = {"jsonrpc": "2.0", "id": 1, "method": "getLedgerEntries",
+               "params": {"keys": [base64.b64encode(k).decode() for k in keys]}}
+    data = http_json(STELLAR_RPC, payload, timeout=30)
+    if not isinstance(data, dict) or data.get("error"):
+        raise ValueError(f"Soroban RPC error: {str((data or {}).get('error'))[:160]}")
+    entries = ((data.get("result") or {}).get("entries")) or []
+    return {e.get("key"): e for e in entries if isinstance(e, dict)}
+
+
+def _stellar_instance_key(payload):
+    # LedgerKey: CONTRACT_DATA(6), SCAddress contract(1)+hash,
+    # SCVal LEDGER_KEY_CONTRACT_INSTANCE(20), durability PERSISTENT(1)
+    return (6).to_bytes(4, "big") + (1).to_bytes(4, "big") + payload + \
+        (20).to_bytes(4, "big") + (1).to_bytes(4, "big")
+
+
+def _parse_stellar_instance(xdr_bytes):
+    """Parse a contract-instance LedgerEntryData. Returns dict with
+    executable ('wasm'|'sac'|'external-ref'|'unknown'), wasm_hash,
+    has_storage, storage_entries."""
+    r = _Xdr(xdr_bytes)
+    if r.u32() != 6:
+        raise ValueError("not a contract-data entry")
+    if r.u32() != 0:  # ContractDataEntryExt v0
+        raise ValueError("unknown contract-data ext version")
+    if r.u32() != 1:  # SCAddress contract
+        raise ValueError("instance entry is not for a contract address")
+    r.take(32)  # contract id hash
+    if r.u32() != 20:  # key = ledger-key-contract-instance
+        raise ValueError("not the contract instance entry")
+    r.u32()  # durability
+    if r.u32() != 19:  # val = SCV_CONTRACT_INSTANCE
+        raise ValueError("instance value has unexpected type")
+    exec_type = r.u32()
+    out = {"wasm_hash": None, "has_storage": False, "storage_entries": None}
+    if exec_type == 0:
+        out["executable"] = "wasm"
+        out["wasm_hash"] = r.take(32)
+    elif exec_type == 1:
+        out["executable"] = "sac"
+    elif exec_type == 2:
+        out["executable"] = "external-ref"
+        return out  # owner/tag layout not parsed; reported unverified
+    else:
+        out["executable"] = "unknown"
+        return out
+    if r.u32() == 1:  # optional instance storage map present
+        out["has_storage"] = True
+        out["storage_entries"] = r.u32()
+    return out
+
+
+def _parse_stellar_code(xdr_bytes, wasm_hash):
+    """Extract Wasm bytes from a contract-code LedgerEntryData and verify
+    sha256(code) == wasm_hash. The ext-v1 cost-inputs block length is not
+    assumed: the hash is located, then the opaque code follows it."""
+    r = _Xdr(xdr_bytes)
+    if r.u32() != 7:
+        raise ValueError("not a contract-code entry")
+    idx = xdr_bytes.find(wasm_hash, 4)
+    if idx < 0 or idx + 36 > len(xdr_bytes):
+        raise ValueError("wasm hash not found in code entry")
+    clen = int.from_bytes(xdr_bytes[idx + 32:idx + 36], "big")
+    code = xdr_bytes[idx + 36:idx + 36 + clen]
+    if len(code) != clen:
+        raise ValueError("truncated wasm code in entry")
+    if hashlib.sha256(code).digest() != wasm_hash:
+        raise ValueError("wasm sha256 does not match instance hash")
+    return code
+
+
+def _wasm_exports_and_custom(code):
+    """Parse Wasm sections: (function export names, custom section names).
+    Malformed/truncated input stops parsing and returns what was read."""
+    exports, custom = [], []
+    if len(code) < 8 or code[:4] != b"\x00asm":
+        return exports, custom
+
+    def leb(i):
+        v, shift = 0, 0
+        while i < len(code):
+            b = code[i]
+            i += 1
+            v |= (b & 0x7F) << shift
+            shift += 7
+            if not b & 0x80:
+                return v, i
+        raise ValueError("truncated leb128")
+
+    i = 8
+    try:
+        while i < len(code):
+            section = code[i]
+            i += 1
+            size, i = leb(i)
+            end = min(i + size, len(code))
+            if section == 0:  # custom section: name first
+                nlen, j = leb(i)
+                custom.append(code[j:j + nlen].decode("utf-8", "replace"))
+            elif section == 7:  # export section
+                count, j = leb(i)
+                for _ in range(count):
+                    nlen, j = leb(j)
+                    name = code[j:j + nlen].decode("utf-8", "replace")
+                    j += nlen
+                    kind = code[j]
+                    j += 1
+                    _, j = leb(j)
+                    if kind == 0:  # function export
+                        exports.append(name)
+            i = end
+    except (ValueError, IndexError):
+        pass
+    return exports, custom
+
+
+# Exported Soroban function names that imply privileged authority. The
+# export list proves the function exists; whether it checks require_auth
+# can only be seen in source, so confidence stays medium for gating.
+_STELLAR_EXPORT_RISKS = [
+    (r"^(upgrade|upgrade_contract|update_wasm|__upgrade|migrate)$",
+     "stellar-upgradeable", "Upgrade function exported (contract is upgradeable)",
+     "high",
+     "Whoever passes this function's auth check can replace the contract "
+     "Wasm entirely; users trust that key with the whole logic.",
+     "// Prefer no upgrade path; if needed, gate with require_auth on a\n"
+     "// multisig admin and timelock + announce upgrades:\n"
+     "// admin.require_auth(); env.deployer().update_current_contract_wasm(hash);"),
+    (r"^mint(_\w+)?$",
+     "stellar-mint", "Mint function exported",
+     "high",
+     "If mint is admin-gated, that admin can inflate supply without an "
+     "on-chain cap unless the contract enforces one; if it is not gated, "
+     "anyone can mint.",
+     "// Enforce a hard max supply in mint and require_auth the admin:\n"
+     "// admin.require_auth(); assert!(total + amount <= MAX_SUPPLY);"),
+    (r"^(set_admin|set_administrator|transfer_admin|change_admin)$",
+     "stellar-set-admin", "Admin can be replaced (set_admin exported)",
+     "medium",
+     "Admin rotation is legitimate, but a compromised current admin can "
+     "hand control to an attacker permanently.",
+     "// require_auth the current admin; use a multisig admin address."),
+    (r"^(pause|unpause|set_paused|freeze|unfreeze)$",
+     "stellar-pause", "Pause/freeze function exported",
+     "medium",
+     "An admin can halt transfers/withdrawals; users can be locked in "
+     "during an incident or abuse.",
+     "// Document pause policy; multisig + timelock for unpause."),
+    (r"^(clawback)$",
+     "stellar-clawback", "Clawback function exported",
+     "medium",
+     "Clawback lets an admin seize user balances; holders do not fully "
+     "own what the contract shows them.",
+     "// Only enable clawback for regulated assets; disclose it clearly."),
+    (r"^(burn|burn_from)$",
+     "stellar-burn", "Burn function exported",
+     "low",
+     "Burn is normal for tokens, but burn_from without allowance checks "
+     "would let an admin destroy user balances.",
+     "// burn_from must check the holder's allowance/auth."),
+    (r"^(withdraw_all|sweep|rescue|drain|emergency_withdraw)$",
+     "stellar-sweep", "Sweep/rescue withdrawal exported",
+     "medium",
+     "A sweep function can move pooled funds to an admin-chosen address.",
+     "// Restrict to genuinely stuck funds, require_auth a multisig, "
+     "and emit events."),
+]
+
+
+def scan_stellar_address(address):
+    address = (address or "").strip()
+    payload = parse_stellar_contract_id(address)  # raises ValueError
+    meta = {"address": address, "network": "Stellar mainnet (Soroban RPC)",
+            "source": "Wasm bytecode + exports are on-chain; Rust source is "
+                      "not. Paste soroban-sdk source for code checks."}
+    findings = []
+    key = _stellar_instance_key(payload)
+    try:
+        entries = _stellar_ledger_entries([key])
+        entry = entries.get(base64.b64encode(key).decode())
+        inst = _parse_stellar_instance(base64.b64decode(entry["xdr"])) \
+            if entry else None
+    except Exception:
+        findings.append(finding(
+            "api-unavailable", "Soroban RPC did not answer — nothing was scanned",
+            "medium", "high", address,
+            "The public RPC could not be reached or its reply could not be "
+            "parsed, so this contract was NOT verified either way. It is "
+            "not proven immutable or safe.",
+            "// Retry in a few minutes."))
+        return summarize("stellar", findings, meta)
+    if inst is None:
+        findings.append(finding(
+            "not-found", "Contract instance not found on Stellar mainnet",
+            "info", "high", address,
+            "Wrong contract id, wrong network (testnet ids do not exist on "
+            "mainnet), or the instance entry was archived/expired.",
+            "// Verify the id on stellar.expert / stellarchain.io; archived "
+            "entries must be restored before the contract can run."))
+        return summarize("stellar", findings, meta)
+    meta["executable"] = inst["executable"]
+    meta["instance_storage"] = bool(inst["has_storage"])
+    if inst["storage_entries"] is not None:
+        meta["instance_storage_entries"] = inst["storage_entries"]
+    if inst["executable"] == "sac":
+        findings.append(finding(
+            "stellar-sac", "Stellar Asset Contract (built-in SAC, no custom Wasm)",
+            "info", "high", address,
+            "This is the protocol's built-in token contract for a classic "
+            "Stellar asset; there is no custom code to audit here.",
+            "// No code action. Check the asset issuer's flags instead."))
+        findings.append(finding(
+            "stellar-sac-admin", "Issuer/admin controls this asset (mint/clawback/freeze)",
+            "medium", "medium", "SAC admin = asset issuer",
+            "The SAC admin can mint, and with the relevant issuer flags can "
+            "freeze or claw back balances. Holders trust the issuer.",
+            "// Verify the issuer account and its auth flags (required/"
+            "revocable/clawback) on stellar.expert before holding size."))
+        return summarize("stellar", findings, meta)
+    if inst["executable"] != "wasm":
+        findings.append(finding(
+            "stellar-external-ref",
+            "Executable is an external reference / unknown — code unverified",
+            "medium", "high", f"executable: {inst['executable']}",
+            "This instance points at code owned by another contract (or an "
+            "executable type this scanner cannot parse), so the running "
+            "code was NOT verified here and may change with the owner.",
+            "// Resolve the owner contract and scan it; do not assume the "
+            "code is fixed."))
+        return summarize("stellar", findings, meta)
+    wasm_hash = inst["wasm_hash"]
+    meta["wasm_hash"] = wasm_hash.hex()
+    code_key = (7).to_bytes(4, "big") + wasm_hash
+    try:
+        entries = _stellar_ledger_entries([code_key])
+        entry = entries.get(base64.b64encode(code_key).decode())
+        code = _parse_stellar_code(base64.b64decode(entry["xdr"]), wasm_hash) \
+            if entry else None
+    except Exception:
+        code = None
+    if code is None:
+        findings.append(finding(
+            "api-unavailable",
+            "Contract Wasm could not be fetched/verified — code not scanned",
+            "medium", "high", f"wasm hash {wasm_hash.hex()[:16]}…",
+            "The instance exists but its code entry did not answer, was "
+            "archived, or failed sha256 verification, so exports and "
+            "authority were NOT verified. Not proven immutable or safe.",
+            "// Retry; archived code entries must be restored on-chain."))
+        return summarize("stellar", findings, meta)
+    exports, custom = _wasm_exports_and_custom(code)
+    meta["wasm_bytes"] = len(code)
+    meta["exports"] = exports
+    meta["custom_sections"] = custom
+    matched_upgrade = False
+    for name in exports:
+        for pattern, fid, title, sev, why, fix in _STELLAR_EXPORT_RISKS:
+            if re.match(pattern, name):
+                if fid == "stellar-upgradeable":
+                    matched_upgrade = True
+                findings.append(finding(
+                    fid, title, sev, "medium", f"export: {name}(...)", why, fix))
+                break
+    if not matched_upgrade:
+        findings.append(finding(
+            "stellar-no-upgrade-export", "No upgrade function in Wasm exports",
+            "info", "high", ", ".join(exports[:10]) or "(no function exports)",
+            "The deployed Wasm exposes no upgrade entry point, so this "
+            "instance's code cannot be swapped through the usual path. "
+            "Admin functions above (if any) can still move funds/state.",
+            "// No action. Publish source so the fixed code can be audited."))
+    if "contractspecv0" not in custom:
+        findings.append(finding(
+            "stellar-no-spec", "No contractspecv0 metadata in Wasm",
+            "low", "high", ", ".join(custom) or "(no custom sections)",
+            "Without the embedded spec, wallets/tools cannot show typed "
+            "function signatures; users sign blind-ish calls.",
+            "// Build with the official soroban-sdk/stellar-cli so spec, "
+            "env-meta and contract-meta sections are embedded."))
+    findings.append(finding(
+        "source-unavailable", "Rust source not available from contract id alone",
+        "medium", "high", f"wasm {len(code)} bytes, sha256 verified",
+        "Only compiled Wasm is on-chain; logic bugs and require_auth "
+        "gating cannot be checked from exports alone.",
+        "// Publish the soroban-sdk source + contract id so users can "
+        "verify, and paste the source into this scanner for code checks."))
+    return summarize("stellar", findings, meta)
+
+
+def scan_soroban_source(src):
+    """Soroban (soroban-sdk Rust) source checks (paste mode)."""
+    f = []
+    _todo = todo_finding(src, "Soroban contract")
+    src = strip_rust_test_modules(strip_comments(src))
+    ls = lines_of(src)
+    admin_rx = re.compile(
+        r"pub\s+fn\s+(set_admin|set_administrator|upgrade|upgrade_contract|"
+        r"mint|mint_to|pause|unpause|clawback|withdraw|sweep|rescue|"
+        r"set_\w+)\s*\(")
+    for i, ln in find_lines(src, admin_rx.pattern):
+        window = "\n".join(ls[i - 1:i + 15])
+        if "require_auth" not in window:
+            f.append(finding(
+                "soroban-missing-require-auth",
+                "Privileged Soroban function without require_auth nearby",
+                "high", "medium", ln,
+                "Soroban has no implicit caller check: without "
+                "address.require_auth() anyone can call this function.",
+                "pub fn set_admin(env: Env, new_admin: Address) {\n"
+                "    let admin: Address = env.storage().instance()\n"
+                "        .get(&DataKey::Admin).unwrap();\n"
+                "    admin.require_auth();  // gate every privileged fn\n"
+                "    ...\n}", i))
+            break
+    if re.search(r"update_current_contract_wasm", src) and \
+            "require_auth" not in src:
+        f.append(finding(
+            "soroban-unguarded-upgrade",
+            "Contract upgrade call with no require_auth anywhere",
+            "critical", "medium", "update_current_contract_wasm(...)",
+            "An unguarded upgrade path lets anyone replace the contract "
+            "code and take over all state/funds.",
+            "admin.require_auth();\n"
+            "env.deployer().update_current_contract_wasm(new_hash);"))
+    unwraps = find_lines(src, r"\.unwrap\(\)|\.expect\(")
+    if unwraps:
+        i, ln = unwraps[0]
+        f.append(finding(
+            "unwrap-in-program",
+            f"unwrap()/expect() in contract code ({len(unwraps)} occurrence(s))",
+            "medium", "high", ln,
+            "A panic traps the invocation and can brick functions on "
+            "edge-case input or missing storage entries.",
+            "// Return a contract error instead:\n"
+            "let v = env.storage().instance().get(&key)\n"
+            "    .ok_or(Error::NotInitialized)?;", i))
+    for i, ln in find_lines(src, r"\b(\w+)\s*(\+=|-=|\*=)\s*[\w\.\(\)]+;"):
+        if "checked_" not in ln and "saturating_" not in ln:
+            money = bool(re.search(
+                r"amount|balance|total|supply|fee|price|value|stake|reward",
+                ln, re.I))
+            f.append(finding(
+                "unchecked-arithmetic",
+                "Unchecked arithmetic (overflow wraps in release builds)",
+                "high" if money else "medium", "medium", ln,
+                "Release Wasm builds wrap on overflow unless overflow "
+                "checks are enabled in the profile.",
+                "balance = balance.checked_add(amount)\n"
+                "    .ok_or(Error::Overflow)?;", i))
+            break
+    if _todo:
+        f.append(_todo)
+    return summarize("soroban_source", f,
+                     {"lines": len(ls), "soroban": True})
+
+
 # ------------------------------------------------------------------- server
-_ADDRESS_KINDS = {"evm", "solana", "near", "sui", "zcash"}
+_ADDRESS_KINDS = {"evm", "solana", "near", "sui", "zcash", "stellar"}
 _SOURCE_KINDS = {"solidity", "rust", "near_source", "move", "zcash_source"}
 _scan_cache = {}
 _scan_cache_lock = threading.Lock()
@@ -2148,6 +2585,8 @@ def _handle_scan_uncached(payload, kind):
         return scan_zcash_address((payload.get("address") or "").strip())
     if kind == "zcash_source":
         return scan_zcash_source(payload.get("source") or "")
+    if kind == "stellar":
+        return scan_stellar_address((payload.get("address") or "").strip())
     raise ValueError("Unknown scan kind.")
 
 

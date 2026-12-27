@@ -119,8 +119,8 @@ TOOLS = [
         "name": "scan_rust_source",
         "title": "Scan Rust/Anchor source code",
         "description": (
-            "Scan pasted Rust source — Anchor/Solana, near-sdk/NEAR or "
-            "Rust/Zcash (auto-detected) — for bug patterns (missing "
+            "Scan pasted Rust source — Anchor/Solana, near-sdk/NEAR, "
+            "soroban-sdk/Stellar or Rust/Zcash (auto-detected) — for bug patterns (missing "
             "signer/owner checks, UncheckedAccount, PDA bump issues, unchecked "
             "arithmetic, unwrap, unsafe, unchecked CPI, ...) and misaligned "
             "code (TODO/unimplemented, missing declare_id). Each finding: "
@@ -131,7 +131,7 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "source": {"type": "string",
-                           "description": "Rust source: Anchor (Solana), near-sdk (NEAR) or Zcash (librustzcash/zebra)."},
+                           "description": "Rust source: Anchor (Solana), near-sdk (NEAR), soroban-sdk (Stellar) or Zcash (librustzcash/zebra)."},
             },
             "required": ["source"],
             "additionalProperties": False,
@@ -273,6 +273,40 @@ TOOLS = [
             "required": ["kind", "score", "grade", "counts", "findings"]},
         "annotations": {"readOnlyHint": True, "openWorldHint": True},
     },
+    {
+        "name": "scan_stellar_contract",
+        "title": "Scan Stellar/Soroban contract by contract id",
+        "description": (
+            "Check a Soroban contract by contract id (C..., 56 chars) on "
+            "Stellar mainnet via public Soroban RPC: executable type (Wasm, "
+            "built-in Stellar Asset Contract, or external reference), "
+            "instance storage, Wasm sha256 verification, exported function "
+            "authority risks (upgrade/mint/set_admin/pause/clawback), and "
+            "contractspecv0 metadata presence. Rust source is not on-chain "
+            "— use scan_rust_source with soroban-sdk source for code checks. "
+            "Account addresses (G...) are rejected; NEVER pass a secret "
+            "key (S...). Pattern scanner, not an audit."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "address": {"type": "string",
+                            "description": "Soroban contract id, C... (56 chars). Never an S... secret key."},
+            },
+            "required": ["address"],
+            "additionalProperties": False,
+        },
+        "outputSchema": {"type": "object", "properties": {
+            "kind": {"type": "string"},
+            "score": {"type": ["integer", "null"]},
+            "grade": {"type": "string"},
+            "counts": {"type": "object"},
+            "findings": {"type": "array", "items": {"type": "object"}},
+            "meta": {"type": "object"},
+            "disclaimer": {"type": "string"}},
+            "required": ["kind", "score", "grade", "counts", "findings"]},
+        "annotations": {"readOnlyHint": True, "openWorldHint": True},
+    },
 ]
 
 
@@ -291,6 +325,7 @@ _TOOL_ARGS = {
     "scan_evm_contract": {"address", "chain"},
     "scan_solana_program": {"address"}, "scan_near_contract": {"address"},
     "scan_sui_package": {"address"}, "scan_zcash_address": {"address"},
+    "scan_stellar_contract": {"address"},
     "scan_solidity_source": {"source"}, "scan_rust_source": {"source"},
     "scan_move_source": {"source"},
 }
@@ -325,6 +360,8 @@ def call_tool(name, args):
         return scanner.scan_move(_require_str(args, "source"))
     if name == "scan_zcash_address":
         return scanner.scan_zcash_address(_require_str(args, "address").strip())
+    if name == "scan_stellar_contract":
+        return scanner.scan_stellar_address(_require_str(args, "address").strip())
     raise KeyError(name)
 
 

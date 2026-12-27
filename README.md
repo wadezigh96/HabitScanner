@@ -38,15 +38,25 @@ python3 -m unittest discover -s tests -v
    inspected — reported honestly. Zcash has no smart contracts, so this
    is address hygiene, not a code audit. **Never paste a viewing or
    spending key** — the scanner rejects key material.
-6. **Paste Solidity** / **Paste Rust** (Anchor, near-sdk or Zcash,
-   auto-detected) / **Paste Move** (Sui) source for pattern checks.
+6. **Stellar address (XLM/Soroban)** (contract id `C…`, 56 chars):
+   executable type (Wasm, built-in Stellar Asset Contract, or external
+   reference), instance storage, Wasm sha256 verification, exported
+   function authority risks (upgrade/mint/set_admin/pause/clawback) and
+   `contractspecv0` metadata — via public mainnet Soroban RPC
+   (`mainnet.sorobanrpc.com`, keyless). Rust source is not on-chain, so
+   this is authority/metadata risk only. Account addresses (`G…`) are
+   rejected with guidance; **never paste a secret key (`S…`)** — the
+   scanner rejects it.
+7. **Paste Solidity** / **Paste Rust** (Anchor, near-sdk, Soroban or
+   Zcash, auto-detected) / **Paste Move** (Sui) source for pattern checks.
 
 ## MCP (Claude, Codex, Grok, ...)
 `mcp_server.py` is an MCP server (stdlib only, JSON-RPC 2.0) with tools
 `scan_evm_contract(address, chain)`, `scan_solana_program(address)`,
 `scan_solidity_source(source)`, `scan_rust_source(source)` (Anchor,
-near-sdk or Zcash), `scan_near_contract(address)`, `scan_sui_package(address)`,
-`scan_move_source(source)`, `scan_zcash_address(address)`.
+near-sdk, Soroban or Zcash), `scan_near_contract(address)`, `scan_sui_package(address)`,
+`scan_move_source(source)`, `scan_zcash_address(address)`,
+`scan_stellar_contract(address)`.
 `scan_evm_contract` chains include `ink` and `xlayer`. It works over
 stdio locally, and remotely over Streamable HTTP at `POST /mcp` on the web
 app (https://habitscanner.onrender.com/mcp once deployed).
@@ -116,6 +126,14 @@ explain the fixes."* Verified handshake: `initialize`
   flows, memo parsing/length (512-byte cap), unchecked zatoshi arithmetic,
   amount casts, weak RNG near key generation, zero-confirmation acceptance,
   mainnet/testnet misalignment, unwrap/unsafe; misalignment: TODOs.
+- Rust/Soroban: privileged functions (set_admin/upgrade/mint/pause/
+  clawback/set_*) without require_auth nearby, unguarded
+  update_current_contract_wasm, unchecked arithmetic, unwrap/expect;
+  misalignment: TODOs.
+- Stellar address: SAC issuer/admin control (mint/freeze/clawback),
+  external-reference executable (code unverified), upgrade/mint/
+  set_admin/pause/clawback/burn/sweep exports, missing contractspecv0
+  metadata, source unavailable from contract id.
 - Move/Sui: unguarded mint/admin functions without capability, public entry
   transfers, shared capability, copyable assets, unchecked coin split,
   sender-based auth, weak epoch/clock randomness, public init, &mut state
@@ -144,7 +162,10 @@ miss logic bugs. A clean score does not guarantee safety. Solana addresses
 reveal upgrade authority, not source. NEAR addresses reveal code hash and
 access keys, not Rust source. Sui package ids do not reveal who holds the
 UpgradeCap. EVM contracts without verified source only get shallow bytecode
-checks. Zcash shielded (zs/u1) balances and history are encrypted and
+checks. Stellar contract ids reveal executable type, Wasm exports and
+metadata, not Rust source or whether exported functions actually check
+require_auth; archived instance/code entries cannot be scanned until
+restored. Zcash shielded (zs/u1) balances and history are encrypted and
 cannot be inspected from an address; transparent-address checks are
 hygiene only, since Zcash has no general smart contracts.
 
