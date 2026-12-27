@@ -213,7 +213,7 @@ TOOLS = [
         "name": "scan_move_source",
         "title": "Scan Sui Move source code",
         "description": (
-            "Scan pasted Sui Move source for bug patterns (unguarded mint/"
+            "Scan pasted Move source (Sui, or Aptos auto-detected) for bug patterns (unguarded mint/"
             "admin functions without capability, public entry transfers, "
             "shared capability, copyable assets, unchecked coin split, "
             "sender-based auth, weak randomness, public init) and misaligned "
@@ -341,6 +341,101 @@ TOOLS = [
             "required": ["kind", "score", "grade", "counts", "findings"]},
         "annotations": {"readOnlyHint": True, "openWorldHint": True},
     },
+    {
+        "name": "scan_ton_contract",
+        "title": "Scan TON contract by address",
+        "description": (
+            "Check a TON contract by friendly (EQ.../UQ...) or raw (0:...) "
+            "address via the public toncenter API: account state "
+            "(active/frozen/uninit), balance, jetton master "
+            "mintable/admin via get_jetton_data, jetton wallet and "
+            "plain-wallet detection. Tact/FunC source is not "
+            "verified on-chain — use scan_ton_source for code "
+            "checks. NEVER pass a seed phrase or private key. "
+            "Pattern scanner, not an audit."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "address": {"type": "string",
+                            "description": "TON contract address, EQ.../UQ... or 0:<64 hex>. Never a seed/private key."},
+            },
+            "required": ["address"],
+            "additionalProperties": False,
+        },
+        "outputSchema": {"type": "object", "properties": {
+            "kind": {"type": "string"},
+            "score": {"type": ["integer", "null"]},
+            "grade": {"type": "string"},
+            "counts": {"type": "object"},
+            "findings": {"type": "array", "items": {"type": "object"}},
+            "meta": {"type": "object"},
+            "disclaimer": {"type": "string"}},
+            "required": ["kind", "score", "grade", "counts", "findings"]},
+        "annotations": {"readOnlyHint": True, "openWorldHint": True},
+    },
+    {
+        "name": "scan_ton_source",
+        "title": "Scan TON Tact/FunC source code",
+        "description": (
+            "Scan pasted Tact or FunC source for bug patterns (set_code "
+            "upgrade path, drain-all send modes, privileged ops "
+            "without sender check, missing throw_unless guards, "
+            "TODOs). Each finding: severity, line, evidence, why, "
+            "fix snippet; plus a 0-100 risk score. Not an audit."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "source": {"type": "string",
+                            "description": "Tact or FunC source code."},
+            },
+            "required": ["source"],
+            "additionalProperties": False,
+        },
+        "outputSchema": {"type": "object", "properties": {
+            "kind": {"type": "string"},
+            "score": {"type": ["integer", "null"]},
+            "grade": {"type": "string"},
+            "counts": {"type": "object"},
+            "findings": {"type": "array", "items": {"type": "object"}},
+            "meta": {"type": "object"},
+            "disclaimer": {"type": "string"}},
+            "required": ["kind", "score", "grade", "counts", "findings"]},
+        "annotations": {"readOnlyHint": True, "openWorldHint": False},
+    },
+    {
+        "name": "scan_aptos_contract",
+        "title": "Scan Aptos package by address",
+        "description": (
+            "Check an Aptos Move package by 0x... address via the public "
+            "fullnode REST API: modules/entry functions, package "
+            "upgrade policy (arbitrary/compatible/immutable), "
+            "privileged entry functions (mint/burn/pause/...). "
+            "Move source is not verified from the address — use "
+            "scan_move_source for code checks. NEVER pass a seed "
+            "phrase or private key. Pattern scanner, not an audit."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "address": {"type": "string",
+                            "description": "Aptos package address, 0x + up to 64 hex. Never a seed/private key."},
+            },
+            "required": ["address"],
+            "additionalProperties": False,
+        },
+        "outputSchema": {"type": "object", "properties": {
+            "kind": {"type": "string"},
+            "score": {"type": ["integer", "null"]},
+            "grade": {"type": "string"},
+            "counts": {"type": "object"},
+            "findings": {"type": "array", "items": {"type": "object"}},
+            "meta": {"type": "object"},
+            "disclaimer": {"type": "string"}},
+            "required": ["kind", "score", "grade", "counts", "findings"]},
+        "annotations": {"readOnlyHint": True, "openWorldHint": True},
+    },
 ]
 
 
@@ -361,6 +456,8 @@ _TOOL_ARGS = {
     "scan_sui_package": {"address"}, "scan_zcash_address": {"address"},
     "scan_stellar_contract": {"address"},
     "scan_injective_contract": {"address"},
+    "scan_ton_contract": {"address"}, "scan_aptos_contract": {"address"},
+    "scan_ton_source": {"source"},
     "scan_solidity_source": {"source"}, "scan_rust_source": {"source"},
     "scan_move_source": {"source"},
 }
@@ -399,6 +496,12 @@ def call_tool(name, args):
         return scanner.scan_stellar_address(_require_str(args, "address").strip())
     if name == "scan_injective_contract":
         return scanner.scan_injective_address(_require_str(args, "address").strip())
+    if name == "scan_ton_contract":
+        return scanner.scan_ton_address(_require_str(args, "address").strip())
+    if name == "scan_ton_source":
+        return scanner.scan_ton_source(_require_str(args, "source"))
+    if name == "scan_aptos_contract":
+        return scanner.scan_aptos_address(_require_str(args, "address").strip())
     raise KeyError(name)
 
 

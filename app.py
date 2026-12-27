@@ -4,7 +4,8 @@ X Layer, Injective EVM), Rust/Solana, NEAR (Rust/near-sdk), Sui (Move),
 Zcash (transparent-address hygiene + Rust/Zcash source), Stellar/Soroban
 (contract-id instance/Wasm checks + Rust/soroban-sdk source) and
 Injective/CosmWasm (inj1 contract admin/code checks + Rust/cosmwasm
-source).
+source), TON (account/jetton checks + Tact/FunC source) and Aptos
+(Move package upgrade-policy/ABI checks).
 
 Python standard library only. This is NOT an audit: it flags known risky
 patterns and code misalignment, each with remediation guidance. A clean
@@ -1542,6 +1543,10 @@ def scan_move(src):
         return summarize("move", [finding(
             "empty", "Empty source", "info", "high", "", "Nothing to scan.",
             "Paste Sui Move source or scan a Sui package/object address.")])
+    if re.search(r"module\s+0x[0-9a-fA-F]+::\w+|signer::address_of|"
+                 r"use\s+aptos_framework::", src) \
+            and not re.search(r"sui::|TxContext|UID", src):
+        return scan_aptos_move_source(src)
     _todo = todo_finding(src, "Move")
     src = strip_comments(src)
     ls = lines_of(src)
@@ -2906,10 +2911,650 @@ def scan_cosmwasm_source(src):
                      {"lines": len(ls), "cosmwasm": True})
 
 
+
+# --------------------------------------------------------------------- TON
+# TON contracts are accounts with code+data; there is no verified-source
+# registry, so an address scan reads account state via toncenter (public,
+# keyless, rate-limited) and probes standard read-only get methods
+# (jetton master/wallet, wallet seqno). Source checks need pasted
+# Tact/FunC (kind "ton_source"). API failure is api-unavailable — never
+# a fake safe verdict.
+TONCENTER = "https://toncenter.com/api/v2"
+_TON_TAGS = {0x11: (True, False), 0x51: (False, False),
+             0x91: (True, True), 0xD1: (False, True)}
+
+
+def _crc16_xmodem(data):
+    crc = 0
+    for b in data:
+        crc ^= b << 8
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x1021) & 0xFFFF if crc & 0x8000 \
+                else (crc << 1) & 0xFFFF
+    return crc
+
+
+def parse_ton_address(address):
+    """Validate a TON address -> {workchain, hash, bounceable, testnet, raw}.
+
+    Accepts friendly form (48-char base64url EQ/UQ/kQ/0Q...) and raw
+    form (workchain:64hex). Raises ValueError with guidance."""
+    address = (address or "").strip()
+    if len(address.split()) > 1:
+        raise ValueError("That looks like a seed phrase / mnemonic. Never "
+                         "paste it anywhere — move funds to a new wallet "
+                         "if you shared it. Paste the contract address "
+                         "(EQ.../UQ... or 0:...) instead.")
+    if re.fullmatch(r"(0x)?[0-9a-fA-F]{64}", address):
+        raise ValueError("That looks like a private key (64 hex chars). "
+                         "Never paste it anywhere — rotate the account if "
+                         "you shared it. Paste the contract address "
+                         "(EQ.../UQ... or 0:...) instead.")
+    m = re.fullmatch(r"(-1|0):([0-9a-fA-F]{64})", address)
+    if m:
+        wc, h = int(m.group(1)), m.group(2).lower()
+        return {"workchain": wc, "hash": h, "bounceable": None,
+                "testnet": False, "raw": f"{wc}:{h.upper()}"}
+    if re.fullmatch(r"[A-Za-z0-9_\-+/]{48}", address):
+        try:
+            raw = base64.urlsafe_b64decode(address + "==")
+        except Exception:
+            raise ValueError("Invalid TON address (base64 decode failed).")
+        if len(raw) != 36:
+            raise ValueError("Invalid TON address (expected 36 bytes).")
+        tag, wc_byte, h, crc = raw[0], raw[1], raw[2:34], raw[34:36]
+        if tag not in _TON_TAGS:
+            raise ValueError("Invalid TON address (unknown tag byte — "
+                             "expected EQ.../UQ.../kQ.../0Q...).")
+        if _crc16_xmodem(raw[:34]) != int.from_bytes(crc, "big"):
+            raise ValueError("Invalid TON address (CRC16 checksum "
+                             "mismatch — check for typos).")
+        wc = wc_byte - 256 if wc_byte > 127 else wc_byte
+        if wc not in (0, -1):
+            raise ValueError(f"Invalid TON address (workchain {wc}, "
+                             "expected 0 or -1).")
+        bounceable, testnet = _TON_TAGS[tag]
+        return {"workchain": wc, "hash": h.hex(), "bounceable": bounceable,
+                "testnet": testnet, "raw": f"{wc}:{h.hex().upper()}"}
+    raise ValueError("Invalid TON address (expected friendly EQ.../UQ... "
+                     "48 chars, or raw 0:<64 hex>).")
+
+
+def ton_friendly_address(workchain, hash_hex, bounceable=True):
+    tag = 0x11 if bounceable else 0x51
+    body = bytes([tag, workchain & 0xFF]) + bytes.fromhex(hash_hex)
+    full = body + _crc16_xmodem(body).to_bytes(2, "big")
+    return base64.urlsafe_b64encode(full).decode().rstrip("=")
+
+
+def _ton_account(address):
+    """toncenter getAddressInformation -> result dict. Raises on failure."""
+    url = (TONCENTER + "/getAddressInformation?address="
+           + urllib.parse.quote(address))
+    data = http_json(url, timeout=20)
+    if not isinstance(data, dict) or not data.get("ok") \
+            or not isinstance(data.get("result"), dict):
+        raise ValueError("toncenter returned no account state")
+    return data["result"]
+
+
+def _ton_run_get_method(address, method):
+    """Read-only get method -> stack list, or None (missing method /
+    API failure never fails the whole scan)."""
+    try:
+        data = http_json(TONCENTER + "/runGetMethod",
+                         {"address": address, "method": method, "stack": []},
+                         timeout=20)
+    except Exception:
+        return None
+    result = (data or {}).get("result") if isinstance(data, dict) else None
+    if not isinstance(result, dict) or result.get("exit_code") not in (0, None):
+        return None
+    stack = result.get("stack")
+    return stack if isinstance(stack, list) else None
+
+
+def _ton_stack_num(item):
+    if isinstance(item, (list, tuple)) and len(item) == 2 \
+            and item[0] == "num":
+        try:
+            return int(str(item[1]), 16)
+        except ValueError:
+            return None
+    return None
+
+
+def _ton_stack_address(item):
+    """Parse a MsgAddress cell from a get-method stack -> raw 'wc:HASH'
+    or None (addr_none / unparseable)."""
+    try:
+        cell = item[1]
+        obj = cell["object"]["data"]
+        bits_len = int(obj["len"])
+        data = base64.b64decode(obj["b64"])
+    except Exception:
+        return None
+    if bits_len < 2:
+        return None
+    # addr_std: '10' + anycast(1 bit, assume 0) + workchain int8 + 256-bit hash
+    def bit(i):
+        return (data[i // 8] >> (7 - i % 8)) & 1
+    if bit(0) != 1 or bit(1) != 0:
+        return None  # addr_none ('00') or addr_var
+    if bit(2):
+        return None  # anycast — not produced by standard jettons
+    if bits_len < 267:
+        return None
+    wc = 0
+    for i in range(8):
+        wc = (wc << 1) | bit(3 + i)
+    if wc > 127:
+        wc -= 256
+    h = bytearray()
+    for j in range(32):
+        byte = 0
+        for i in range(8):
+            byte = (byte << 1) | bit(11 + j * 8 + i)
+        h.append(byte)
+    return f"{wc}:{bytes(h).hex().upper()}"
+
+
+def scan_ton_address(address):
+    address = (address or "").strip()
+    parsed = parse_ton_address(address)  # raises ValueError
+    meta = {"address": address, "raw_address": parsed["raw"],
+            "workchain": parsed["workchain"],
+            "network": "TON mainnet (toncenter public API)",
+            "source": "Code/data cells are on-chain but Tact/FunC source "
+                      "is not verified anywhere; paste source for code "
+                      "checks."}
+    if parsed["testnet"]:
+        meta["testnet_flag"] = True
+    findings = []
+    try:
+        acct = _ton_account(address)
+    except Exception:
+        findings.append(finding(
+            "api-unavailable",
+            "toncenter API did not answer — nothing was scanned",
+            "medium", "high", address,
+            "The public toncenter API (keyless, rate-limited) could not "
+            "be reached, so this contract was NOT verified either way. "
+            "It is not proven safe.",
+            "// Retry in a few minutes (keyless toncenter allows about "
+            "1 request/second)."))
+        return summarize("ton", findings, meta)
+    state = str(acct.get("state") or "")
+    try:
+        balance_ton = int(acct.get("balance") or 0) / 1e9
+    except (TypeError, ValueError):
+        balance_ton = 0.0
+    meta.update({"state": state or "unknown",
+                 "balance_ton": round(balance_ton, 4)})
+    code_b64 = acct.get("code") or ""
+    if state in ("uninit", "nonexist", "") or not code_b64:
+        findings.append(finding(
+            "no-code", "No contract code at this address", "info", "high",
+            f"state: {state or 'unknown'}, balance: {balance_ton:.4f} TON",
+            "This account is uninitialized or has no code cell — it is "
+            "not a deployed contract (it may be an unused address, a "
+            "testnet address, or a typo). Nothing was scanned.",
+            "// Verify the address on tonviewer.com / tonscan.org and "
+            "paste the deployed contract address."))
+        return summarize("ton", findings, meta)
+    try:
+        code_bytes = base64.b64decode(code_b64)
+        meta["code_bytes"] = len(code_bytes)
+        meta["code_boc_sha256"] = hashlib.sha256(code_bytes).hexdigest()
+    except Exception:
+        pass
+    if state == "frozen":
+        findings.append(finding(
+            "ton-frozen", "Account is frozen", "high", "high",
+            f"frozen_hash: {str(acct.get('frozen_hash') or '')[:44]}",
+            "A frozen account's state was pruned for unpaid storage; "
+            "funds/messages are stuck until someone pays to unfreeze it "
+            "with the original state proof. Do not send funds here.",
+            "// Unfreeze requires the state proof (see TON storage "
+            "docs); otherwise treat the address as dead."))
+    if acct.get("suspended"):
+        findings.append(finding(
+            "ton-suspended", "Account is suspended", "high", "high",
+            "suspended: true",
+            "Validators have suspended this account; it cannot process "
+            "messages normally.",
+            "// Do not interact until the suspension is lifted."))
+    # Jetton master?
+    jetton = _ton_run_get_method(address, "get_jetton_data")
+    is_jetton_master = bool(jetton and len(jetton) >= 3
+                            and _ton_stack_num(jetton[0]) is not None)
+    if is_jetton_master:
+        supply = _ton_stack_num(jetton[0])
+        mintable = bool(_ton_stack_num(jetton[1]))
+        admin_raw = _ton_stack_address(jetton[2])
+        admin_zero = (not admin_raw
+                      or set(admin_raw.split(":", 1)[1]) == {"0"})
+        meta.update({"jetton_total_supply": str(supply),
+                     "jetton_mintable": mintable,
+                     "jetton_admin": "(none)" if admin_zero else admin_raw})
+        if mintable and not admin_zero:
+            wc_s, h = admin_raw.split(":", 1)
+            findings.append(finding(
+                "ton-jetton-mintable-admin",
+                "Jetton is mintable and has an admin",
+                "high", "high",
+                f"admin: {ton_friendly_address(int(wc_s), h.lower())} "
+                f"({admin_raw}), total_supply: {supply}",
+                "The admin can mint unlimited new jettons (diluting "
+                "holders) and change token metadata. Users trust this "
+                "key completely, even if today's supply looks fixed.",
+                "// Best: admin = multisig with a public mint policy. "
+                "Strongest: renounce admin (set to zero address) and/or "
+                "deploy with mintable = false."))
+        elif mintable and admin_zero:
+            findings.append(finding(
+                "ton-jetton-mintable-no-admin",
+                "Jetton mintable flag is on, but admin is renounced",
+                "info", "medium", f"total_supply: {supply}",
+                "Minting requires the admin sender; with the admin set "
+                "to the zero address nobody can mint or change metadata "
+                "through the standard jetton interface.",
+                "// No action. Keep the renounce transaction public so "
+                "holders can verify it."))
+        else:
+            findings.append(finding(
+                "ton-jetton-fixed-supply",
+                "Jetton is not mintable (fixed supply flag)",
+                "info", "high", f"total_supply: {supply}",
+                "get_jetton_data reports mintable = false, so the "
+                "standard mint path is disabled."
+                + ("" if admin_zero else
+                   " An admin is still set and may change metadata."),
+                "// Publish the Tact/FunC source so holders can verify "
+                "there is no non-standard mint path."))
+            if not admin_zero:
+                findings.append(finding(
+                    "ton-jetton-admin-metadata",
+                    "Jetton admin is still set (metadata control)",
+                    "medium", "high", f"admin: {admin_raw}",
+                    "Even with minting off, the admin can typically "
+                    "change token name/logo/metadata (change_content) "
+                    "and hand admin to another address.",
+                    "// Renounce admin (zero address) once metadata is "
+                    "final, or use a multisig."))
+    else:
+        wallet_data = _ton_run_get_method(address, "get_wallet_data")
+        if wallet_data and len(wallet_data) >= 3 \
+                and _ton_stack_num(wallet_data[0]) is not None:
+            owner = _ton_stack_address(wallet_data[1])
+            master = _ton_stack_address(wallet_data[2])
+            meta.update({"jetton_wallet_balance":
+                         str(_ton_stack_num(wallet_data[0])),
+                         "jetton_wallet_owner": owner or "",
+                         "jetton_master": master or ""})
+            findings.append(finding(
+                "ton-jetton-wallet",
+                "This is a jetton wallet, not the jetton master",
+                "info", "high",
+                f"balance: {_ton_stack_num(wallet_data[0])}, "
+                f"master: {master}",
+                "A jetton wallet only holds one owner's balance. The "
+                "risks that matter (mint/admin) live on the jetton "
+                "master contract.",
+                "// Scan the jetton master address instead."))
+        else:
+            seqno = _ton_run_get_method(address, "seqno")
+            pubkey = _ton_run_get_method(address, "get_public_key")
+            if seqno and pubkey and _ton_stack_num(seqno[0]) is not None:
+                findings.append(finding(
+                    "ton-plain-wallet",
+                    "This looks like a plain wallet, not a contract",
+                    "medium", "medium",
+                    f"seqno: {_ton_stack_num(seqno[0])}, "
+                    f"balance: {balance_ton:.4f} TON",
+                    "seqno + get_public_key answering means this is a "
+                    "standard wallet contract. There is no dApp logic "
+                    "to scan; risk is whoever holds the seed phrase.",
+                    "// If you meant to scan a dApp/jetton, paste that "
+                    "contract's address instead. Never share the seed."))
+    if balance_ton >= 10000:
+        findings.append(finding(
+            "ton-large-balance", "Contract holds a large TON balance",
+            "info", "high", f"balance: {balance_ton:.2f} TON",
+            "Large balances make this contract a target and raise the "
+            "stakes of any admin/upgrade path.",
+            "// Admin keys should be multisig; consider timelocks on "
+            "withdrawals."))
+    findings.append(finding(
+        "source-unavailable", "Source code is not verified on-chain",
+        "medium", "high", "",
+        "TON has no verified-source registry: only compiled code/data "
+        "cells are public, so logic bugs and hidden admin paths cannot "
+        "be checked from the address alone.",
+        "// Paste the Tact/FunC source into this scanner, and publish "
+        "source + code hash so users can match them."))
+    return summarize("ton", findings, meta)
+
+
+def scan_ton_source(src):
+    """Tact / FunC source checks (paste mode, kind ton_source)."""
+    f = []
+    if not src or not src.strip():
+        return summarize("ton_source", [finding(
+            "empty", "Empty source", "info", "high", "", "Nothing to scan.",
+            "Paste Tact or FunC source, or scan a TON contract address.")])
+    _todo = todo_finding(src, "contract")
+    is_tact = bool(re.search(r"contract\s+\w+\s*(with|{)|import\s+\"@stdlib",
+                             src))
+    lang = "Tact" if is_tact else "FunC"
+    # FunC comments are ;; and {- -}; strip_comments handles // /* */ (Tact).
+    body = strip_comments(src)
+    body = re.sub(r";[^\n]*", "", body)
+    ls = lines_of(body)
+    sender_check = bool(re.search(
+        r"equal_slices\s*\([^)]*sender|sender_address\s*\(\)\s*==|"
+        r"ctx\.sender\s*==|sender\s*==|require\s*\([^)]*sender|"
+        r"nativeThrowUnless\s*\([^)]*sender", body))
+    # code upgrade path
+    for i, ln in find_lines(body, r"\bset_code\s*\(|nativeSetCode\s*\("):
+        f.append(finding(
+            "ton-source-set-code",
+            "Contract can replace its own code (set_code)",
+            "high" if not sender_check else "medium", "medium", ln,
+            "set_code swaps the contract logic in place"
+            + (" and no sender check is visible in this file, so the "
+               "upgrade path may be permissionless." if not sender_check
+               else "; whoever passes the sender check can replace "
+                    "the logic arbitrarily."),
+            ";; Gate upgrades behind a multisig admin + timelock, or\n"
+            ";; remove set_code for immutable logic.", i))
+        break
+    # drain-all send modes: 128 (send remaining balance) + 32 (destroy)
+    for i, ln in find_lines(
+            body, r"send_raw_message\s*\([^)]*,\s*(128|160|96)\b|"
+                  r"mode\s*:\s*SendRemainingBalance|"
+                  r"SendRemainingValue\s*\+"):
+        f.append(finding(
+            "ton-source-drain-mode",
+            "Send mode drains the whole balance (128 / remaining)",
+            "medium", "medium", ln,
+            "Mode 128 sends the entire remaining balance (160 also "
+            "destroys the account). If any caller can trigger this "
+            "path, the contract can be emptied in one message.",
+            ";; Send an explicit amount; reserve storage rent first:\n"
+            ";; raw_reserve(amount, 0); send_raw_message(msg, 0);", i))
+        break
+    # privileged handlers without sender check
+    priv = find_lines(
+        body, r"op\s*==\s*op::(mint|withdraw|change_admin|upgrade)|"
+              r"receive\s*\(\s*(Mint|Withdraw|ChangeAdmin|Upgrade)|"
+              r"\"(mint|withdraw|change_admin)\"")
+    if priv and not sender_check:
+        i, ln = priv[0]
+        f.append(finding(
+            "ton-source-unguarded-privileged",
+            "Privileged operation without a visible sender check",
+            "high", "low", ln,
+            "Mint/withdraw/admin handlers must verify the sender is "
+            "the admin; no sender equality check is visible in this "
+            "file, so anyone may be able to call it.",
+            "throw_unless(401, equal_slices(sender_address, "
+            "admin_address));", i))
+    if not is_tact and re.search(r"recv_internal", body) \
+            and not re.search(r"throw_unless|throw_if", body):
+        f.append(finding(
+            "ton-source-no-throw-unless",
+            "recv_internal has no throw_unless guards",
+            "low", "medium", "",
+            "Without explicit guards, unauthorized or malformed "
+            "messages fall through instead of aborting.",
+            "throw_unless(0xffff, op == op::transfer);  ;; whitelist ops"))
+    if _todo:
+        f.append(_todo)
+    return summarize("ton_source", f,
+                     {"lines": len(ls), "language": lang})
+
+
+# ------------------------------------------------------------------- Aptos
+# Aptos packages: modules + PackageRegistry (upgrade_policy) are public
+# via the keyless fullnode REST API. Move source may be embedded in the
+# registry manifest but is not verified here; paste Move source for
+# code checks. API failure is api-unavailable — never a fake verdict.
+APTOS_FULLNODE = "https://fullnode.mainnet.aptoslabs.com/v1"
+
+
+def parse_aptos_address(address):
+    """Validate/normalize an Aptos address -> 0x + 64 hex. Raises."""
+    address = (address or "").strip()
+    if len(address.split()) > 1:
+        raise ValueError("That looks like a seed phrase / mnemonic. Never "
+                         "paste it anywhere — move funds to a new wallet "
+                         "if you shared it. Paste the package address "
+                         "(0x...) instead.")
+    if re.fullmatch(r"[0-9a-fA-F]{64}", address):
+        raise ValueError("64 hex chars without 0x looks like a private "
+                         "key. Never paste it anywhere — rotate the "
+                         "account if you shared it. Aptos package "
+                         "addresses start with 0x.")
+    m = re.fullmatch(r"0[xX]([0-9a-fA-F]{1,64})", address)
+    if not m:
+        raise ValueError("Invalid Aptos address (expected 0x + up to 64 "
+                         "hex chars).")
+    return "0x" + m.group(1).lower().rjust(64, "0")
+
+
+def _aptos_get(path, timeout=20):
+    """GET fullnode path -> (http_status, parsed_json_or_None)."""
+    req = urllib.request.Request(APTOS_FULLNODE + path, headers={
+        "Accept": "application/json", "User-Agent": "contract-scanner/1.0"})
+    try:
+        with _OPENER.open(req, timeout=timeout) as r:
+            raw = r.read(MAX_UPSTREAM_BYTES + 1)
+            if len(raw) > MAX_UPSTREAM_BYTES:
+                raise ValueError("upstream response too large")
+            return r.status, json.loads(raw.decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
+        try:
+            return e.code, json.loads(e.read(65536).decode("utf-8",
+                                                            "replace"))
+        except Exception:
+            return e.code, None
+
+
+_APTOS_PRIVILEGED = re.compile(
+    r"^(mint|burn|pause|unpause|set_admin|set_owner|withdraw|upgrade|"
+    r"freeze|unfreeze|blacklist|set_fee|set_config|emergency)", re.I)
+
+
+def scan_aptos_address(address):
+    address = parse_aptos_address(address)  # raises ValueError
+    meta = {"address": address,
+            "network": "Aptos mainnet (public fullnode REST)",
+            "source": "Module ABIs + package upgrade policy are "
+                      "on-chain; Move source is not verified here. "
+                      "Paste Move source for code checks."}
+    findings = []
+    try:
+        status, modules = _aptos_get(f"/accounts/{address}/modules?limit=100")
+    except Exception:
+        status, modules = None, None
+    if status != 200 or not isinstance(modules, list):
+        findings.append(finding(
+            "api-unavailable",
+            "Aptos fullnode did not answer — nothing was scanned",
+            "medium", "high", address,
+            "The public fullnode could not be reached or returned an "
+            "unexpected reply, so this package was NOT verified either "
+            "way. It is not proven immutable or safe.",
+            "// Retry in a few minutes."))
+        return summarize("aptos", findings, meta)
+    if not modules:
+        findings.append(finding(
+            "not-found", "No Move modules at this address", "info", "high",
+            address,
+            "This account has published no modules — it is a wallet, "
+            "an object without code, a testnet address, or a typo. "
+            "Nothing was scanned.",
+            "// Verify the package address on explorer.aptoslabs.com "
+            "and paste that 0x... address."))
+        return summarize("aptos", findings, meta)
+    module_names, entry_fns, privileged = [], [], []
+    for mod in modules:
+        abi = (mod or {}).get("abi") or {}
+        name = abi.get("name") or "?"
+        module_names.append(name)
+        for fn in abi.get("exposed_functions") or []:
+            if fn.get("is_entry"):
+                entry_fns.append(f"{name}::{fn.get('name')}")
+                if _APTOS_PRIVILEGED.match(str(fn.get("name") or "")):
+                    privileged.append(f"{name}::{fn.get('name')}")
+    meta.update({"modules": len(module_names),
+                 "module_names": ", ".join(module_names[:20]),
+                 "entry_functions": len(entry_fns)})
+    if address in ("0x" + "0" * 63 + "1",):
+        findings.append(finding(
+            "aptos-framework",
+            "This is 0x1, the Aptos framework account", "info", "high",
+            f"{len(module_names)} modules shown (first page)",
+            "0x1 hosts the Aptos framework/stdlib packages, upgraded "
+            "by Aptos governance. Findings below describe the "
+            "framework itself, not a third-party dApp.",
+            "// Scan the dApp's own package address instead."))
+    # Package registry / upgrade policy
+    packages = []
+    try:
+        rstatus, registry = _aptos_get(
+            f"/accounts/{address}/resource/0x1::code::PackageRegistry")
+        if rstatus == 200 and isinstance(registry, dict):
+            packages = ((registry.get("data") or {}).get("packages")
+                        or [])
+    except Exception:
+        packages = []
+    if packages:
+        meta["packages"] = len(packages)
+        for pkg in packages[:10]:
+            policy = ((pkg.get("upgrade_policy") or {}).get("policy"))
+            pname = pkg.get("name") or "?"
+            try:
+                policy = int(policy)
+            except (TypeError, ValueError):
+                policy = None
+            if policy == 2:
+                findings.append(finding(
+                    "aptos-upgrade-arbitrary",
+                    f"Package '{pname}' has arbitrary upgrade policy",
+                    "high", "high",
+                    f"upgrade_policy: 2 (arbitrary), "
+                    f"upgrade_number: {pkg.get('upgrade_number')}",
+                    "The package owner can replace module code with "
+                    "incompatible logic at any time (new storage, new "
+                    "rules). Users trust that key completely.",
+                    "// Best: compatible (1) or immutable (0) policy, "
+                    "owner = multisig/governance with timelock."))
+            elif policy == 1:
+                findings.append(finding(
+                    "aptos-upgrade-compatible",
+                    f"Package '{pname}' is upgradeable (compatible)",
+                    "medium", "high",
+                    f"upgrade_policy: 1 (compatible), "
+                    f"upgrade_number: {pkg.get('upgrade_number')}",
+                    "The owner can publish upgraded modules as long as "
+                    "storage layout and public APIs stay compatible — "
+                    "logic can still change under users.",
+                    "// Owner should be multisig/governance; publish "
+                    "upgrade announcements + source diffs."))
+            elif policy == 0:
+                findings.append(finding(
+                    "aptos-upgrade-immutable",
+                    f"Package '{pname}' is immutable",
+                    "info", "high", "upgrade_policy: 0 (immutable)",
+                    "This package can never be upgraded; what runs "
+                    "today is what runs forever (bugs included). "
+                    "Privileged entry functions may still exist.",
+                    "// No action. Publish Move source for audit."))
+    else:
+        findings.append(finding(
+            "aptos-no-package-registry",
+            "Modules exist but no PackageRegistry resource found",
+            "low", "medium", f"{len(module_names)} modules",
+            "Without a package registry entry the upgrade policy "
+            "could not be verified (object code / legacy publish). "
+            "Do not assume the code is immutable.",
+            "// Check the package on explorer.aptoslabs.com (Code tab) "
+            "for its upgrade policy."))
+    if privileged:
+        findings.append(finding(
+            "aptos-privileged-entry",
+            "Privileged entry functions are exposed",
+            "medium", "medium", ", ".join(privileged[:12]),
+            "Entry functions named mint/burn/pause/set_admin/withdraw "
+            "etc. are callable by anyone at the ABI level; whether "
+            "they check the signer/capability inside needs source. "
+            "An unchecked one is critical.",
+            "// Paste the Move source into this scanner; guard with "
+            "signer checks / capability resources + supply caps."))
+    findings.append(finding(
+        "source-unavailable", "Move source is not verified from address",
+        "medium", "high", "",
+        "Only module ABIs and upgrade policy were checked. Logic "
+        "bugs and missing signer checks cannot be seen from the ABI.",
+        "// Paste the Aptos Move source into this scanner (Paste "
+        "Move tab) and publish source with the package."))
+    return summarize("aptos", findings, meta)
+
+
+
+def scan_aptos_move_source(src):
+    """Aptos Move source checks (routed from scan_move on detection)."""
+    f = []
+    _todo = todo_finding(src, "module")
+    body = strip_comments(src)
+    ls = lines_of(body)
+    fun_rx = re.compile(
+        r"(public(?:\s*\(friend\))?\s+)?(entry\s+)?fun\s+(\w+)\s*"
+        r"(?:<[^>]*>)?\s*\(([^)]*)\)", re.S)
+    for m in fun_rx.finditer(body):
+        i = body[:m.start()].count("\n") + 1
+        ln = " ".join(m.group(0).split())[:200]
+        public, entry, name, params = m.groups()
+        if not (public or entry):
+            continue
+        has_signer = bool(re.search(r"\bsigner\b", params))
+        window = "\n".join(ls[max(0, i - 1):i + 14])
+        signer_checked = bool(re.search(
+            r"signer::address_of|assert_admin|only_admin|is_admin", window))
+        if re.match(r"(mint|create_coin)", name) and not signer_checked:
+            f.append(finding(
+                "aptos-move-unguarded-mint",
+                "Mint entry function without a visible signer/admin check",
+                "critical", "low", ln,
+                "Anyone may be able to mint unlimited coins and dilute "
+                "holders to zero.",
+                "public entry fun mint(admin: &signer, amount: u64) {\n"
+                "    assert!(signer::address_of(admin) == @admin, ENotAdmin);\n"
+                "    assert!(supply + amount <= MAX_SUPPLY, ESupplyCap);\n}", i))
+        elif re.match(r"(set_|update_|withdraw|pause|unpause|freeze|"
+                      r"set_admin|set_owner)", name) \
+                and has_signer and not signer_checked:
+            f.append(finding(
+                "aptos-move-unguarded-admin",
+                "Admin-style entry function takes a signer but never "
+                "checks it",
+                "high", "low", ln,
+                "Taking &signer proves someone signed, not that they "
+                "are the admin; without an address/capability check "
+                "anyone can call this.",
+                "assert!(signer::address_of(admin) == @admin, ENotAdmin);", i))
+    if _todo:
+        f.append(_todo)
+    return summarize("move", f, {"lines": len(ls), "aptos_move": True})
+
+
 # ------------------------------------------------------------------- server
 _ADDRESS_KINDS = {"evm", "solana", "near", "sui", "zcash", "stellar",
-                  "injective"}
-_SOURCE_KINDS = {"solidity", "rust", "near_source", "move", "zcash_source"}
+                  "injective", "ton", "aptos"}
+_SOURCE_KINDS = {"solidity", "rust", "near_source", "move",
+                 "zcash_source", "ton_source"}
 _scan_cache = {}
 _scan_cache_lock = threading.Lock()
 _CACHE_TTL = 120.0
@@ -2980,6 +3625,12 @@ def _handle_scan_uncached(payload, kind):
         return scan_stellar_address((payload.get("address") or "").strip())
     if kind == "injective":
         return scan_injective_address((payload.get("address") or "").strip())
+    if kind == "ton":
+        return scan_ton_address((payload.get("address") or "").strip())
+    if kind == "ton_source":
+        return scan_ton_source(payload.get("source") or "")
+    if kind == "aptos":
+        return scan_aptos_address((payload.get("address") or "").strip())
     raise ValueError("Unknown scan kind.")
 
 

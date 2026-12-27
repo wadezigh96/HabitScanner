@@ -60,9 +60,23 @@ python3 -m unittest discover -s tests -v
    source is not on-chain. **Never paste a seed phrase/private key** —
    the scanner rejects key material. (Injective EVM `0x…` contracts:
    use EVM mode, chain Injective EVM.)
-8. **Paste Solidity** / **Paste Rust** (Anchor, near-sdk, Soroban,
-   CosmWasm or Zcash, auto-detected) / **Paste Move** (Sui) source for
-   pattern checks.
+8. **TON address** (contract `EQ…`/`UQ…` friendly or `0:…` raw):
+   account state (active/frozen/uninit), balance, jetton master
+   mintable/admin via read-only `get_jetton_data`, jetton-wallet and
+   plain-wallet detection — via public toncenter API (keyless,
+   rate-limited). Tact/FunC source is not verified on-chain.
+   **Never paste a seed phrase/private key** — the scanner rejects
+   key material.
+9. **Aptos address** (package `0x…`): modules and entry functions,
+   package upgrade policy (arbitrary/compatible/immutable),
+   privileged entry functions (mint/burn/pause/set_admin/withdraw) —
+   via public fullnode REST (`fullnode.mainnet.aptoslabs.com`,
+   keyless). Move source is not verified from the address.
+   **Never paste a seed phrase/private key.**
+10. **Paste Solidity** / **Paste Rust** (Anchor, near-sdk, Soroban,
+    CosmWasm or Zcash, auto-detected) / **Paste Move** (Sui or Aptos,
+    auto-detected) / **Paste TON** (Tact/FunC) source for pattern
+    checks.
 
 ## MCP (Claude, Codex, Grok, ...)
 `mcp_server.py` is an MCP server (stdlib only, JSON-RPC 2.0) with tools
@@ -70,7 +84,9 @@ python3 -m unittest discover -s tests -v
 `scan_solidity_source(source)`, `scan_rust_source(source)` (Anchor,
 near-sdk, Soroban, CosmWasm or Zcash), `scan_near_contract(address)`, `scan_sui_package(address)`,
 `scan_move_source(source)`, `scan_zcash_address(address)`,
-`scan_stellar_contract(address)`, `scan_injective_contract(address)`.
+`scan_stellar_contract(address)`, `scan_injective_contract(address)`,
+`scan_ton_contract(address)`, `scan_ton_source(source)`,
+`scan_aptos_contract(address)`.
 `scan_evm_contract` chains include `ink`, `xlayer` and `injective`
 (Injective EVM). It works over
 stdio locally, and remotely over Streamable HTTP at `POST /mcp` on the web
@@ -156,6 +172,17 @@ explain the fixes."* Verified handshake: `initialize`
   admin), migration history, CW20 minter (uncapped = high), IBC port,
   anybody-can-instantiate lookalike note, source unavailable from
   contract address.
+- TON address: frozen/suspended account, jetton mintable + admin
+  (or renounced/fixed supply), jetton-wallet/plain-wallet detection,
+  large balance, source unavailable from address.
+- Tact/FunC: set_code upgrade path, drain-all send modes (128/160),
+  privileged ops without sender check, missing throw_unless guards;
+  misalignment: TODOs.
+- Aptos address: arbitrary/compatible/immutable upgrade policy,
+  privileged entry functions exposed, no-package-registry note,
+  source unavailable from address.
+- Move/Aptos: mint entry without signer/admin check, admin entry
+  taking a signer it never checks; misalignment: TODOs.
 - Move/Sui: unguarded mint/admin functions without capability, public entry
   transfers, shared capability, copyable assets, unchecked coin split,
   sender-based auth, weak epoch/clock randomness, public init, &mut state
@@ -190,7 +217,12 @@ require_auth; archived instance/code entries cannot be scanned until
 restored. Injective contract addresses reveal admin/code metadata and
 CW20 minter, not Rust source or whether execute handlers check
 info.sender; account and contract addresses share the inj1… shape, so
-only the LCD lookup distinguishes them. Zcash shielded (zs/u1) balances and history are encrypted and
+only the LCD lookup distinguishes them. TON addresses reveal account
+state and standard jetton/wallet get-methods, not Tact/FunC source or
+non-standard admin paths; keyless toncenter is rate-limited, so scans
+can return api-unavailable under load. Aptos addresses reveal module
+ABIs and upgrade policy, not whether entry functions check the signer
+inside. Zcash shielded (zs/u1) balances and history are encrypted and
 cannot be inspected from an address; transparent-address checks are
 hygiene only, since Zcash has no general smart contracts.
 
