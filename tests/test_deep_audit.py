@@ -139,9 +139,9 @@ class DeepAudit(unittest.TestCase):
     def test_large_source_performance(self):
         src = P + "contract T { uint256 public fee;\n" + \
             "function f() external { fee = 1; }\n" * 8000 + "}\n"
-        t0 = time.time()
+        t0 = time.process_time()  # CPU time: wall clock flakes under CI load
         findings, meta = deep_audit.deep_audit(src)
-        self.assertLess(time.time() - t0, 10)
+        self.assertLess(time.process_time() - t0, 10)
         self.assertEqual(meta["functions_analyzed"], 8000)
 
 

@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+- README Support section: polite voluntary-donation wording (free
+  forever, optional, no feature/priority promised) with a
+  per-network address table (EVM, Solana, Zcash transparent, Sui,
+  NEAR, Stellar), each address format-verified before publishing.
+- Flaky-test fix: performance tests now measure CPU time
+  (`time.process_time`) instead of wall clock, which failed under
+  loaded CI runners; deep-audit writer iteration is sorted for
+  deterministic finding order across processes.
+
 ## 1.5.0 — 2026-12-27
 - Deep Audit stage 2 (`deep_audit.py`, stdlib only): structural
   analysis extended beyond Solidity.

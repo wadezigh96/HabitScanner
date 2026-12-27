@@ -286,9 +286,9 @@ class Performance(unittest.TestCase):
         for fn, src in ((deep_audit.deep_audit_rust, rust),
                         (deep_audit.deep_audit_move, move),
                         (deep_audit.deep_audit_ton, tact)):
-            t0 = time.time()
+            t0 = time.process_time()  # CPU time: wall clock flakes under CI load
             _f, meta = fn(src)
-            self.assertLess(time.time() - t0, 10, fn.__name__)
+            self.assertLess(time.process_time() - t0, 10, fn.__name__)
             self.assertGreater(meta["functions_analyzed"], 1000)
 
 

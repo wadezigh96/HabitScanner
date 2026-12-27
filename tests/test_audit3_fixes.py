@@ -284,9 +284,9 @@ class AntiAbuse(unittest.TestCase):
         src = "pragma solidity 0.8.24;\ncontract T {\n" + "".join(
             "function mint%d(address a,uint x) public { _mint(a,x); }\n" % i
             for i in range(3000)) + "}\n"
-        t0 = time.time()
+        t0 = time.process_time()  # CPU time: wall clock flakes under CI load
         r = app.scan_solidity(src)
-        self.assertLess(time.time() - t0, 5.0)
+        self.assertLess(time.process_time() - t0, 5.0)
         self.assertEqual(r["score"], 0)
 
     def test_only_minter_not_critical(self):

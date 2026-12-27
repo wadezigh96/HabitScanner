@@ -987,7 +987,7 @@ def deep_audit_rust(src):
     writers = {}
     for f in fns:
         if f.public:
-            for var in set(f.writes):
+            for var in sorted(set(f.writes)):  # deterministic order
                 writers.setdefault(var, []).append(f)
 
     for f in fns:
@@ -1194,7 +1194,7 @@ def deep_audit_move(src, aptos=False):
     writers = {}
     for f in fns:
         if f.public:
-            for var in set(f.writes):
+            for var in sorted(set(f.writes)):  # deterministic order
                 writers.setdefault(var, []).append(f)
 
     for f in fns:
@@ -1414,7 +1414,7 @@ def deep_audit_ton(src):
     writers = {}
     for f in fns:
         if f.public:
-            for var in set(f.writes):
+            for var in sorted(set(f.writes)):  # deterministic order
                 writers.setdefault(var, []).append(f)
 
     for f in fns:

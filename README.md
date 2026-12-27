@@ -336,4 +336,23 @@ Use the **Send feedback** button on the website, or email xyzkames@gmail.com.
 
 ## Support
 
-HabitScanner is still in its early stage. If you would like to support its long-term development, donations are welcome here: `0x82061dbe1cd647d046f1a9d0da4afdfc73494f34`
+HabitScanner is free to use and will stay that way — no account, no
+API key, no paywall. It is still in its early stage and maintained
+in spare time, so if it helped you and you would like to support its
+long-term development, a voluntary donation of any amount is warmly
+appreciated. Donating is completely optional, it does not buy any
+feature, priority, or guarantee, and please only give what you can
+comfortably afford. Thank you for considering it.
+
+| Network | Address |
+| --- | --- |
+| EVM | `0x82061dbe1cd647d046f1a9d0da4afdfc73494f34` |
+| Solana | `EqWf545EuM9grpHj4gVhckVEAr4qU6vTU5A2nXXYcKvR` |
+| Zcash (transparent) | `t1PjGQDziF9ETSzZYLLxmsJacjR9Rw65twZ` |
+| Sui | `0x7785118345e88d599bc932569d866b195ba4b6b1da42fe16a2a98d40486dd8f5` |
+| NEAR | `ea9122066aeb4076e9c0908a9964c1b3fc049791d0957eab974465188493497c` |
+| Stellar (XLM) | `GARLNJ7P2563NA5RV2N5TIVY55AT4O7KENNAXS6GFRIVUYWIOEGAGRL2` |
+
+Please double-check the network and address before sending — crypto
+transfers cannot be reversed, and sending on the wrong network may
+mean the funds are lost.
