@@ -68,7 +68,7 @@ hanging.
 
 | Area | Primary | Fallback / notes |
 |---|---|---|
-| EVM source | Sourcify | Blockscout per chain (Ink: Sourcify only; X Layer: Sourcify; Injective EVM: Blockscout) |
+| EVM source | Sourcify | Blockscout per chain (Ink: Sourcify only; X Layer: Sourcify; Injective EVM: Blockscout; Robinhood Chain: Sourcify only, Blockscout API 403 keyless) |
 | EVM RPC | Per-chain public RPC | publicnode / cloudflare-eth fallbacks |
 | Solana | Public mainnet RPC | publicnode |
 | NEAR | Public mainnet RPC | fastnear |

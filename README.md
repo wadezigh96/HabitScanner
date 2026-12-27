@@ -11,7 +11,7 @@ and a fix for each one.**
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/)
 [![Dependencies: none](https://img.shields.io/badge/dependencies-none%20(stdlib%20only)-brightgreen.svg)](#quick-start)
 [![Tests: 198](https://img.shields.io/badge/tests-198%20passing-brightgreen.svg)](#testing)
-[![Version 1.2.0](https://img.shields.io/badge/version-1.2.0-orange.svg)](CHANGELOG.md)
+[![Version 1.3.0](https://img.shields.io/badge/version-1.3.0-orange.svg)](CHANGELOG.md)
 
 **[Live demo](https://habitscanner.onrender.com)** ·
 **[MCP endpoint](https://habitscanner.onrender.com/mcp)** ·
@@ -64,7 +64,7 @@ is built the other way around:
 
 | Network | Input | What is checked | Data source (keyless) |
 |---|---|---|---|
-| EVM — Ethereum, Base, Arbitrum, Optimism, Polygon, Ink, X Layer, Injective EVM | `0x…` (+ chain) | Verified source scan (proxy implementations followed, incl. beacon), EIP-1967 admin slot, diamond facets, EIP-1167 clones, owner/tax surface; bytecode fallback labeled unverified | Sourcify, Blockscout, public RPC |
+| EVM — Ethereum, Base, Arbitrum, Optimism, Polygon, Ink, X Layer, Injective EVM, Robinhood Chain | `0x…` (+ chain) | Verified source scan (proxy implementations followed, incl. beacon), EIP-1967 admin slot, diamond facets, EIP-1167 clones, owner/tax surface; bytecode fallback labeled unverified | Sourcify, Blockscout, public RPC |
 | Solana | program / mint address | Executable + loader, upgrade authority; SPL / Token-2022 mint & freeze authority, supply, dangerous extensions (permanent delegate, transfer hook, default-frozen, mint-close, transfer fee) | Public mainnet RPC |
 | NEAR | account id (`wrap.near`) | Code hash, full-access keys that can redeploy, function-call key allowances, locked balance, privileged Wasm exports | Public mainnet RPC |
 | Sui | package / object id | Object type and owner kind, UpgradeCap / TreasuryCap / AdminCap detection, package ABI entry functions | Public mainnet GraphQL |
@@ -162,7 +162,7 @@ curl -s https://habitscanner.onrender.com/api/scan \
   -d '{"kind":"tron","address":"TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t"}'
 
 # EVM address scan (chain: ethereum, base, arbitrum, optimism,
-# polygon, ink, xlayer, injective)
+# polygon, ink, xlayer, injective, robinhood)
 curl -s https://habitscanner.onrender.com/api/scan \
   -H 'Content-Type: application/json' \
   -d '{"kind":"evm","chain":"ethereum","address":"0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"}'

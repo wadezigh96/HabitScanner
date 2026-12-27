@@ -1,6 +1,13 @@
 # Changelog
 
-## Unreleased
+## 1.3.0 — 2026-12-27
+- Robinhood Chain added to EVM chains (9 EVM chains; network tabs
+  unchanged at 10): mainnet chainId 4663 verified live via public
+  RPC `rpc.mainnet.chain.robinhood.com` (rate-limited), verified
+  source via Sourcify (WETH proxy proven live); Blockscout explorer
+  API answers 403 keyless, so unverified contracts fall back to
+  bytecode checks labeled unverified. UI dropdown, CLI `--chain`,
+  and MCP chain enum pick it up from the shared chain registry.
 - Website redesign, Astra-led "Contract Inspector" (no scanner
   behavior change): tool-first layout with no hero/stats/gradients/
   pill chips — ink-blue (#193652) scanner panel on pale-blue

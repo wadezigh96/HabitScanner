@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Contract Bug Scanner — pattern-based scanner for Solidity/EVM (incl.
-X Layer, Injective EVM), Rust/Solana, NEAR (Rust/near-sdk), Sui (Move),
+X Layer, Injective EVM, Robinhood Chain), Rust/Solana, NEAR (Rust/near-sdk), Sui (Move),
 Zcash (transparent-address hygiene + Rust/Zcash source), Stellar/Soroban
 (contract-id instance/Wasm checks + Rust/soroban-sdk source) and
 Injective/CosmWasm (inj1 contract admin/code checks + Rust/cosmwasm
@@ -32,7 +32,7 @@ DISCLAIMER = ("Pattern scanner only — not an audit. It flags known risky patte
               "a clean result does NOT guarantee the contract is safe. "
               "Get a professional audit before holding real funds.")
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 SEV_WEIGHT = {"critical": 45, "high": 30, "medium": 14, "low": 5, "info": 0}
 CONF_FACTOR = {"high": 1.0, "medium": 0.75, "low": 0.45}
 SCAN_DEADLINE_SECONDS = 45.0
@@ -886,6 +886,18 @@ CHAINS = {
                   "rpc": "https://sentry.evm-rpc.injective.network",
                   "blockscout": "https://blockscout.injective.network",
                   "explorer": "https://blockscout.injective.network"},
+    # Robinhood Chain (Arbitrum Orbit L2, ETH gas): mainnet chainId
+    # 4663 = 0x1237 verified live via public RPC
+    # rpc.mainnet.chain.robinhood.com (rate-limited per Robinhood docs).
+    # Sourcify supports 4663 (verified live: WETH proxy source).
+    # Explorer is Blockscout at robinhoodchain.blockscout.com but its
+    # API answers 403 to keyless clients, so verified source comes
+    # from Sourcify or falls back to bytecode checks via the public
+    # RPC, labeled unverified (same pattern as Ink).
+    "robinhood": {"id": 4663,
+                  "rpc": "https://rpc.mainnet.chain.robinhood.com",
+                  "blockscout": None,
+                  "explorer": "https://robinhoodchain.blockscout.com"},
 }
 
 
