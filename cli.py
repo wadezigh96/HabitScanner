@@ -1,0 +1,246 @@
+#!/usr/bin/env python3
+"""HabitScanner CLI — same scanner as the web UI and MCP server.
+
+Examples:
+  python3 cli.py kinds
+  python3 cli.py scan --kind tron --address TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t
+  python3 cli.py scan --kind evm --chain base --address 0x... --json
+  python3 cli.py scan --kind solidity --file Token.sol
+
+Exit codes: 0 = scan completed with a score, 2 = bad input,
+3 = unscored (nothing could actually be checked: not found, wrong
+paste, upstream API failure). A low score is still exit 0 — the scan
+worked; read the findings.
+
+Python standard library only. Pattern scanner, NOT an audit.
+"""
+import argparse
+import contextlib
+import io
+import json
+import os
+import shutil
+import sys
+import textwrap
+
+import app
+
+ADDRESS_KINDS = {
+    "evm": "EVM contract address (use --chain)",
+    "solana": "Solana program / mint address",
+    "near": "NEAR contract account id (e.g. wrap.near)",
+    "sui": "Sui package / object id (0x...)",
+    "zcash": "Zcash transparent address (t1.../t3...)",
+    "stellar": "Stellar/Soroban contract id (C...)",
+    "injective": "Injective CosmWasm contract (inj1...)",
+    "ton": "TON account / jetton master (EQ.../UQ...)",
+    "aptos": "Aptos package address (0x...)",
+    "tron": "Tron contract address (T...)",
+}
+SOURCE_KINDS = {
+    "solidity": "Solidity source file",
+    "rust": "Rust source (Anchor/near-sdk/Soroban/CosmWasm/Zcash auto-detect)",
+    "near_source": "NEAR Rust (near-sdk) source file",
+    "zcash_source": "Zcash Rust source file",
+    "move": "Move source (Sui/Aptos)",
+    "ton_source": "TON Tact/FunC source file",
+}
+ALL_KINDS = {**ADDRESS_KINDS, **SOURCE_KINDS}
+
+_SEV_COLOR = {"critical": "\033[1;31m", "high": "\033[31m",
+              "medium": "\033[33m", "low": "\033[36m", "info": "\033[32m"}
+_RESET = "\033[0m"
+_BOLD = "\033[1m"
+
+
+def _use_color(no_color, stream):
+    return (not no_color and "NO_COLOR" not in os.environ
+            and hasattr(stream, "isatty") and stream.isatty())
+
+
+def _paint(text, code, enabled):
+    return f"{code}{text}{_RESET}" if enabled else text
+
+
+def _wrap(text, width, indent="    "):
+    return textwrap.fill(str(text), width=width, initial_indent=indent,
+                         subsequent_indent=indent,
+                         break_long_words=False, break_on_hyphens=False)
+
+
+def format_human(result, color=False, width=None, max_findings=None):
+    width = width or min(shutil.get_terminal_size((88, 24)).columns, 100)
+    width = max(40, width)
+    lines = []
+    kind = result.get("kind", "?")
+    meta = result.get("meta") or {}
+    lines.append(_paint(f"HabitScanner {app.VERSION} — {kind}", _BOLD, color))
+    if result.get("score") is None:
+        lines.append(_paint("Score: — (unscored: nothing could be checked)",
+                            _SEV_COLOR["medium"], color))
+    else:
+        lines.append(_paint(
+            f"Score: {result['score']}/100  Grade: {result.get('grade', '?')}",
+            _BOLD, color))
+    if meta.get("coverage"):
+        lines.append(f"Coverage: {meta['coverage']}")
+    counts = result.get("counts") or {}
+    if counts:
+        order = ["critical", "high", "medium", "low", "info"]
+        parts = [f"{counts[s]} {s}" for s in order if counts.get(s)]
+        lines.append("Findings: " + ", ".join(parts))
+    findings = result.get("findings") or []
+    shown = findings if max_findings is None else findings[:max_findings]
+    for i, f in enumerate(shown, 1):
+        sev = f.get("severity", "info")
+        head = f"[{i}] {sev.upper()}"
+        if f.get("confidence"):
+            head += f" ({f['confidence']} confidence)"
+        if f.get("line"):
+            head += f" line {f['line']}"
+        head += f" — {f.get('title', f.get('id', ''))}"
+        lines.append("")
+        lines.append(_paint(head, _SEV_COLOR.get(sev, ""), color))
+        if f.get("evidence"):
+            lines.append(_wrap(f"Evidence: {f['evidence']}", width))
+        if f.get("why"):
+            lines.append(_wrap(f"Why: {f['why']}", width))
+        if f.get("fix"):
+            lines.append(_wrap(f"Fix: {f['fix']}", width))
+    if len(shown) < len(findings):
+        lines.append("")
+        lines.append(f"... {len(findings) - len(shown)} more finding(s) "
+                     "hidden by --max-findings (use --json for all).")
+    if not findings:
+        lines.append("")
+        lines.append("No findings.")
+    lines.append("")
+    lines.append(_wrap(result.get("disclaimer") or app.DISCLAIMER, width,
+                       indent=""))
+    return "\n".join(lines)
+
+
+def _read_source(path):
+    if path == "-":
+        return sys.stdin.read()
+    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+        return fh.read()
+
+
+def _cmd_kinds(_args):
+    print("Address kinds (scan --kind KIND --address ADDR):")
+    for kind, desc in ADDRESS_KINDS.items():
+        print(f"  {kind:<14} {desc}")
+    print("\nSource kinds (scan --kind KIND --file PATH, '-' = stdin):")
+    for kind, desc in SOURCE_KINDS.items():
+        print(f"  {kind:<14} {desc}")
+    print("\nEVM chains (--chain, kind=evm only): "
+          + ", ".join(app.CHAINS))
+    return 0
+
+
+def _cmd_scan(args):
+    kind = args.kind
+    if kind in ADDRESS_KINDS:
+        if args.file:
+            print(f"error: --file is for source kinds; {kind} needs "
+                  "--address.", file=sys.stderr)
+            return 2
+        if not args.address:
+            print(f"error: --address is required for kind {kind}.",
+                  file=sys.stderr)
+            return 2
+        payload = {"kind": kind, "address": args.address}
+        if kind == "evm":
+            payload["chain"] = args.chain
+        elif args.chain != "ethereum":
+            print("error: --chain only applies to --kind evm.",
+                  file=sys.stderr)
+            return 2
+    else:
+        if args.address:
+            print(f"error: --address is for address kinds; {kind} needs "
+                  "--file.", file=sys.stderr)
+            return 2
+        if not args.file:
+            print(f"error: --file is required for kind {kind} "
+                  "('-' reads stdin).", file=sys.stderr)
+            return 2
+        try:
+            source = _read_source(args.file)
+        except OSError as exc:
+            print(f"error: cannot read {args.file}: {exc.strerror or exc}",
+                  file=sys.stderr)
+            return 2
+        if not source.strip():
+            print("error: source is empty — nothing to scan.",
+                  file=sys.stderr)
+            return 2
+        payload = {"kind": kind, "source": source}
+    try:
+        # handle_scan logs one line to stderr; keep CLI output clean
+        # unless --verbose. The log never contains address/source.
+        if args.verbose:
+            result = app.handle_scan(payload)
+        else:
+            with contextlib.redirect_stderr(io.StringIO()):
+                result = app.handle_scan(payload)
+    except ValueError as exc:
+        # Validation messages never echo the input back (key material).
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+    else:
+        print(format_human(result,
+                           color=_use_color(args.no_color, sys.stdout),
+                           max_findings=args.max_findings))
+    return 0 if result.get("score") is not None else 3
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        prog="habitscanner",
+        description="HabitScanner CLI — paste a contract address or source "
+                    "file, get risky patterns and a fix for each finding. "
+                    "Pattern scanner, not an audit.",
+        epilog="Exit codes: 0 scored, 2 bad input, 3 unscored "
+               "(not found / wrong paste / upstream failure).")
+    parser.add_argument("--version", action="version",
+                        version=f"HabitScanner {app.VERSION}")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    scan = sub.add_parser("scan", help="scan an address or a source file")
+    scan.add_argument("--kind", required=True, choices=sorted(ALL_KINDS),
+                      help="scan kind (see: habitscanner kinds)")
+    scan.add_argument("--address", help="contract address / account id")
+    scan.add_argument("--chain", default="ethereum",
+                      choices=sorted(app.CHAINS),
+                      help="EVM chain for --kind evm (default: ethereum)")
+    scan.add_argument("--file",
+                      help="source file for source kinds ('-' = stdin)")
+    scan.add_argument("--json", action="store_true",
+                      help="machine-readable JSON output")
+    scan.add_argument("--no-color", action="store_true",
+                      help="disable ANSI colors (also: NO_COLOR env)")
+    scan.add_argument("--max-findings", type=int, default=None, metavar="N",
+                      help="show at most N findings (human output)")
+    scan.add_argument("--verbose", action="store_true",
+                      help="show the one-line scan log on stderr")
+    scan.set_defaults(func=_cmd_scan)
+
+    kinds = sub.add_parser("kinds", help="list scan kinds and EVM chains")
+    kinds.set_defaults(func=_cmd_kinds)
+
+    version = sub.add_parser("version", help="print version")
+    version.set_defaults(func=lambda _a: (print(f"HabitScanner {app.VERSION}"), 0)[1])
+    return parser
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

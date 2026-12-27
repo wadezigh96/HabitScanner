@@ -1,6 +1,13 @@
 # Changelog
 
 ## Unreleased
+- CLI (`cli.py`, stdlib only): `scan` / `kinds` / `version` subcommands
+  reusing the exact web/MCP scanner (`handle_scan`). Address kinds via
+  `--address` (+ `--chain` for EVM), source kinds via `--file`
+  (`-` = stdin), human output (score/grade/coverage, findings by
+  severity with fixes, disclaimer) or `--json`; colors only on a TTY
+  (`--no-color`/`NO_COLOR`). Exit codes: 0 scored, 2 bad input,
+  3 unscored. 12 new tests (198 total).
 - Repository polish (docs only, no scanner behavior change): rewritten
   README with logo, honest badges, network table, API examples and
   example results; `docs/ARCHITECTURE.md` and `docs/SCORING.md`;

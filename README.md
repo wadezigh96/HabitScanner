@@ -10,7 +10,7 @@ and a fix for each one.**
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/)
 [![Dependencies: none](https://img.shields.io/badge/dependencies-none%20(stdlib%20only)-brightgreen.svg)](#quick-start)
-[![Tests: 186](https://img.shields.io/badge/tests-186%20passing-brightgreen.svg)](#testing)
+[![Tests: 198](https://img.shields.io/badge/tests-198%20passing-brightgreen.svg)](#testing)
 [![Version 1.2.0](https://img.shields.io/badge/version-1.2.0-orange.svg)](CHANGELOG.md)
 
 **[Live demo](https://habitscanner.onrender.com)** ·
@@ -133,6 +133,26 @@ The hosted demo runs the same code:
 **https://habitscanner.onrender.com** (free tier — it may sleep when
 idle, so the first load can take a while).
 
+### Command line (CLI)
+
+The same scanner, in your terminal — handy in Termux or CI:
+
+```bash
+python3 cli.py kinds        # list scan kinds + EVM chains
+python3 cli.py scan --kind tron --address TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t
+python3 cli.py scan --kind evm --chain base --address 0x... --json
+python3 cli.py scan --kind solidity --file Token.sol
+python3 cli.py scan --kind rust --file lib.rs --no-color
+cat Token.sol | python3 cli.py scan --kind solidity --file -
+```
+
+Human output shows score/grade, coverage, findings by severity with a
+fix for each, and the not-an-audit disclaimer; `--json` prints the
+exact result object the web API returns. Exit codes: `0` scored,
+`2` bad input, `3` unscored (not found / wrong paste / upstream
+failure) — a low score is still `0`, the scan worked. Colors appear
+only on a TTY (`--no-color` or `NO_COLOR` disables them).
+
 ### HTTP API
 
 ```bash
@@ -225,12 +245,13 @@ score**. Full rules: [docs/SCORING.md](docs/SCORING.md).
 
 ```text
 app.py                  Web server, JSON API, all scanners and scoring
+cli.py                  Command-line scanner (scan / kinds / version)
 mcp_server.py           MCP server (stdio + remote HTTP via app.py)
 static/index.html       Mobile-first web UI (grouped tabs, deep links)
 assets/logo.svg         Logo
 docs/ARCHITECTURE.md    Request flow, upstreams, cache, rate limits
 docs/SCORING.md         Score, grade caps, coverage, no-score rules
-tests/                  186 unittest tests (mocked upstreams, no network)
+tests/                  198 unittest tests (mocked upstreams, no network)
 CHANGELOG.md            Release history
 .github/workflows/      CI test workflow (see Testing)
 ```
@@ -238,7 +259,7 @@ CHANGELOG.md            Release history
 ## Testing
 
 ```bash
-python3 -m unittest discover -s tests -v   # 186 tests, ~2 seconds
+python3 -m unittest discover -s tests -v   # 198 tests, ~2 seconds
 ```
 
 Tests mock every upstream — no network, no keys. A GitHub Actions

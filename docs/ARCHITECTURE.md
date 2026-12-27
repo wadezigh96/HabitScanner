@@ -23,6 +23,8 @@ app.py  (ThreadingHTTPServer)
         |
 mcp_server.py  MCP over stdio; imports app.py scanners, shares the
                same handle_scan() path (cache, deadline, logging)
+cli.py         CLI (scan/kinds/version); same handle_scan() path,
+               human or --json output, exit 0/2/3 (see README)
 ```
 
 - `app.py` — web server, JSON API, all 16 scan kinds, scoring,
@@ -109,7 +111,7 @@ endpoint.
 
 ## Testing
 
-`python3 -m unittest discover -s tests` — 186 tests, all upstreams
+`python3 -m unittest discover -s tests` — 198 tests, all upstreams
 mocked, no network. Regression tests exist for every honesty rule in
 [SCORING.md](SCORING.md) (unscored wrong-paste paths, grade caps,
 partial-never-cached, rate-limit IP handling, …).
