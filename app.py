@@ -28,11 +28,15 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
-DISCLAIMER = ("Pattern scanner only — not an audit. It flags known risky patterns; "
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+import deep_audit as _deep_audit
+DISCLAIMER = ("Pattern + structural scanner only — not an audit. It flags "
+              "known risky patterns; "
               "a clean result does NOT guarantee the contract is safe. "
               "Get a professional audit before holding real funds.")
 
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 SEV_WEIGHT = {"critical": 45, "high": 30, "medium": 14, "low": 5, "info": 0}
 CONF_FACTOR = {"high": 1.0, "medium": 0.75, "low": 0.45}
 SCAN_DEADLINE_SECONDS = 45.0
@@ -595,7 +599,49 @@ def scan_solidity(src):
                              "Callbacks through token/interface calls can re-enter before balances are updated.",
                              "// Checks-Effects-Interactions + nonReentrant.", i))
             break
-    return summarize("solidity", f, {"lines": len(_lines)})
+    # --- Deep Audit stage 1: structural per-function / cross-function
+    # checks, deduped against the regex findings above so one bug is
+    # not counted twice (the structural finding wins: higher confidence).
+    try:
+        deep_findings, deep_meta = _deep_audit.deep_audit(src)
+    except Exception:
+        deep_findings, deep_meta = [], {"error": "deep audit parser failed"}
+    _DEEP_DEDUPE = {
+        "deep-unguarded-mint": {"unguarded-mint"},
+        "deep-uncapped-mint": {"uncapped-mint"},
+        "deep-unprotected-initialize": {"unprotected-initialize"},
+        "deep-reentrancy-cei": {"reentrancy-risk", "reentrancy-interface"},
+        "deep-oracle-staleness": {"chainlink-staleness"},
+        "deep-unguarded-sensitive-write": {"unguarded-setter"},
+        "deep-paired-setter-unguarded": {"unguarded-setter"},
+        "deep-unguarded-withdraw": {"unguarded-setter"},
+        "deep-unguarded-upgrade": {"unguarded-setter"},
+        "deep-unguarded-delegatecall": {"delegatecall"},
+        "deep-signature-replay": {"ecrecover-unchecked", "permit-replay"},
+    }
+    # Structural proof beats regex suspicion: if deep audit proved a
+    # function guarded / nonReentrant, drop regex findings inside it
+    # that claim the opposite (e.g. USDC configureMinter onlyOwner).
+    _gr = deep_meta.pop("_guarded_ranges", [])
+    _nr = deep_meta.pop("_nonreentrant_ranges", [])
+    def _in_ranges(line, ranges):
+        return bool(line) and any(lo <= line <= hi for lo, hi in ranges)
+    f = [x for x in f if not (
+        (x["id"] in ("unguarded-setter", "unguarded-mint",
+                     "unprotected-initialize")
+         and _in_ranges(x.get("line"), _gr))
+        or (x["id"] in ("reentrancy-risk", "reentrancy-interface")
+            and _in_ranges(x.get("line"), _nr)))]
+    for df in deep_findings:
+        mapped = _DEEP_DEDUPE.get(df["id"], set())
+        if mapped:
+            lo, hi = df.get("line") or 0, df.pop("_end", None) or lo
+            f = [x for x in f if not (x["id"] in mapped and x.get("line")
+                                      and lo <= x["line"] <= hi)]
+        else:
+            df.pop("_end", None)
+    return summarize("solidity", f + deep_findings,
+                     {"lines": len(_lines), "deep_audit": deep_meta})
 
 
 # ------------------------------------------------------------------- Rust
@@ -1215,6 +1261,18 @@ def _scan_proxy_implementation(chain, address, result):
                            result["meta"])
         result.update(merged)
         result["meta"]["implementation_source"] = origin
+        _da = impl_result["meta"].get("deep_audit")
+        if _da:
+            _cur = result["meta"].get("deep_audit") or {}
+            for _k in ("contracts", "functions_analyzed",
+                       "state_variables", "modifiers",
+                       "guarded_functions", "external_calls",
+                       "deep_findings"):
+                if isinstance(_da.get(_k), int):
+                    _cur[_k] = _cur.get(_k, 0) + _da[_k]
+            _cur["parser"] = _da.get("parser")
+            _cur["includes_implementation"] = True
+            result["meta"]["deep_audit"] = _cur
     else:
         if impl_errors:
             result["findings"].append(finding(

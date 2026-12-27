@@ -12,7 +12,7 @@ Exit codes: 0 = scan completed with a score, 2 = bad input,
 paste, upstream API failure). A low score is still exit 0 — the scan
 worked; read the findings.
 
-Python standard library only. Pattern scanner, NOT an audit.
+Python standard library only. Pattern + structural scanner, NOT an audit.
 """
 import argparse
 import contextlib
@@ -84,6 +84,11 @@ def format_human(result, color=False, width=None, max_findings=None):
             _BOLD, color))
     if meta.get("coverage"):
         lines.append(f"Coverage: {meta['coverage']}")
+    da = meta.get("deep_audit") or {}
+    if da.get("functions_analyzed") is not None:
+        lines.append(f"Deep audit: {da['functions_analyzed']} functions "
+                     f"analyzed, {da.get('contracts', 0)} contract(s), "
+                     f"{da.get('guarded_functions', 0)} guarded")
     counts = result.get("counts") or {}
     if counts:
         order = ["critical", "high", "medium", "low", "info"]
@@ -203,7 +208,7 @@ def build_parser():
         prog="habitscanner",
         description="HabitScanner CLI — paste a contract address or source "
                     "file, get risky patterns and a fix for each finding. "
-                    "Pattern scanner, not an audit.",
+                    "Pattern + structural scanner, not an audit.",
         epilog="Exit codes: 0 scored, 2 bad input, 3 unscored "
                "(not found / wrong paste / upstream failure).")
     parser.add_argument("--version", action="version",

@@ -10,8 +10,8 @@ and a fix for each one.**
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/)
 [![Dependencies: none](https://img.shields.io/badge/dependencies-none%20(stdlib%20only)-brightgreen.svg)](#quick-start)
-[![Tests: 198](https://img.shields.io/badge/tests-198%20passing-brightgreen.svg)](#testing)
-[![Version 1.3.0](https://img.shields.io/badge/version-1.3.0-orange.svg)](CHANGELOG.md)
+[![Tests: 216](https://img.shields.io/badge/tests-216%20passing-brightgreen.svg)](#testing)
+[![Version 1.4.0](https://img.shields.io/badge/version-1.4.0-orange.svg)](CHANGELOG.md)
 
 **[Live demo](https://habitscanner.onrender.com)** ·
 **[MCP endpoint](https://habitscanner.onrender.com/mcp)** ·
@@ -29,9 +29,12 @@ with a grade — and when a scan cannot actually check anything (wallet
 pasted instead of a contract, upstream API down, shielded address),
 it says so and returns **no score** instead of a fake "safe" grade.
 
-> **Not an audit.** HabitScanner is a pattern scanner. It can
-> false-positive and it can miss logic bugs. A clean score never
-> guarantees a contract is safe. See [Honest limits](#honest-limits).
+> **Not an audit.** HabitScanner is a pattern + structural scanner.
+> Solidity/EVM source also gets Deep Audit stage 1: a structural
+> per-function and cross-function analysis (guards, state writes,
+> external-call ordering, paired setters). It can still false-positive
+> and miss logic bugs. A clean score never guarantees a contract is
+> safe. See [Honest limits](#honest-limits).
 
 Result links are shareable: `?kind=tron&address=T…` (add `&chain=base`
 for EVM) opens the site and runs the scan. Example:
@@ -251,7 +254,7 @@ static/index.html       Mobile-first web UI (grouped tabs, deep links)
 assets/logo.svg         Logo
 docs/ARCHITECTURE.md    Request flow, upstreams, cache, rate limits
 docs/SCORING.md         Score, grade caps, coverage, no-score rules
-tests/                  198 unittest tests (mocked upstreams, no network)
+tests/                  216 unittest tests (mocked upstreams, no network)
 CHANGELOG.md            Release history
 .github/workflows/      CI test workflow (see Testing)
 ```
@@ -259,7 +262,7 @@ CHANGELOG.md            Release history
 ## Testing
 
 ```bash
-python3 -m unittest discover -s tests -v   # 198 tests, ~2 seconds
+python3 -m unittest discover -s tests -v   # 216 tests, ~2 seconds
 ```
 
 Tests mock every upstream — no network, no keys. A GitHub Actions
@@ -288,9 +291,13 @@ security headers (CSP, nosniff, frame-deny, HSTS, COOP). Details:
 
 ## Honest limits
 
-- Pattern scanner, **not an audit**. Regex-level checks can
-  false-positive and miss logic bugs. A clean score does not
-  guarantee safety.
+- Pattern + structural scanner, **not an audit**. Deep Audit stage 1
+  parses Solidity structure (contracts, state, modifiers, functions)
+  with a lightweight parser — not a compiler AST. Inheritance from
+  files outside the scanned source is recognised only by common guard
+  names; inline assembly and multi-hop internal call chains are only
+  partly covered. Checks can false-positive and miss logic bugs. A
+  clean score does not guarantee safety.
 - Address scans see authority and metadata, not always source:
   Solana/NEAR/Stellar/Injective/TON/Aptos/Tron addresses reveal who
   *can* act, not whether each function actually checks the caller.

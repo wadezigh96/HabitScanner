@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.4.0 — 2026-12-27
+- Deep Audit stage 1 for Solidity/EVM (`deep_audit.py`, stdlib only):
+  lightweight structural parser (contracts, state variables, modifiers
+  incl. custom guard bodies, functions with visibility/mutability/
+  modifiers/body ranges) plus per-function and cross-function checks —
+  unguarded sensitive state writes (owner/fee/pause/blacklist/supply/
+  oracle/recipient), paired-setter guard asymmetry, CEI/reentrancy
+  (external call before state write in the same function), re-callable
+  initialize(), unguarded upgrade/_authorizeUpgrade, mint paths with
+  no cap anywhere, unguarded withdraw/sweep and burn-of-others,
+  per-function Chainlink staleness and signature nonce/deadline.
+  Structural findings dedupe against regex findings for the same bug
+  (not double-counted in the score). Applies automatically to pasted
+  Solidity and verified EVM source (incl. proxy implementations);
+  result meta gains `deep_audit` (functions analyzed etc.), shown in
+  the web verdict, CLI and MCP. Honest limits: not a compiler AST,
+  external inheritance recognised by common guard names only, inline
+  assembly not analysed. Still not an audit. 216 tests.
+
 ## 1.3.0 — 2026-12-27
 - Robinhood Chain added to EVM chains (9 EVM chains; network tabs
   unchanged at 10): mainnet chainId 4663 verified live via public

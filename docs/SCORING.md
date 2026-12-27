@@ -2,7 +2,7 @@
 
 HabitScanner scores are designed to be hard to game and honest about
 what was actually checked. This document describes the rules as
-implemented in `app.py` (v1.1.0 calibration, current in v1.3.0).
+implemented in `app.py` (v1.1.0 calibration, current in v1.4.0).
 
 ## The score
 
@@ -73,3 +73,13 @@ would be a lie:
 - Not comparable across coverage levels without reading the label: a
   74/C address-only result and a 74/C full-source result mean
   different things.
+
+## Deep Audit findings (v1.4.0)
+
+Solidity/EVM scans add structural findings (`deep-*` ids) from
+`deep_audit.py`. They score like any other finding, but a structural
+finding **replaces** the regex finding for the same bug in the same
+function, so one bug is never deducted twice. Structural evidence
+usually carries higher confidence than the pattern it replaces, so
+some scores moved when v1.4.0 shipped — that is the same risk being
+counted with better evidence, not a new risk appearing.

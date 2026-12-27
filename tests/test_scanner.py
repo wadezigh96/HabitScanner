@@ -71,9 +71,11 @@ def ids(result):
 class Solidity(unittest.TestCase):
     def test_vuln_detected(self):
         r = app.scan_solidity(VULN_SOL); got = ids(r)
-        for want in ("floating-pragma", "old-solidity", "reentrancy-risk",
+        # deep-* structural findings supersede their regex equivalents
+        for want in ("floating-pragma", "old-solidity",
+                     "deep-reentrancy-cei",
                      "unchecked-call", "tx-origin", "selfdestruct",
-                     "unguarded-mint", "unused-var"):
+                     "deep-unguarded-mint", "unused-var"):
             self.assertIn(want, got, want)
         self.assertLess(r["score"], 55)
     def test_safe_cleaner(self):

@@ -12,7 +12,9 @@ class FalseNegatives(unittest.TestCase):
     def test_multiline_setter_flagged(self):
         src = ("pragma solidity 0.8.24;\ncontract C { uint fee;\n"
                " function setFee(\n  uint f\n ) external {\n  fee = f;\n } }")
-        self.assertIn("unguarded-setter", ids(app.scan_solidity(src)))
+        # Deep Audit structural finding supersedes the regex one (dedupe)
+        self.assertIn("deep-unguarded-sensitive-write",
+                      ids(app.scan_solidity(src)))
 
     def test_multiline_move_mint_flagged(self):
         src = ("module a::b {\n public entry fun mint(\n  amount: u64,\n"

@@ -27,6 +27,8 @@ cli.py         CLI (scan/kinds/version); same handle_scan() path,
                human or --json output, exit 0/2/3 (see README)
 ```
 
+- `deep_audit.py` — structural Solidity analysis for Deep Audit
+  stage 1 (see above); stdlib only, linear-time parsing.
 - `app.py` — web server, JSON API, all 16 scan kinds, scoring,
   rate limiting, caching. ~5k lines, stdlib only.
 - `mcp_server.py` — MCP JSON-RPC 2.0 server, 14 tools, stdio and
@@ -52,7 +54,11 @@ cli.py         CLI (scan/kinds/version); same handle_scan() path,
    never retry on 429. Several chains have a fallback upstream.
 4. **Check** — authority/metadata checks for address scans; pattern
    checks for source (comments/strings/interfaces stripped first,
-   line numbers preserved, guard windows are per-function).
+   line numbers preserved, guard windows are per-function). Solidity
+   additionally runs Deep Audit stage 1 (`deep_audit.py`): a
+   lightweight structural parser (contracts/state/modifiers/functions)
+   with per-function and cross-function checks, deduped against the
+   pattern findings. It is not a compiler AST.
 5. **Score** — severity × confidence deductions, grade caps,
    coverage label, or an honest no-score result
    ([SCORING.md](SCORING.md)).
