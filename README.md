@@ -1,7 +1,7 @@
 # HabitScanner
 
 Paste a contract address, get bugs + misaligned code + a fix for each finding.
-Python standard library only — no installs. Version 1.1.0 (see CHANGELOG.md).
+Python standard library only — no installs. Version 1.2.0 (see CHANGELOG.md).
 Live: https://habitscanner.onrender.com — result links are shareable:
 `?kind=ton&address=EQ...` (add `&chain=base` for EVM) opens and scans.
 
@@ -89,7 +89,16 @@ python3 -m unittest discover -s tests -v
    via public fullnode REST (`fullnode.mainnet.aptoslabs.com`,
    keyless). Move source is not verified from the address.
    **Never paste a seed phrase/private key.**
-10. **Paste Solidity** / **Paste Rust** (Anchor, near-sdk, Soroban,
+10. **Tron address (TRX/TRC20)** (contract `T…` base58, or `41…`/`0x…`
+    hex form): ABI privileged surface (mint/pause/blacklist/upgrade/
+    fee/withdraw), `owner()`/`paused()`/`totalSupply()` constant calls,
+    TRC20 detection, creator, balance — via TronGrid public API
+    (`api.trongrid.io`, keyless). Verified source is fetched from
+    TronScan when it answers (keyless TronScan is aggressively
+    rate-limited, so source-unverified is reported honestly) and
+    scanned with the Solidity checks. Wallet/not-found/API-failure
+    get **no score**. **Never paste a seed phrase/private key.**
+11. **Paste Solidity** / **Paste Rust** (Anchor, near-sdk, Soroban,
     CosmWasm or Zcash, auto-detected) / **Paste Move** (Sui or Aptos,
     auto-detected) / **Paste TON** (Tact/FunC) source for pattern
     checks.
@@ -102,7 +111,8 @@ near-sdk, Soroban, CosmWasm or Zcash), `scan_near_contract(address)`, `scan_sui_
 `scan_move_source(source)`, `scan_zcash_address(address)`,
 `scan_stellar_contract(address)`, `scan_injective_contract(address)`,
 `scan_ton_contract(address)`, `scan_ton_source(source)`,
-`scan_aptos_contract(address)`.
+`scan_aptos_contract(address)`, `scan_tron_contract(address)`
+(14 tools).
 `scan_evm_contract` chains include `ink`, `xlayer` and `injective`
 (Injective EVM). It works over
 stdio locally, and remotely over Streamable HTTP at `POST /mcp` on the web
@@ -145,7 +155,7 @@ explain the fixes."* Verified handshake: `initialize`
 (protocol `2024-11-05`/`2025-03-26`/`2025-06-18`) →
 `notifications/initialized` → `tools/list` → `tools/call`.
 
-## Scoring (v1.1.0)
+## Scoring (v1.1.0+)
 0-100, higher = fewer known risky patterns. Severity weights
 (critical 45 / high 30 / medium 14 / low 5 / info 0) are scaled by
 finding confidence; **info findings (immutable, fixed supply) never
@@ -213,6 +223,10 @@ fake "safe" grade. Partial results are never cached.
 - Tact/FunC: set_code upgrade path, drain-all send modes (128/160),
   privileged ops without sender check, missing throw_unless guards;
   misalignment: TODOs.
+- Tron address: owner-controlled mint/pause/blacklist/upgrade/
+  destroy (high), fee/withdraw/owner-setter (medium), currently
+  paused, renounced-owner note, TRC20 detection, verified-source
+  scan via TronScan when available, source unavailable otherwise.
 - Aptos address: arbitrary/compatible/immutable upgrade policy,
   privileged entry functions exposed, no-package-registry note,
   source unavailable from address.
@@ -264,7 +278,10 @@ state and standard jetton/wallet get-methods, not Tact/FunC source or
 non-standard admin paths; keyless toncenter is rate-limited, so scans
 can return api-unavailable under load. Aptos addresses reveal module
 ABIs and upgrade policy, not whether entry functions check the signer
-inside. Zcash shielded (zs/u1) balances and history are encrypted and
+inside. Tron addresses reveal ABI surface and owner/pause state, not
+whether privileged functions actually check the caller; verified
+source depends on TronScan answering (keyless rate limits), and
+honeypot transfer rules need source. Zcash shielded (zs/u1) balances and history are encrypted and
 cannot be inspected from an address; transparent-address checks are
 hygiene only, since Zcash has no general smart contracts.
 

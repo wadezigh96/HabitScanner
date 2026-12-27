@@ -2,10 +2,10 @@
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>HabitScanner — Contract Bug Scanner</title>
-<meta name="description" content="Paste a contract address (EVM, Solana, NEAR, Sui, Zcash, Stellar, Injective, TON, Aptos) and get bugs, misaligned code, and a fix for each finding. Early stage, pattern scanner, not an audit.">
+<meta name="description" content="Paste a contract address (EVM, Solana, NEAR, Sui, Zcash, Stellar, Injective, TON, Aptos, Tron) and get bugs, misaligned code, and a fix for each finding. Early stage, pattern scanner, not an audit.">
 <link rel="canonical" href="https://habitscanner.onrender.com/">
 <meta property="og:title" content="HabitScanner — Contract Bug Scanner">
-<meta property="og:description" content="Paste a contract address, get bugs + a fix for each finding. EVM, Solana, NEAR, Sui, Zcash, Stellar, Injective, TON, Aptos. Pattern scanner, not an audit.">
+<meta property="og:description" content="Paste a contract address, get bugs + a fix for each finding. EVM, Solana, NEAR, Sui, Zcash, Stellar, Injective, TON, Aptos, Tron. Pattern scanner, not an audit.">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://habitscanner.onrender.com/">
 <meta name="twitter:card" content="summary">
@@ -51,7 +51,7 @@ a{color:var(--acc)}
 @keyframes sp{to{transform:rotate(360deg)}}
 </style></head><body><div class="wrap">
 <h1>🛡️ HabitScanner</h1>
-<p class="sub">Paste a contract address — EVM, Solana, NEAR, Sui, Zcash, Stellar, Injective, TON, Aptos — get bugs, misaligned code, and a fix for each finding.
+<p class="sub">Paste a contract address — EVM, Solana, NEAR, Sui, Zcash, Stellar, Injective, TON, Aptos, Tron — get bugs, misaligned code, and a fix for each finding.
 <a href="https://github.com/wadezigh96/HabitScanner">GitHub</a> · <a href="https://github.com/wadezigh96/HabitScanner#mcp-claude-codex-grok-">MCP for AI agents</a></p>
 <div class="group">Address</div>
 <div class="tabs" role="tablist" aria-label="Address scanners">
@@ -64,6 +64,7 @@ a{color:var(--acc)}
  <button data-k="injective" aria-pressed="false">Injective (INJ)</button>
  <button data-k="ton" aria-pressed="false">TON</button>
  <button data-k="aptos" aria-pressed="false">Aptos</button>
+ <button data-k="tron" aria-pressed="false">Tron (TRX)</button>
 </div>
 <div class="group">Paste source</div>
 <div class="tabs" role="tablist" aria-label="Source scanners">
@@ -113,7 +114,8 @@ const EXAMPLES={
  near:['wrap.near'], sui:['0x2'],
  stellar:['CAS3J7GYLGXMF6TDJBBYYSE3HQ6BBSMLNUQ34T6TZMYMW2EVH34XOWMA'],
  ton:['EQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_sDs'],
- aptos:['0x1']};
+ aptos:['0x1'],
+ tron:['TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t']};
 const PLACEHOLDERS={
  solana:'Solana program or mint address — never paste a seed/private key',
  near:'NEAR account id, e.g. wrap.near',
@@ -123,6 +125,7 @@ const PLACEHOLDERS={
  injective:'Injective CosmWasm contract inj1… — never paste a seed/private key',
  ton:'TON contract EQ…/UQ… or 0:… — never paste a seed phrase',
  aptos:'Aptos package address 0x… — never paste a private key',
+ tron:'Tron contract T… (TRC20) — never paste a seed/private key',
  evm:'0x… contract address'};
 function setKind(k,clear=true){
  kind=k;

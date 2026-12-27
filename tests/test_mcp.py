@@ -44,7 +44,7 @@ class Protocol(unittest.TestCase):
                           "scan_stellar_contract",
                           "scan_injective_contract",
                           "scan_ton_contract", "scan_ton_source",
-                          "scan_aptos_contract"])
+                          "scan_aptos_contract", "scan_tron_contract"])
         for t in tools:
             self.assertEqual(t["inputSchema"]["type"], "object")
             self.assertTrue(t["inputSchema"]["required"])
@@ -118,7 +118,7 @@ class StdioClaudeHandshake(unittest.TestCase):
         # Notification gets no reply; ids come back in order.
         self.assertEqual([l["id"] for l in lines], [0, 1, 2])
         self.assertEqual(lines[0]["result"]["protocolVersion"], "2024-11-05")
-        self.assertEqual(len(lines[1]["result"]["tools"]), 13)
+        self.assertEqual(len(lines[1]["result"]["tools"]), 14)
         self.assertFalse(lines[2]["result"]["isError"])
 
 class HttpMcp(unittest.TestCase):
@@ -150,7 +150,7 @@ class HttpMcp(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(r["result"]["protocolVersion"], "2025-03-26")
         _, r = self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
-        self.assertEqual(len(r["result"]["tools"]), 13)
+        self.assertEqual(len(r["result"]["tools"]), 14)
         _, r = self.post({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
                           "params": {"name": "scan_rust_source",
                                      "arguments": {"source": VULN_RUST}}})

@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.2.0 — 2026-12-27
+- Tron (TRX/TRC20) address scanner: base58check `T…` (plus `41…`/`0x…`
+  hex forms, checksum validated, key material rejected), ABI
+  privileged surface (mint/pause/blacklist/upgrade/destroy/fee/
+  withdraw), `owner()`/`paused()` constant calls, TRC20 detection,
+  creator/balance via TronGrid keyless; verified source via TronScan
+  best-effort (keyless 429s reported as coverage-unverified, never
+  faked). UI tab + example + deep link, MCP `scan_tron_contract`
+  (14 tools). Wallet/not-found/API-failure are unscored.
+
 ## 1.1.0 — 2026-12-27
 Full audit fix release (batches 1-7):
 - Honest scoring: no fake "safe" scores — Solana authority-unverified,

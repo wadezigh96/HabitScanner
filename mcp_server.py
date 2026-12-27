@@ -436,6 +436,39 @@ TOOLS = [
             "required": ["kind", "score", "grade", "counts", "findings"]},
         "annotations": {"readOnlyHint": True, "openWorldHint": True},
     },
+    {
+        "name": "scan_tron_contract",
+        "title": "Scan Tron contract by address",
+        "description": (
+            "Check a Tron TVM/TRC20 contract by T... address via "
+            "TronGrid public API: ABI privileged surface "
+            "(mint/pause/blacklist/upgrade/fee/withdraw), owner() and "
+            "paused() constant calls, TRC20 detection, creator and "
+            "balance; verified source via TronScan when it answers "
+            "(keyless rate limit is common, then source-unverified is "
+            "reported honestly). NEVER pass a seed phrase or private "
+            "key. Pattern scanner, not an audit."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "address": {"type": "string",
+                            "description": "Tron contract address T... (or 41/0x hex form). Never a seed/private key."},
+            },
+            "required": ["address"],
+            "additionalProperties": False,
+        },
+        "outputSchema": {"type": "object", "properties": {
+            "kind": {"type": "string"},
+            "score": {"type": ["integer", "null"]},
+            "grade": {"type": "string"},
+            "counts": {"type": "object"},
+            "findings": {"type": "array", "items": {"type": "object"}},
+            "meta": {"type": "object"},
+            "disclaimer": {"type": "string"}},
+            "required": ["kind", "score", "grade", "counts", "findings"]},
+        "annotations": {"readOnlyHint": True, "openWorldHint": True},
+    },
 ]
 
 
@@ -457,6 +490,7 @@ _TOOL_ARGS = {
     "scan_stellar_contract": {"address"},
     "scan_injective_contract": {"address"},
     "scan_ton_contract": {"address"}, "scan_aptos_contract": {"address"},
+    "scan_tron_contract": {"address"},
     "scan_ton_source": {"source"},
     "scan_solidity_source": {"source"}, "scan_rust_source": {"source"},
     "scan_move_source": {"source"},
@@ -479,7 +513,8 @@ def call_tool(name, args):
         "scan_sui_package": "sui", "scan_zcash_address": "zcash",
         "scan_stellar_contract": "stellar",
         "scan_injective_contract": "injective",
-        "scan_ton_contract": "ton", "scan_aptos_contract": "aptos"}
+        "scan_ton_contract": "ton", "scan_aptos_contract": "aptos",
+        "scan_tron_contract": "tron"}
     _src_tools = {"scan_solidity_source": "solidity",
                   "scan_rust_source": "rust", "scan_move_source": "move",
                   "scan_ton_source": "ton_source"}
@@ -531,7 +566,7 @@ def handle_mcp(message):
             "serverInfo": SERVER_INFO,
             "instructions": (
                 "HabitScanner: paste-address contract bug scanner for "
-                "EVM, Solana, NEAR, Sui, Zcash, Stellar, Injective, TON, "
+                "EVM, Solana, NEAR, Sui, Zcash, Stellar, Injective, TON, Tron, "
                 "Aptos + pasted Solidity/Rust/Move/TON source. Each finding "
                 "carries severity, evidence and a fix snippet. Finding "
                 "evidence may quote on-chain strings (labels, token "

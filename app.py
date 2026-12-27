@@ -4,8 +4,9 @@ X Layer, Injective EVM), Rust/Solana, NEAR (Rust/near-sdk), Sui (Move),
 Zcash (transparent-address hygiene + Rust/Zcash source), Stellar/Soroban
 (contract-id instance/Wasm checks + Rust/soroban-sdk source) and
 Injective/CosmWasm (inj1 contract admin/code checks + Rust/cosmwasm
-source), TON (account/jetton checks + Tact/FunC source) and Aptos
-(Move package upgrade-policy/ABI checks).
+source), TON (account/jetton checks + Tact/FunC source), Aptos
+(Move package upgrade-policy/ABI checks) and Tron (TVM/TRC20 ABI +
+owner/pause/blacklist checks, verified source via TronScan).
 
 Python standard library only. This is NOT an audit: it flags known risky
 patterns and code misalignment, each with remediation guidance. A clean
@@ -31,7 +32,7 @@ DISCLAIMER = ("Pattern scanner only — not an audit. It flags known risky patte
               "a clean result does NOT guarantee the contract is safe. "
               "Get a professional audit before holding real funds.")
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 SEV_WEIGHT = {"critical": 45, "high": 30, "medium": 14, "low": 5, "info": 0}
 CONF_FACTOR = {"high": 1.0, "medium": 0.75, "low": 0.45}
 SCAN_DEADLINE_SECONDS = 45.0
@@ -4355,9 +4356,437 @@ def scan_aptos_move_source(src):
     return summarize("move", f, {"lines": len(ls), "aptos_move": True})
 
 
+# -------------------------------------------------------------------- Tron
+# Tron contracts are TVM (EVM-like Solidity) at base58check T... addresses.
+# TronGrid keyless answers getcontract/triggerconstantcontract/getaccount
+# (verified live); TronScan keyless is aggressively rate-limited (429,
+# observed live) so it is only a best-effort verified-source lookup and
+# a fallback for contract existence. ABI surface + constant calls prove
+# privileged functions exist, not whether they check the caller — that
+# needs source. API failure is api-unavailable, never a fake verdict.
+TRONGRID_API = "https://api.trongrid.io"
+TRONSCAN_API = "https://apilist.tronscanapi.com"
+
+
+def _tron_base58check(payload21):
+    return _b58check_encode(payload21)
+
+
+def parse_tron_address(address):
+    """Validate/normalize a Tron address -> base58check T... Raises."""
+    address = (address or "").strip()
+    if len(address.split()) > 1:
+        raise ValueError("That looks like a seed phrase / mnemonic. Never "
+                         "paste it anywhere — move funds to a new wallet "
+                         "if you shared it. Paste the contract address "
+                         "(T...) instead.")
+    if re.fullmatch(r"(0[xX])?[0-9a-fA-F]{64}", address):
+        raise ValueError("64 hex chars looks like a private key. Never "
+                         "paste it anywhere — rotate the account if you "
+                         "shared it. Tron contract addresses start with T.")
+    # Hex forms: 41 + 40 hex (Tron hex) or 0x + 40 hex (EVM-style).
+    m = re.fullmatch(r"41([0-9a-fA-F]{40})", address) or \
+        re.fullmatch(r"0[xX]([0-9a-fA-F]{40})", address)
+    if m:
+        return _tron_base58check(b"\x41" + bytes.fromhex(m.group(1)))
+    if not re.fullmatch(r"T[1-9A-HJ-NP-Za-km-z]{33}", address):
+        raise ValueError("Invalid Tron address (expected T... base58, "
+                         "34 chars, or 41/0x hex form).")
+    try:
+        raw = b58decode(address)
+    except ValueError:
+        raise ValueError("Invalid Tron address (bad base58).")
+    if len(raw) != 25 or raw[0] != 0x41:
+        raise ValueError("Invalid Tron address (bad length/prefix).")
+    payload, chk = raw[:21], raw[21:]
+    want = hashlib.sha256(hashlib.sha256(payload).digest()).digest()[:4]
+    if chk != want:
+        raise ValueError("Invalid Tron address (checksum mismatch — "
+                         "typo in the address?).")
+    return address
+
+
+def _tron_hex_to_base58(hex40):
+    return _tron_base58check(b"\x41" + bytes.fromhex(hex40))
+
+
+def _tron_post(path, payload, timeout=20):
+    return http_json(TRONGRID_API + path, payload, timeout=timeout)
+
+
+def _tron_constant(address, selector):
+    """Read-only constant call -> constant_result hex string or None."""
+    data = _tron_post("/wallet/triggerconstantcontract", {
+        "owner_address": address, "contract_address": address,
+        "function_selector": selector, "visible": True})
+    if not isinstance(data, dict):
+        return None
+    if not (data.get("result") or {}).get("result"):
+        return None
+    res = data.get("constant_result") or []
+    return res[0] if res and isinstance(res[0], str) else None
+
+
+def _tron_word_address(word):
+    if not word or len(word) < 40:
+        return None
+    tail = word[-40:].lower()
+    if tail == "0" * 40:
+        return None
+    return _tron_hex_to_base58(tail)
+
+
+def _tron_word_uint(word):
+    try:
+        return int(word, 16)
+    except (TypeError, ValueError):
+        return None
+
+
+def _tron_word_string(word):
+    """Decode an ABI string return (offset, length, bytes)."""
+    try:
+        raw = bytes.fromhex(word)
+        if len(raw) < 64:
+            return None
+        off = int.from_bytes(raw[:32], "big")
+        ln = int.from_bytes(raw[off:off + 32], "big")
+        if ln > 200 or off + 32 + ln > len(raw):
+            return None
+        return raw[off + 32:off + 32 + ln].decode("utf-8", "replace")
+    except Exception:
+        return None
+
+
+def _tronscan_contract(address):
+    """Best-effort TronScan lookup -> dict or raises (429 is common
+    keyless; callers must treat failure as unverified, not absent)."""
+    data = http_json(f"{TRONSCAN_API}/api/contract?contract={address}",
+                     timeout=15)
+    if isinstance(data, dict):
+        rows = data.get("data") or []
+        if rows and isinstance(rows[0], dict):
+            return rows[0]
+        if data.get("address") or data.get("name"):
+            return data
+    return {}
+
+
+def _tron_find_source(obj, depth=0):
+    """Defensively find a verified-source string in a TronScan payload."""
+    if depth > 4:
+        return None
+    if isinstance(obj, str):
+        if len(obj) > 200 and ("contract " in obj or "pragma " in obj):
+            return obj
+        return None
+    if isinstance(obj, dict):
+        for k in ("source_code", "sourceCode", "source", "code"):
+            v = obj.get(k)
+            if isinstance(v, str) and len(v) > 200 and \
+                    ("contract " in v or "pragma " in v):
+                return v
+        for v in obj.values():
+            found = _tron_find_source(v, depth + 1)
+            if found:
+                return found
+    if isinstance(obj, list):
+        for v in obj[:20]:
+            found = _tron_find_source(v, depth + 1)
+            if found:
+                return found
+    return None
+
+
+_TRON_PRIVILEGED = [
+    ("mint", re.compile(r"^(mint|issue|redeem|burn)", re.I), "high"),
+    ("pause", re.compile(r"^(pause|unpause)", re.I), "high"),
+    ("blacklist", re.compile(r"(blacklist|freeze|addblacklist|"
+                              r"removeblacklist|destroyblackfunds)", re.I),
+     "high"),
+    ("upgrade", re.compile(r"^(upgrade|deprecate|setimplementation|"
+                            r"updateimplementation|setproxy)", re.I), "high"),
+    ("destroy", re.compile(r"^(destroy|kill|selfdestruct)", re.I), "high"),
+    ("fee", re.compile(r"^((set|update).*(fee|basispoints|tax)|setparams)", re.I),
+     "medium"),
+    ("withdraw", re.compile(r"^(withdraw|sweep|rescue|claim.*funds)",
+                             re.I), "medium"),
+    ("owner-setter", re.compile(r"^(transferownership|setowner|"
+                                 r"changeowner|setadmin|setminter)", re.I),
+     "medium"),
+]
+
+
+def scan_tron_address(address):
+    address = parse_tron_address(address)  # raises ValueError
+    meta = {"address": address,
+            "network": "Tron mainnet (TronGrid public API)",
+            "source": "ABI + read-only constant calls via TronGrid; "
+                      "verified source via TronScan when it answers. "
+                      "Paste Solidity source for full code checks."}
+    findings = []
+    try:
+        contract = _tron_post("/wallet/getcontract",
+                              {"value": address, "visible": True})
+    except Exception:
+        contract = None
+    if not isinstance(contract, dict) or not contract:
+        # TronGrid down/empty: TronScan fallback for existence, else
+        # distinguish wallet vs not-found vs API failure honestly.
+        scan_row = None
+        if contract is None:
+            try:
+                scan_row = _tronscan_contract(address)
+            except Exception:
+                scan_row = None
+            if scan_row:
+                contract = {"contract_address": address,
+                            "name": scan_row.get("name"),
+                            "abi": {"entrys": []},
+                            "_tronscan": scan_row}
+        if not contract:
+            if contract is None and scan_row is None:
+                findings.append(finding(
+                    "api-unavailable",
+                    "TronGrid did not answer — nothing was scanned",
+                    "medium", "high", address,
+                    "The public Tron API could not be reached, so this "
+                    "contract was NOT verified either way. It is not "
+                    "proven safe or immutable.",
+                    "// Retry in a few minutes; verify on tronscan.org."))
+                return summarize("tron", findings, meta)
+            # Empty getcontract: wallet or nonexistent. getaccount tells.
+            try:
+                acct = _tron_post("/wallet/getaccount",
+                                  {"address": address, "visible": True})
+            except Exception:
+                acct = None
+            if isinstance(acct, dict) and acct.get("address"):
+                findings.append(finding(
+                    "not-contract", "This is a Tron account, not a contract",
+                    "info", "high",
+                    f"account type: {acct.get('type') or 'Normal'}",
+                    "No contract code exists at this address — it is a "
+                    "wallet/account. Scanning it as a contract is "
+                    "meaningless; nothing was scanned.",
+                    "// Paste the contract address (T...) from "
+                    "tronscan.org instead."))
+            elif isinstance(acct, dict):
+                findings.append(finding(
+                    "not-found", "Address not found on Tron mainnet",
+                    "info", "high", address,
+                    "No account or contract exists at this address "
+                    "(wrong address or testnet address). Nothing was "
+                    "scanned.",
+                    "// Verify the address on tronscan.org."))
+            else:
+                findings.append(finding(
+                    "api-unavailable",
+                    "Tron API did not answer — nothing was scanned",
+                    "medium", "high", address,
+                    "Contract lookup was empty and the account lookup "
+                    "failed, so nothing was verified either way.",
+                    "// Retry in a few minutes; verify on tronscan.org."))
+            return summarize("tron", findings, meta)
+    abi = ((contract.get("abi") or {}).get("entrys")) or []
+    fns, view_fns = [], set()
+    for e in abi:
+        if not isinstance(e, dict) or e.get("type") != "Function":
+            continue
+        name = str(e.get("name") or "")
+        if not name:
+            continue
+        if e.get("constant") or e.get("stateMutability") in ("View", "Pure"):
+            view_fns.add(name)
+        else:
+            fns.append(name)
+    meta["abi_functions"] = len(fns) + len(view_fns)
+    if contract.get("name"):
+        meta["contract_name"] = str(contract["name"])[:80]
+    if contract.get("origin_address"):
+        meta["creator"] = contract["origin_address"]
+    bytecode = contract.get("bytecode") or ""
+    if isinstance(bytecode, str) and bytecode:
+        meta["bytecode_bytes"] = len(bytecode) // 2
+    if not abi and not bytecode:
+        findings.append(finding(
+            "not-contract", "No contract code/ABI at this address",
+            "info", "high", address,
+            "TronGrid returned a contract record without code or ABI; "
+            "nothing scannable was found.",
+            "// Verify the contract address on tronscan.org."))
+        return summarize("tron", findings, meta)
+    # Account balance/name (best effort).
+    try:
+        acct = _tron_post("/wallet/getaccount",
+                          {"address": address, "visible": True})
+        if isinstance(acct, dict) and acct:
+            if acct.get("account_name"):
+                meta["account_name"] = str(acct["account_name"])[:80]
+            if isinstance(acct.get("balance"), (int, float)):
+                meta["balance_trx"] = round(acct["balance"] / 1e6, 6)
+    except Exception:
+        findings.append(finding(
+            "coverage-unverified", "Account balance/name unverified",
+            "low", "high", address,
+            "getaccount failed; balance and account name were not read.",
+            "// Retry / check tronscan.org."))
+    # Constant calls for the views the ABI actually declares.
+    owner, paused, supply = None, None, None
+    for sel, key in (("owner()", "owner"), ("getOwner()", "owner"),
+                     ("paused()", "paused"),
+                     ("totalSupply()", "supply"),
+                     ("name()", "name"), ("symbol()", "symbol"),
+                     ("decimals()", "decimals")):
+        fname = sel[:-2]
+        if fname not in view_fns or (key == "owner" and owner):
+            continue
+        try:
+            word = _tron_constant(address, sel)
+        except Exception:
+            word = None
+            if key in ("owner", "paused"):
+                findings.append(finding(
+                    "coverage-unverified",
+                    f"{sel} constant call failed",
+                    "medium", "high", address,
+                    "The ABI declares this getter but the read-only call "
+                    "failed (rate limit/node), so owner/pause state was "
+                    "NOT verified. Do not assume renounced/unpaused.",
+                    "// Retry in a few minutes; check tronscan.org."))
+            continue
+        if word is None:
+            continue
+        if key == "owner":
+            owner = _tron_word_address(word)
+        elif key == "paused":
+            paused = bool(_tron_word_uint(word))
+        elif key == "supply":
+            supply = _tron_word_uint(word)
+        elif key in ("name", "symbol"):
+            val = _tron_word_string(word)
+            if val:
+                meta[f"token_{key}"] = val[:80]
+        elif key == "decimals":
+            dec = _tron_word_uint(word)
+            if dec is not None and dec <= 36:
+                meta["token_decimals"] = dec
+    if owner:
+        meta["owner"] = owner
+    if supply is not None:
+        meta["total_supply_raw"] = str(supply)
+    is_trc20 = {"transfer", "balanceOf", "totalSupply"} <= \
+        (set(fns) | view_fns)
+    if is_trc20:
+        meta["trc20"] = True
+    if paused:
+        findings.append(finding(
+            "tron-paused", "Contract is currently paused", "high", "high",
+            "paused() == true",
+            "Transfers/operations are halted right now by whoever "
+            "controls the pause switch; holders cannot move funds "
+            "until unpaused.",
+            "// Owner should publish why and when it unpauses; "
+            "consider renouncing pause for mature tokens."))
+    # Privileged ABI surface.
+    privileged = {}
+    for name in fns:
+        for label, rx, sev in _TRON_PRIVILEGED:
+            if rx.search(name):
+                privileged.setdefault(label, (sev, []))[1].append(name)
+                break
+    for label, (sev, names) in sorted(privileged.items()):
+        if owner:
+            findings.append(finding(
+                f"tron-{label}",
+                f"Owner-controlled {label} function(s) in ABI",
+                sev, "medium", f"{', '.join(sorted(set(names))[:8])} "
+                f"— owner {owner}",
+                "These functions exist and an owner is set. ABI alone "
+                "cannot prove they check the caller, but standard "
+                "implementations gate them to the owner: that key can "
+                "mint/pause/blacklist/upgrade/withdraw depending on "
+                "the function. Users trust that key completely.",
+                "// Owner = multisig/timelock, publish verified "
+                "source, cap mint/fee powers, renounce when mature."))
+        elif "owner" in view_fns or "getOwner" in view_fns:
+            findings.append(finding(
+                f"tron-{label}-renounced",
+                f"{label.capitalize()} function(s) exist, owner renounced",
+                "info", "medium", ", ".join(sorted(set(names))[:8]),
+                "The ABI exposes these functions but owner() returns "
+                "the zero address, so standard onlyOwner gates can no "
+                "longer be exercised. Source is still needed to prove "
+                "the gates exist.",
+                "// Publish verified source so the gates can be "
+                "audited."))
+        else:
+            findings.append(finding(
+                f"tron-{label}",
+                f"Privileged-looking {label} function(s) in ABI",
+                "medium", "medium", ", ".join(sorted(set(names))[:8]),
+                "These functions exist but no owner() getter is "
+                "declared, so who can call them cannot be verified "
+                "from the ABI. Unguarded mint/pause/blacklist would "
+                "be critical.",
+                "// Paste the Solidity source into this scanner; "
+                "guard with onlyOwner/multisig and publish source."))
+    if owner and not privileged:
+        findings.append(finding(
+            "tron-owner", "Contract has an owner", "medium", "high",
+            f"owner: {owner}",
+            "An owner key exists even though no classic privileged "
+            "function names were found in the ABI; owner-only logic "
+            "may hide behind other names.",
+            "// Owner should be multisig; publish verified source."))
+    if is_trc20 and not privileged and not owner:
+        findings.append(finding(
+            "tron-trc20-plain", "Plain TRC20 surface, no owner found",
+            "info", "medium",
+            f"{meta.get('token_symbol') or 'TRC20'} "
+            f"supply_raw={meta.get('total_supply_raw')}",
+            "Standard TRC20 functions with no mint/pause/blacklist/"
+            "upgrade functions in the ABI and no owner getter. Logic "
+            "bugs still need source.",
+            "// Publish verified source for audit."))
+    # Verified source via TronScan (best effort; 429 keyless is common).
+    source = None
+    scan_row = contract.get("_tronscan")
+    try:
+        if scan_row is None:
+            scan_row = _tronscan_contract(address)
+        source = _tron_find_source(scan_row)
+        if scan_row:
+            meta["tronscan_checked"] = True
+    except Exception:
+        findings.append(finding(
+            "coverage-unverified",
+            "Verified-source check failed (TronScan)",
+            "low", "high", address,
+            "TronScan did not answer (keyless rate limit is common), "
+            "so whether verified source exists was NOT confirmed.",
+            "// Check the Contract tab on tronscan.org."))
+    if source:
+        meta["source"] = "Verified source from TronScan, scanned below."
+        meta["coverage"] = "verified source scanned (pattern checks)"
+        sub = scan_solidity(source[:MAX_SOURCE_CHARS])
+        findings.extend(sub["findings"])
+    else:
+        findings.append(finding(
+            "source-unavailable",
+            "Verified source not available from address scan",
+            "medium", "high", "",
+            "Only ABI surface and constant calls were checked. Logic "
+            "bugs, hidden fees, honeypot transfer rules and missing "
+            "onlyOwner checks cannot be seen from the ABI.",
+            "// Verify source on TronScan, or paste the Solidity "
+            "source into this scanner."))
+    return summarize("tron", findings, meta)
+
+
 # ------------------------------------------------------------------- server
 _ADDRESS_KINDS = {"evm", "solana", "near", "sui", "zcash", "stellar",
-                  "injective", "ton", "aptos"}
+                  "injective", "ton", "aptos", "tron"}
 _SOURCE_KINDS = {"solidity", "rust", "near_source", "move",
                  "zcash_source", "ton_source"}
 _scan_cache = {}
@@ -4390,7 +4819,7 @@ def _validate_payload(payload):
     return kind
 
 
-_CASE_SENSITIVE_KINDS = {"solana", "zcash", "ton", "stellar"}
+_CASE_SENSITIVE_KINDS = {"solana", "zcash", "ton", "stellar", "tron"}
 
 
 def _prevalidate_address(kind, payload):
@@ -4406,6 +4835,8 @@ def _prevalidate_address(kind, payload):
             raise ValueError("That is a TON TESTNET address; mainnet only.")
     elif kind == "aptos":
         parse_aptos_address(addr)
+    elif kind == "tron":
+        parse_tron_address(addr)
     elif kind == "solana":
         if len(addr.split()) >= 12 or len(b58decode(addr)) != 32:
             raise ValueError("Invalid Solana address (or key material).")
@@ -4484,6 +4915,8 @@ def _handle_scan_uncached(payload, kind):
         return scan_ton_source(payload.get("source") or "")
     if kind == "aptos":
         return scan_aptos_address((payload.get("address") or "").strip())
+    if kind == "tron":
+        return scan_tron_address((payload.get("address") or "").strip())
     raise ValueError("Unknown scan kind.")
 
 
@@ -4585,7 +5018,8 @@ class Handler(BaseHTTPRequestHandler):
                 "upstreams": ["sourcify", "blockscout", "solana-rpc",
                               "near-rpc", "sui-graphql", "zecblock",
                               "soroban-rpc", "injective-lcd", "toncenter",
-                              "aptos-fullnode"]}))
+                              "aptos-fullnode", "trongrid",
+                              "tronscan"]}))
         elif self._path == "/mcp":
             # Streamable HTTP MCP: no server-initiated SSE stream offered.
             self._send(405, json.dumps({"jsonrpc": "2.0", "id": None, "error": {
