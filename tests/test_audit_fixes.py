@@ -59,8 +59,11 @@ class NewChecks(unittest.TestCase):
                " function price() public view returns (uint) {\n"
                "  (uint112 r0,,) = pair.getReserves(); return r0; } }")
         got = ids(app.scan_solidity(src))
-        for want in ("ecrecover-unchecked", "blacklist-function",
-                     "spot-price-oracle"):
+        # deep-signature-replay supersedes ecrecover-unchecked (same
+        # bug, structural evidence) since view functions are analysed
+        self.assertTrue(got & {"ecrecover-unchecked",
+                               "deep-signature-replay"}, got)
+        for want in ("blacklist-function", "spot-price-oracle"):
             self.assertIn(want, got)
 
     def test_init_if_needed(self):

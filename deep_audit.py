@@ -143,11 +143,11 @@ class Function:
                  "internal_calls", "reachable", "body_all")
 
     def __init__(self, **kw):
-        for k, v in kw.items():
-            setattr(self, k, v)
         self.guarded = False
         self.non_reentrant = False
         self.payable = False
+        for k, v in kw.items():
+            setattr(self, k, v)
         self.writes = []        # (var, pos, category or None)
         self.calls = []         # (kind, pos, text)
         self.internal_calls = []
@@ -328,18 +328,28 @@ def _analyse_functions(contracts):
         # modifier guard map: own modifiers + inherited-by-name convention
         guard_mods = set()
         for mname, mbody in c.modifiers.items():
-            if _SENDER_CHECK.search(mbody) or _GUARD_MOD.search(mname):
+            # A modifier DEFINED in this source must prove its guard in
+            # its body: an empty onlyOwner(){_;} is no guard at all
+            # (corpus false negative, 28 Dec 2026). Name convention is
+            # trusted only for modifiers inherited from outside source.
+            if _SENDER_CHECK.search(mbody):
                 guard_mods.add(mname)
         func_names = {f.name for f in c.functions}
         for f in c.functions:
             all_funcs.append((c, f))
             f.guarded = (
-                any(m in guard_mods or _GUARD_MOD.search(m)
+                any(m in guard_mods or (m not in c.modifiers
+                                        and _GUARD_MOD.search(m))
                     for m in f.modifiers)
                 or bool(_SENDER_CHECK.search(f.body)))
-            f.non_reentrant = any(_REENTRANCY_MOD.search(m)
-                                  for m in f.modifiers) or \
-                "nonReentrant" in f.body
+            # Same rule: a locally defined empty nonReentrant(){_;}
+            # proves nothing; require a lock pattern in its body.
+            f.non_reentrant = any(
+                _REENTRANCY_MOD.search(m) and (
+                    m not in c.modifiers or re.search(
+                        r"require|revert|_status|_locked|entered|lock",
+                        c.modifiers[m], re.I))
+                for m in f.modifiers)
             # state writes: ONE pass over the body (linear even for
             # sources with thousands of functions)
             if c.state_vars:
@@ -468,7 +478,7 @@ def deep_audit(src):
                 writers.setdefault((c.name, var), []).append(f)
 
     for c, f in pairs:
-        if c.kind == "interface" or f.view:
+        if c.kind == "interface":
             continue
         if not f.public and f.name != "_authorizeUpgrade":
             continue
@@ -505,7 +515,9 @@ def deep_audit(src):
                     "flag check, so anyone can re-run it and seize "
                     "ownership/state of the proxy.",
                     "function initialize(address owner_) external "
-                    "initializer { __Ownable_init(owner_); }\n"
+                    "initializer {\n"
+                    "    require(owner_ != address(0), \"zero owner\");\n"
+                    "    __Ownable_init(owner_); }\n"
                     "// + constructor() { _disableInitializers(); }",
                     f.line, f.end_line)
             continue
@@ -579,7 +591,7 @@ def deep_audit(src):
         # -- withdraw / sweep without guard (own-balance excluded)
         if is_withdraw and not f.guarded:
             own_balance = bool(re.search(
-                r"balances?\s*\[\s*msg\.sender\s*\]|"
+                r"\w+\s*\[\s*msg\.sender\s*\]|"
                 r"_burn\s*\(\s*msg\.sender", body_all))
             sends = bool(f.calls) or bool(re.search(
                 r"safeTransfer|transfer\s*\(", body_all))
@@ -661,7 +673,9 @@ def deep_audit(src):
 
         # -- oracle staleness in the function that reads it
         if re.search(r"latestRoundData\s*\(", f.body) and not re.search(
-                r"updatedAt|answeredInRound|heartbeat|stale", f.body, re.I):
+                r"(updatedAt|answeredInRound)\s*(<=|>=|<|>|==|!=)|"
+                r"(<=|>=|<|>)\s*[^;]*updatedAt|"
+                r"block\.timestamp\s*-\s*updatedAt", f.body):
             add(("oracle", c.name, f.name),
                 "deep-oracle-staleness",
                 f"Deep audit: {f.name}() reads Chainlink price without "
@@ -669,9 +683,12 @@ def deep_audit(src):
                 "Per-function check: latestRoundData() is consumed here "
                 "with no updatedAt/heartbeat validation in the same "
                 "function.",
-                "(, int256 price,, uint256 updatedAt,) = "
-                "feed.latestRoundData();\nrequire(price > 0 && "
-                "block.timestamp - updatedAt <= heartbeat, \"stale\");",
+                "(uint80 roundId, int256 price,, uint256 updatedAt, "
+                "uint80 answeredInRound) = feed.latestRoundData();\n"
+                "require(price > 0 && updatedAt != 0 && "
+                "answeredInRound >= roundId && updatedAt <= "
+                "block.timestamp && block.timestamp - updatedAt <= "
+                "heartbeat, \"stale\");",
                 f.line, f.end_line)
 
         # -- signature replay: ecrecover/permit without nonce/deadline
@@ -688,6 +705,129 @@ def deep_audit(src):
                     "replayable.",
                     "// EIP-712 with nonce + deadline + domain separator "
                     "(OpenZeppelin ECDSA/EIP712).",
+                    f.line, f.end_line)
+
+        # -- public credit: supply/balance increased by a caller-chosen
+        # amount with no payment, proof or guard (free-mint claim)
+        param_names = re.findall(r"\b(?:uint\d*|int\d*)\s+(\w+)", f.params)
+        credits = bool(re.search(
+            r"\w+\s*\[[^\]]+\]\s*\+=|_mint\s*\(", body_all))
+        supply_write = any(cat and cat[1] == "supply"
+                           for _v, _p, cat in f.writes) or bool(re.search(
+            r"\b(total|supply|minted)\w*\s*\+=", body_all, re.I))
+        proof = bool(re.search(
+            r"msg\.value|ecrecover|ECDSA|merkle|Merkle|proof|claimable|"
+            r"allowlist|whitelist|_spendAllowance|transferFrom|"
+            r"safeTransferFrom", body_all))
+        if (not f.guarded and not is_mint and credits and supply_write
+                and param_names and not proof
+                and f.name not in ("transfer", "transferFrom", "approve",
+                                   "deposit", "depositTo", "receive",
+                                   "fallback", "constructor")):
+            add(("credit", c.name, f.name),
+                "deep-unguarded-credit",
+                f"Deep audit: {f.name}() credits balances/supply by a "
+                "caller-chosen amount with no payment or proof",
+                "high", "medium", ev,
+                "Structural check: a public function increases recorded "
+                "balances and total supply by an amount parameter, with "
+                "no access control, payment (msg.value), signature/"
+                "merkle proof or allowance spend visible — anyone can "
+                "credit themselves for free.",
+                "// Charge for it or prove eligibility:\n"
+                "require(msg.value >= price * amount, \"underpaid\");\n"
+                "// or verify a signature/merkle proof + mark claimed.",
+                f.line, f.end_line)
+
+        # -- payable function that credits/mints but ignores msg.value
+        if (f.payable and "msg.value" not in body_all
+                and (credits or is_mint or re.match(
+                    r"buy|mint|purchase|claim", f.name))
+                and f.name not in ("receive", "fallback")):
+            add(("payable", c.name, f.name),
+                "deep-payable-ignores-value",
+                f"Deep audit: payable {f.name}() never checks msg.value",
+                "high", "medium", ev,
+                "Structural check: this payable function credits/mints "
+                "but never reads msg.value, so the asset can be taken "
+                "for free (or for 1 wei).",
+                "require(msg.value >= price * amount, \"underpaid\");\n"
+                "// refund any excess; never credit before this check.",
+                f.line, f.end_line)
+
+        # -- transferFrom implementation without allowance enforcement
+        if f.name == "transferFrom" and f.writes and not re.search(
+                r"allowance|_spendAllowance|super\.transferFrom",
+                body_all, re.I):
+            add(("tfrom", c.name, f.name),
+                "deep-transferfrom-no-allowance",
+                "Deep audit: transferFrom() moves balances with no "
+                "allowance check", "critical", "high", ev,
+                "Structural check: this transferFrom implementation "
+                "debits/credits balances and never reads or spends an "
+                "allowance — anyone can move anyone else's tokens.",
+                "uint256 allowed = allowance[from][msg.sender];\n"
+                "require(allowed >= amount, \"allowance\");\n"
+                "if (allowed != type(uint256).max) "
+                "allowance[from][msg.sender] = allowed - amount;",
+                f.line, f.end_line)
+
+        # -- fee/tax setter with no upper bound (honeypot surface)
+        for var, _pos, cat in f.writes:
+            if cat and cat[1] == "fee/tax" and param_names and not re.search(
+                    r"require\s*\([^;]*(<=|<)\s*(MAX|10000|1000|100\b)|"
+                    r"if\s*\([^)]*(>|>=)[^)]*\)\s*revert", body_all):
+                add(("feebound", c.name, f.name, var),
+                    "deep-unbounded-fee",
+                    f"Deep audit: {f.name}() sets '{var}' with no upper "
+                    "bound", "medium", "medium", ev,
+                    "Structural check: the fee/tax value is written "
+                    "straight from a parameter with no maximum check — "
+                    "it can be raised to 100% (honeypot) even by a "
+                    "legitimate-looking owner key.",
+                    f"require({param_names[0]} <= MAX_FEE_BPS, "
+                    "\"fee too high\");  // e.g. MAX_FEE_BPS = 1000 (10%)",
+                    f.line, f.end_line)
+                break
+
+        # -- unchecked arithmetic on caller-influenced values
+        for um in re.finditer(r"unchecked\s*\{", f.body):
+            block_end = _match(f.body, um.end() - 1, "{", "}")
+            block = f.body[um.end():block_end]
+            if re.search(r"\+=|-=|\*=", block) and any(
+                    re.search(r"\b" + re.escape(pn) + r"\b", block)
+                    for pn in param_names):
+                add(("unchecked", c.name, f.name),
+                    "deep-unchecked-arithmetic",
+                    f"Deep audit: {f.name}() does unchecked arithmetic "
+                    "on a parameter", "medium", "medium", ev,
+                    "Structural check: arithmetic inside unchecked{} "
+                    "uses a caller-supplied amount, so overflow wraps "
+                    "silently instead of reverting.",
+                    "// Drop unchecked{} here (0.8 checks by default), "
+                    "or prove the bound first:\n"
+                    "require(amount <= MAX_AMOUNT, \"too large\");",
+                    f.line, f.end_line)
+                break
+
+        # -- guard that only runs after an external call: the callee
+        # observes/exploits state before the check can revert
+        if f.calls and f.guarded:
+            guard_m = _SENDER_CHECK.search(f.body)
+            if guard_m and f.calls[0][1] < guard_m.start() and not any(
+                    m in guard_mods or (m not in c.modifiers
+                                        and _GUARD_MOD.search(m))
+                    for m in f.modifiers):
+                add(("guardlate", c.name, f.name),
+                    "deep-guard-after-call",
+                    f"Deep audit: {f.name}() calls out before its "
+                    "access check", "high", "medium", ev,
+                    "Structural check: the external call happens before "
+                    "the msg.sender check in the body. A revert later "
+                    "rolls back state, but the callee already ran with "
+                    "privileged context/callbacks.",
+                    "// Move the access check to the first line, before "
+                    "any external call.",
                     f.line, f.end_line)
 
         # -- delegatecall reachable unguarded
@@ -1304,6 +1444,7 @@ def deep_audit_move(src, aptos=False):
 
 _TON_GUARD = re.compile(
     r"ctx\.sender\s*==|sender\s*==|==\s*ctx\.sender|"
+    r"sender\s*\(\s*\)\s*==|context\(\)\.sender\s*==|"
     r"require\s*\([^)]*sender|nativeThrowUnless\s*\([^)]*sender|"
     r"throw_unless\s*\([^;]*(sender|equal_slices)|"
     r"equal_slices\s*\([^)]*sender|sender_address\s*\(\s*\)\s*==|"
@@ -1326,7 +1467,10 @@ def deep_audit_ton(src):
                 r"(?::\s*[^{]+)?\{", stripped):
             brace = m.end() - 1
             bend = _match(stripped, brace, "{", "}")
-            kind, arg = m.group(1), m.group(2).strip()
+            kind = m.group(1)
+            # arg from RAW source (same offsets): stripped blanks the
+            # string in receive("mint"), which names the handler
+            arg = raw[m.start(2):m.end(2)].strip()
             if kind == "receive":
                 name = "receive(" + (arg.split(":")[-1].strip()
                                      .strip('"') or "msg") + ")"
@@ -1409,8 +1553,11 @@ def deep_audit_ton(src):
     for f in fns:
         f.writes = _sens_writes(f.body_all) + [
             m.group(1) for m in re.finditer(
-                r"self\.([A-Za-z_]\w*)\s*=(?![=>])", f.body_all)
-            if _SENS_FIELD.search(m.group(1))]
+                r"self\.([A-Za-z_]\w*)\s*(?:\+=|-=|=(?![=>]))",
+                f.body_all)
+            if _SENS_FIELD.search(m.group(1))
+            or re.search(r"total|supply|minted|balance",
+                         m.group(1), re.I)]
     writers = {}
     for f in fns:
         if f.public:

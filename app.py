@@ -36,7 +36,7 @@ DISCLAIMER = ("Pattern + structural scanner only — not an audit. It flags "
               "a clean result does NOT guarantee the contract is safe. "
               "Get a professional audit before holding real funds.")
 
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 SEV_WEIGHT = {"critical": 45, "high": 30, "medium": 14, "low": 5, "info": 0}
 CONF_FACTOR = {"high": 1.0, "medium": 0.75, "low": 0.45}
 SCAN_DEADLINE_SECONDS = 45.0
@@ -439,14 +439,15 @@ def scan_solidity(src):
         if re.search(r"\b(view|pure)\b", m.group(3)):
             continue
         window = _function_window(_lines, i - 1) + m.group(3)
-        if re.search(r"balances?\[msg\.sender\]|deposits?\[msg\.sender\]", window):
+        if re.search(r"\w+\[msg\.sender\]", window):
             continue  # user withdrawing their own recorded balance
         if not _GUARD_RE.search(window):
             f.append(finding("unguarded-setter",
                              "Sensitive function without visible access control",
                              "high", "low", ln,
                              "State-changing admin-style function appears callable by anyone.",
-                             "function setFee(uint256 f) external onlyOwner { fee = f; }", i))
+                             f"function {m.group(1)}(...) external onlyOwner "
+                             "{ /* existing body */ }  // or onlyRole(ADMIN_ROLE)", i))
 
     # --- proxy / upgradeable
     if re.search(r"UUPSUpgradeable|TransparentUpgradeableProxy|ERC1967Proxy|Initializable|_authorizeUpgrade", src):
@@ -465,7 +466,10 @@ def scan_solidity(src):
             f.append(finding("unprotected-initialize", "initialize() without initializer modifier",
                              "critical", "medium", ln,
                              "Anyone may re-initialize and seize ownership of an upgradeable contract.",
-                             "function initialize(address owner_) external initializer { __Ownable_init(owner_); }", i))
+                             "function initialize(address owner_) external initializer {\n"
+                             "    require(owner_ != address(0), \"zero owner\");\n"
+                             "    __Ownable_init(owner_);\n}\n"
+                             "// + constructor() { _disableInitializers(); }", i))
 
     # --- timestamp / randomness
     for i, ln in find_lines(src, r"block\.timestamp|now\b"):
@@ -525,7 +529,9 @@ def scan_solidity(src):
             f.append(finding("unchecked-erc20", "Unchecked ERC20 transfer return",
                              "medium", "medium", ln,
                              "Some tokens return false instead of reverting (or return nothing).",
-                             "using SafeERC20 for IERC20;\ntoken.safeTransfer(to, amount);", i))
+                             "// OpenZeppelin SafeERC20 (reverts on false/no return):\n"
+                             "using SafeERC20 for IERC20;\n"
+                             "IERC20(token).safeTransfer(to, amount);", i))
             break
 
     # --- misalignment: unused imports / vars, inconsistent visibility
@@ -624,13 +630,14 @@ def scan_solidity(src):
         # --- Chainlink staleness, ERC4626/permit surface, interface reentrancy
     for i, ln in find_lines(src, r"latestRoundData\s*\("):
         window = _function_window(_lines, max(0, i - 8))
-        if not re.search(r"updatedAt|staleness|heartbeat|answeredInRound", window):
+        if not re.search(r"(updatedAt|answeredInRound)\s*(<=|>=|<|>|==|!=)|"
+                         r"block\.timestamp\s*-\s*updatedAt", window):
             f.append(finding("chainlink-staleness",
                              "Chainlink latestRoundData without staleness check",
                              "high", "medium", ln,
                              "A stale feed price can be used for valuation/liquidation long after it stops updating.",
-                             "(, int256 price,, uint256 updatedAt,) = feed.latestRoundData();\n"
-                             "require(price > 0 && block.timestamp - updatedAt <= heartbeat, \"stale\");", i))
+                             "(uint80 roundId, int256 price,, uint256 updatedAt, uint80 answeredInRound) = feed.latestRoundData();\n"
+                             "require(price > 0 && updatedAt != 0 && answeredInRound >= roundId && updatedAt <= block.timestamp && block.timestamp - updatedAt <= heartbeat, \"stale\");", i))
         break
     for i, ln in find_lines(src, r"function\s+(deposit|mint|withdraw|redeem)\s*\([^)]*\)[^;{]*\{"):
         if re.search(r"ERC4626|totalAssets|convertToShares|convertToAssets", src) and \
@@ -673,7 +680,7 @@ def scan_solidity(src):
     except Exception:
         deep_findings, deep_meta = [], {"error": "deep audit parser failed"}
     _DEEP_DEDUPE = {
-        "deep-unguarded-mint": {"unguarded-mint"},
+        "deep-unguarded-mint": {"unguarded-mint", "uncapped-mint"},
         "deep-uncapped-mint": {"uncapped-mint"},
         "deep-unprotected-initialize": {"unprotected-initialize"},
         "deep-reentrancy-cei": {"reentrancy-risk", "reentrancy-interface"},
@@ -797,19 +804,18 @@ def scan_rust(src):
                          "Without bump, account substitution with a different PDA is easier.",
                          "#[account(seeds = [b\"vault\", authority.key().as_ref()], bump)]"))
 
-    # arithmetic overflow
-    for i, ln in find_lines(src, r"\b(\w+)\s*(\+=|-=|\*=)\s*[\w\.\(\)]+;"):
-        if "checked_" not in ln and "saturating_" not in ln and "wrapping_" not in ln:
-            money = bool(re.search(r"amount|balance|lamport|total|supply|fee|price|value|stake|reward",
-                                   ln, re.I))
-            f.append(finding("unchecked-arithmetic",
-                             "Unchecked arithmetic (overflow wraps in release builds)",
-                             "high" if money else "medium", "medium", ln,
-                             "Solana programs build in release mode: overflow wraps silently instead of panicking.",
-                             "balance = balance.checked_add(amount).ok_or(ErrorCode::Overflow)?;", i))
-            break
-    if re.search(r"overflow-checks\s*=\s*true", src):
-        pass
+    # arithmetic overflow (Anchor templates set overflow-checks=true,
+    # which panics instead of wrapping; without that evidence this is
+    # medium, not high — access control does not fix overflow either)
+    if not re.search(r"overflow-checks\s*=\s*true", src):
+        for i, ln in find_lines(src, r"\b(\w+)\s*(\+=|-=|\*=)\s*[\w\.\(\)]+;"):
+            if "checked_" not in ln and "saturating_" not in ln and "wrapping_" not in ln:
+                f.append(finding("unchecked-arithmetic",
+                                 "Unchecked arithmetic (overflow wraps unless overflow-checks=true)",
+                                 "medium", "medium", ln,
+                                 "In release builds without overflow-checks, arithmetic wraps silently; with overflow-checks=true it panics. checked_* is explicit either way.",
+                                 "balance = balance.checked_add(amount).ok_or(ErrorCode::Overflow)?;", i))
+                break
     # unwrap / expect in program code
     unwraps = find_lines(src, r"\.unwrap\(\)|\.expect\(")
     if unwraps:
@@ -1728,7 +1734,8 @@ def scan_near_source(src):
                          "NEAR calls are async: if the promise fails and no callback "
                          "checks the result, state and funds silently diverge.",
                          "// Chain a #[private] callback and branch on the result:\n"
-                         "Promise::new(receiver).function_call(...)\n"
+                         "Promise::new(receiver)\n"
+                         "    .function_call(\"method\".to_string(), args, deposit, Gas::from_tgas(30))\n"
                          "    .then(Self::ext(env::current_account_id()).on_done());"))
     # NEAR transfer out without caller check nearby
     for i, ln in find_lines(src, r"\.transfer\s*\("):
@@ -2244,7 +2251,7 @@ def scan_move(src):
                              "holders to zero.",
                              "public entry fun mint(cap: &mut TreasuryCap<T>, amount: u64,\n"
                              "                      recipient: address, ctx: &mut TxContext) {\n"
-                             "    assert!(total_supply + amount <= MAX_SUPPLY, ESupplyCap);\n"
+                             "    assert!(coin::total_supply(cap) + amount <= MAX_SUPPLY, ESupplyCap);\n"
                              "    transfer::public_transfer(coin::mint(cap, amount, ctx), recipient);\n}", i))
         elif re.search(r"^(set_|update_|withdraw|pause|unpause|upgrade|admin_|"
                        r"authorize_upgrade|set_owner)", name) and is_public and not has_cap:
@@ -2721,7 +2728,7 @@ def scan_zcash_source(src):
                              "Zcash amounts are range-limited (max supply); "
                              "unchecked casts/unwraps panic or truncate on "
                              "out-of-range values from the network.",
-                             "let amt = Amount::from_u64(v).map_err(|_| Error::Amount)?;", i))
+                             "// Convert with the range-checked Amount constructor for your zcash crate version and propagate the error with `?` — never `as` casts or unwrap on network values.", i))
             break
     # weak randomness for keys
     for i, ln in find_lines(src, r"thread_rng|StdRng|SmallRng|rand::random"):
@@ -3228,7 +3235,7 @@ def scan_soroban_source(src):
                 "address.require_auth() anyone can call this function.",
                 "pub fn set_admin(env: Env, new_admin: Address) {\n"
                 "    let admin: Address = env.storage().instance()\n"
-                "        .get(&DataKey::Admin).unwrap();\n"
+                "        .get(&DataKey::Admin).expect(\"not initialized\");\n"
                 "    admin.require_auth();  // gate every privileged fn\n"
                 "    ...\n}", i))
             break
@@ -4173,7 +4180,7 @@ def scan_ton_source(src):
             "low", "medium", "",
             "Without explicit guards, unauthorized or malformed "
             "messages fall through instead of aborting.",
-            "throw_unless(0xffff, op == op::transfer);  ;; whitelist ops"))
+            "throw_unless(0xffff, is_known_op);  ;; abort on unknown ops; whitelist each op you handle"))
     if re.search(r"recv_internal", body) and not re.search(
             r"bounced|flags\s*&\s*1|msg_flags", body):
         f.append(finding(

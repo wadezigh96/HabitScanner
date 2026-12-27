@@ -11,7 +11,7 @@ and a fix for each one.**
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/)
 [![Dependencies: none](https://img.shields.io/badge/dependencies-none%20(stdlib%20only)-brightgreen.svg)](#quick-start)
 [![Tests: 216](https://img.shields.io/badge/tests-216%20passing-brightgreen.svg)](#testing)
-[![Version 1.5.0](https://img.shields.io/badge/version-1.5.0-orange.svg)](CHANGELOG.md)
+[![Version 1.6.0](https://img.shields.io/badge/version-1.6.0-orange.svg)](CHANGELOG.md)
 
 **[Live demo](https://habitscanner.onrender.com)** ·
 **[MCP endpoint](https://habitscanner.onrender.com/mcp)** ·
@@ -300,7 +300,9 @@ security headers (CSP, nosniff, frame-deny, HSTS, COOP). Details:
   by common guard/capability names; inline assembly is not analysed;
   conditional helper calls can hide or invent paths. Checks can
   false-positive and miss logic bugs. A clean score does not
-  guarantee safety.
+  guarantee safety. Accuracy is regression-tested against a
+  vulnerable-vs-safe corpus (`tests/test_corpus.py`); passing that
+  corpus is evidence for those patterns only, not proof of safety.
 - Address scans see authority and metadata, not always source:
   Solana/NEAR/Stellar/Injective/TON/Aptos/Tron addresses reveal who
   *can* act, not whether each function actually checks the caller.

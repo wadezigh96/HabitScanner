@@ -1,6 +1,27 @@
 # Changelog
 
-## Unreleased
+## 1.6.0 — 2026-12-28
+- Corpus accuracy pass (vulnerable vs safe pairs per language in
+  `tests/test_corpus.py`, now permanent): fixed real false negatives —
+  empty locally-defined `onlyOwner`/`nonReentrant` modifiers were
+  trusted by name; Chainlink `updatedAt` destructured but never
+  compared passed; public free-credit `claim(amount)`, `transferFrom`
+  without allowance, payable functions ignoring `msg.value`, unbounded
+  fee setters, unchecked arithmetic on parameters, access check after
+  an external call, and Tact `receive("mint")` handlers were missed.
+  Fixed false positives — own-balance CEI withdraw (any mapping name)
+  flagged critical; Anchor unchecked-arithmetic downgraded high→medium
+  and suppressed when `overflow-checks=true` is visible. A `payable`
+  flag that was always reset in the parser constructor is fixed, and
+  view functions are now analysed (oracle reads live there).
+  Benchmarks unchanged: USDC Ethereum 45/D, WETH Robinhood 0/F.
+  Still a pattern+structural scanner, not an audit; a clean result
+  does not guarantee safety.
+- Remediation audit: Chainlink fix now checks round completeness and
+  future `updatedAt` (no subtraction underflow); unguarded-setter fix
+  names the actual function; initialize fixes add the zero-owner
+  check; Move/Soroban/NEAR/TON/Zcash snippets corrected to APIs that
+  exist. Key Solidity remediation snippets compile-checked locally.
 - CI flake root-caused and fixed: early POST rejects (413/429/403/
   415/503/404) now drain the unread request body (bounded to just
   past the 1MB cap, 2s timeout) after responding. Closing the

@@ -366,7 +366,9 @@ class SourceGuardWindows(unittest.TestCase):
         src = ("pragma solidity 0.8.24;\ncontract T { function p() public "
                "view returns (int) { (,int a,,,) = feed.latestRoundData(); "
                "return a; } }\n")
-        self.assertIn("chainlink-staleness", ids(app.scan_solidity(src)))
+        # deep-oracle-staleness supersedes the regex finding
+        self.assertTrue(ids(app.scan_solidity(src)) &
+                        {"chainlink-staleness", "deep-oracle-staleness"})
 
     def test_ton_source_new_checks(self):
         src = ("() recv_internal(int b, int v, cell f, slice s) impure {\n"

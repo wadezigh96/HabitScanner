@@ -2,7 +2,7 @@
 
 HabitScanner scores are designed to be hard to game and honest about
 what was actually checked. This document describes the rules as
-implemented in `app.py` (v1.1.0 calibration, current in v1.5.0).
+implemented in `app.py` (v1.1.0 calibration, current in v1.6.0).
 
 ## The score
 
@@ -74,7 +74,7 @@ would be a lie:
   74/C address-only result and a 74/C full-source result mean
   different things.
 
-## Deep Audit findings (v1.4.0 Solidity, v1.5.0 Rust/Move/TON)
+## Deep Audit findings (v1.4.0 Solidity, v1.5.0 Rust/Move/TON, v1.6.0 corpus accuracy)
 
 Source scans add structural findings (`deep-*` ids) from
 `deep_audit.py`. They score like any other finding, but a structural
