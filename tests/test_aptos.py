@@ -47,7 +47,10 @@ class TestAptosAddressParse(unittest.TestCase):
 
 class TestAptosScan(unittest.TestCase):
     def scan(self, addr=ADDR, **kw):
-        with mock.patch.object(app, "_aptos_get", fake_fullnode(**kw)):
+        fake = fake_fullnode(**kw)
+        with mock.patch.object(app, "_aptos_get", fake), \
+                mock.patch.object(app, "_aptos_get_h",
+                                  lambda p, timeout=20: (*fake(p, timeout), {})):
             return app.scan_aptos_address(addr)
 
     def test_arbitrary_policy_high_and_mint_entry(self):
@@ -74,7 +77,8 @@ class TestAptosScan(unittest.TestCase):
     def test_api_failure_unscored(self):
         def boom(path, timeout=20):
             raise OSError("down")
-        with mock.patch.object(app, "_aptos_get", boom):
+        with mock.patch.object(app, "_aptos_get", boom), \
+                mock.patch.object(app, "_aptos_get_h", boom):
             r = app.scan_aptos_address(ADDR)
         self.assertIsNone(r["score"])
         self.assertEqual(r["findings"][0]["id"], "api-unavailable")
@@ -84,7 +88,10 @@ class TestAptosScan(unittest.TestCase):
         self.assertIn("aptos-framework", {f["id"] for f in r["findings"]})
 
     def test_dispatch(self):
-        with mock.patch.object(app, "_aptos_get", fake_fullnode()):
+        fake = fake_fullnode()
+        with mock.patch.object(app, "_aptos_get", fake), \
+                mock.patch.object(app, "_aptos_get_h",
+                                  lambda p, timeout=20: (*fake(p, timeout), {})):
             r = app.handle_scan({"kind": "aptos", "address": ADDR})
         self.assertEqual(r["kind"], "aptos")
 

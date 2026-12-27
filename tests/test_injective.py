@@ -45,7 +45,7 @@ def fake_lcd(admin=ADMIN, migrations=0, cw20=True, cap=None):
             if "minter" in query:
                 return 200, {"data": {"minter": MINTER, "cap": cap}}
             return 500, {"code": 2, "message": "unknown query"}
-        if path.endswith("/history"):
+        if "/history" in path:
             entries = [{"operation":
                         "CONTRACT_CODE_HISTORY_OPERATION_TYPE_INIT",
                         "code_id": "239"}]

@@ -1,7 +1,9 @@
 # HabitScanner
 
 Paste a contract address, get bugs + misaligned code + a fix for each finding.
-Python standard library only — no installs.
+Python standard library only — no installs. Version 1.1.0 (see CHANGELOG.md).
+Live: https://habitscanner.onrender.com — result links are shareable:
+`?kind=ton&address=EQ...` (add `&chain=base` for EVM) opens and scans.
 
 ## Run
 ```bash
@@ -23,17 +25,25 @@ python3 -m unittest discover -s tests -v
    `sentry.evm-rpc.injective.network` answers, both verified live);
    fallback bytecode-only checks via public RPC, labeled unverified.
 2. **Solana address**: executable/loader check + upgrade authority parsing
-   via public mainnet RPC. Rust source is usually not on-chain, so this is
-   authority risk only — paste source for code checks.
+   via public mainnet RPC; SPL/Token-2022 **mint** accounts are parsed too
+   (mint/freeze authority, supply, dangerous extensions: permanent
+   delegate, transfer hook, default-frozen, mint-close, transfer fee).
+   Rust source is usually not on-chain, so this is authority risk only —
+   paste source for code checks.
 3. **NEAR address** (account id, e.g. `wrap.near`): contract code hash,
    full-access keys that can redeploy it, function-call key allowances,
-   locked balance, storage — via public mainnet RPC. Wasm source is not
+   locked balance, storage, and privileged Wasm exports
+   (mint/withdraw/set_owner/upgrade/pause/...) — via public mainnet RPC.
+   Wasm source is not
    on-chain, so this is authority risk only.
 4. **Sui address** (package/object id): object type, owner kind
    (shared/immutable/address), UpgradeCap/TreasuryCap/AdminCap detection
    via public mainnet GraphQL (Sui deprecated public JSON-RPC).
    For a package, the UpgradeCap holder is not
-   visible from the package id and is flagged as unverified trust.
+   visible from the package id and is flagged as unverified trust;
+   package ABI entry functions are listed and privileged-looking ones
+   flagged. Generic objects and plain Coin objects get **no score**
+   (nothing scannable).
 5. **Zcash address**: transparent `t1`/`t3`/`tex1` — balance, tx count,
    address reuse, P2SH multisig/script, single-key risk via public
    explorer API (ZecBlock, Blockchair fallback; keyless). Shielded `zs`
@@ -43,7 +53,9 @@ python3 -m unittest discover -s tests -v
    spending key** — the scanner rejects key material.
 6. **Stellar address (XLM/Soroban)** (contract id `C…`, 56 chars):
    executable type (Wasm, built-in Stellar Asset Contract, or external
-   reference), instance storage, Wasm sha256 verification, exported
+   reference — CAP-85 external refs are resolved through the owner tag
+   to the Wasm hash when possible), instance storage, Wasm sha256
+   verification, exported
    function authority risks (upgrade/mint/set_admin/pause/clawback) and
    `contractspecv0` metadata — via public mainnet Soroban RPC
    (`mainnet.sorobanrpc.com`, keyless). Rust source is not on-chain, so
@@ -52,8 +64,9 @@ python3 -m unittest discover -s tests -v
    scanner rejects it.
 7. **Injective address (INJ/CosmWasm)** (contract `inj1…`): admin who
    can migrate/replace the code (or immutable when no admin),
-   code_id/checksum, instantiate permission, migration history, IBC
-   port, and CW20 token/minter detection via read-only smart queries —
+   code_id/checksum, instantiate permission, migration history
+   (paginated), IBC port, and CW20/CW721 token/minter detection via
+   read-only smart queries —
    via public mainnet LCD (`lcd.injective.network`, keyless). Injective
    contract addresses are 20 bytes, the same shape as account
    addresses, so an account address honestly returns not-found. Rust
@@ -63,13 +76,16 @@ python3 -m unittest discover -s tests -v
 8. **TON address** (contract `EQ…`/`UQ…` friendly or `0:…` raw):
    account state (active/frozen/uninit), balance, jetton master
    mintable/admin via read-only `get_jetton_data`, jetton-wallet and
-   plain-wallet detection — via public toncenter API (keyless,
+   plain-wallet detection (wallets get **no score**), admin/owner
+   getter probe for non-jetton contracts; testnet addresses are
+   rejected (mainnet only) — via public toncenter API (keyless,
    rate-limited). Tact/FunC source is not verified on-chain.
    **Never paste a seed phrase/private key** — the scanner rejects
    key material.
-9. **Aptos address** (package `0x…`): modules and entry functions,
-   package upgrade policy (arbitrary/compatible/immutable),
-   privileged entry functions (mint/burn/pause/set_admin/withdraw) —
+9. **Aptos address** (package `0x…`): modules (paginated) and entry
+   functions, package upgrade policy (arbitrary/compatible/immutable),
+   capability/admin resources held at the address, privileged entry
+   functions (mint/burn/pause/set_admin/withdraw) —
    via public fullnode REST (`fullnode.mainnet.aptoslabs.com`,
    keyless). Move source is not verified from the address.
    **Never paste a seed phrase/private key.**
@@ -129,6 +145,19 @@ explain the fixes."* Verified handshake: `initialize`
 (protocol `2024-11-05`/`2025-03-26`/`2025-06-18`) →
 `notifications/initialized` → `tools/list` → `tools/call`.
 
+## Scoring (v1.1.0)
+0-100, higher = fewer known risky patterns. Severity weights
+(critical 45 / high 30 / medium 14 / low 5 / info 0) are scaled by
+finding confidence; **info findings (immutable, fixed supply) never
+deduct**. Grade caps keep single findings honest: any critical caps
+the score at D (<=54); any high, missing/unverified source, or partial
+coverage caps at C (<=74). Every result carries a `coverage` label
+(full / address-only / partial) separate from the score, and counts
+are computed from all findings before display truncation. Wrong-paste
+paths (wallet, not-a-contract, generic object), shielded Zcash, API
+failures and unverifiable authority return **no score** — never a
+fake "safe" grade. Partial results are never cached.
+
 ## Checks (each: severity, confidence, evidence line, why, fix snippet)
 - Solidity: reentrancy/no guard, unchecked call & ERC20 returns, tx.origin,
   delegatecall, selfdestruct, unguarded/uncapped mint, unguarded setters,
@@ -136,7 +165,13 @@ explain the fixes."* Verified handshake: `initialize`
   initialize, timestamp/blockhash randomness, pre-0.8 overflow, floating
   pragma, missing zero-address check, approve race, inline assembly,
   unchecked ecrecover, encodePacked hash collisions, spot-price oracle reads,
-  blacklist/owner-token-rescue centralization; misalignment: unused
+  blacklist/owner-token-rescue centralization, Chainlink
+  latestRoundData without staleness check, ERC4626 share-inflation
+  surface, permit() without visible nonce/deadline/domain checks,
+  reentrancy via token/interface callbacks, owner()/tax/honeypot
+  setter surface; EVM address mode also reads the EIP-1967 admin
+  slot, detects diamond proxies (loupe facets()) and EIP-1167
+  minimal-proxy clones; misalignment: unused
   imports/vars, missing visibility, pragma-vs-feature mismatch, redundant
   SafeMath, deprecated syntax. Comments, string literals and interface declarations do not
   trigger findings; multi-line function headers are checked; a
@@ -192,13 +227,20 @@ explain the fixes."* Verified handshake: `initialize`
 ## Service limits (public deployment)
 Unauthenticated by design (it only reads public chain data), so abuse is
 bounded instead: per-client-IP rate limit (30 scans/min,
-`HABIT_RATE_PER_MIN`; client IP from `X-Forwarded-For` behind the Render
-proxy, 429s carry `Retry-After`), MCP `Origin` must match the host
-(DNS-rebinding guard),
+`HABIT_RATE_PER_MIN`; client IP from `CF-Connecting-IP`, else
+`X-Forwarded-For` second-from-right — the first entry is spoofable —
+429s carry `Retry-After`), browser `Origin` must match the host and
+`Content-Type: application/json` is required on both `/api/scan` and
+`/mcp` (DNS-rebinding / simple-request guard),
 max concurrent scans (8, `HABIT_MAX_CONCURRENT_SCANS`), 1 MB request body,
-400k-char pasted source, 8 MB upstream responses, https-only upstream calls
-with same-host redirects only, 2-minute cache for address scans, and
-security headers (CSP, nosniff, frame-deny) on the web UI. Addresses that
+400k-char source (pasted AND verified), 8 MB upstream responses,
+https-only upstream calls with same-host redirects only, fallback
+upstreams + one transient retry (never on 429), 45s total scan
+deadline, 2-minute cache for complete address scans (web and MCP share
+it; partial/unscored results are not cached), one log line per scan
+(kind/score/ms, never source), `/api/health` reports version/chains,
+and security headers (CSP, nosniff, frame-deny, HSTS, COOP).
+CI runs the full unittest suite on push/PR (`.github/workflows/tests.yml`). Addresses that
 are not found, or scans where the upstream API did not answer, return
 **no score** rather than a misleading grade. If an authority check itself
 fails (NEAR access keys, Solana programdata), the result says
@@ -225,6 +267,9 @@ ABIs and upgrade policy, not whether entry functions check the signer
 inside. Zcash shielded (zs/u1) balances and history are encrypted and
 cannot be inspected from an address; transparent-address checks are
 hygiene only, since Zcash has no general smart contracts.
+
+## License
+MIT — see LICENSE.
 
 ## Feedback
 

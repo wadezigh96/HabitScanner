@@ -83,12 +83,12 @@ class NoFalseAssurance(unittest.TestCase):
 
         result = app.summarize("evm", [], {})
         with mock.patch.object(app, "http_json", fake_http), \
-             mock.patch.object(app, "fetch_evm_source",
+             mock.patch.object(app, "fetch_evm_source_status",
                                lambda c, a: ("pragma solidity 0.8.24;\n"
                                              "contract I { function f() "
                                              "external { selfdestruct("
                                              "payable(msg.sender)); } }",
-                                             "test")):
+                                             "test", [])):
             app._scan_proxy_implementation(
                 "ethereum", "0x" + "33" * 20, result)
         self.assertEqual(result["meta"]["proxy_implementation"], impl)

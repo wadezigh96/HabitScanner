@@ -1,0 +1,32 @@
+# Changelog
+
+## 1.1.0 — 2026-12-27
+Full audit fix release (batches 1-7):
+- Honest scoring: no fake "safe" scores — Solana authority-unverified,
+  generic Sui objects, Zcash API failure/shielded, wrong-paste paths
+  (wallet/not-contract) are now unscored; grade caps (critical max D,
+  high/missing-source/partial max C); info findings no longer deduct;
+  confidence-weighted penalties; coverage label separate from score.
+- Anti-abuse: Solidity scan no longer quadratic (7k mint functions:
+  ~26s -> <1s); verified source capped at 400k chars; rate-limit IP via
+  CF-Connecting-IP / X-Forwarded-For second-from-right; Origin +
+  Content-Type checks on /api/scan; per-kind cache keys; scan deadline.
+- CI: GitHub Actions runs the full unittest suite on push/PR.
+- Partial failures are explicit findings and are never cached.
+- Product: shareable result links (?kind=&address=&chain=), compact
+  grouped tabs for phones, one-click examples, severity filter,
+  OG/Twitter cards, favicon, GitHub/MCP links, LICENSE (MIT).
+- Reliability: fallback upstreams + one transient retry (never on 429),
+  45s scan deadline, MCP shares the web cache, one-line scan logs,
+  /api/health version, HSTS/COOP headers.
+- Detection: Solana mint/Token-2022 extensions, NEAR wasm exports,
+  Sui package ABI entry functions, TON admin getters, Aptos capability
+  resources + pagination, EVM EIP-1967 admin slot / diamond facets /
+  EIP-1167 clones / owner-tax surface, Stellar CAP-85 external-ref
+  resolution, Injective CW721, per-function guard windows in source
+  scanners, Chainlink staleness / ERC4626 / permit checks.
+
+## 1.0.0 — 2026-12-26/27
+Initial release: EVM, Solana, NEAR, Sui, Zcash, Stellar, Injective,
+TON, Aptos address scanners + Solidity/Rust/Move/TON source scanners,
+web UI + MCP server (13 tools).

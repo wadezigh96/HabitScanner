@@ -2,20 +2,35 @@
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>HabitScanner — Contract Bug Scanner</title>
-<meta name="description" content="Paste a contract address (Solidity/EVM, Rust/Solana, NEAR, Sui/Move, Zcash, Stellar/Soroban, Injective/CosmWasm, TON, Aptos) and get bugs, misaligned code, and a fix for each finding. Early stage, pattern scanner, not an audit.">
+<meta name="description" content="Paste a contract address (EVM, Solana, NEAR, Sui, Zcash, Stellar, Injective, TON, Aptos) and get bugs, misaligned code, and a fix for each finding. Early stage, pattern scanner, not an audit.">
+<link rel="canonical" href="https://habitscanner.onrender.com/">
+<meta property="og:title" content="HabitScanner — Contract Bug Scanner">
+<meta property="og:description" content="Paste a contract address, get bugs + a fix for each finding. EVM, Solana, NEAR, Sui, Zcash, Stellar, Injective, TON, Aptos. Pattern scanner, not an audit.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://habitscanner.onrender.com/">
+<meta name="twitter:card" content="summary">
+<meta name="twitter:title" content="HabitScanner — Contract Bug Scanner">
+<meta name="twitter:description" content="Paste a contract address, get bugs + a fix for each finding. Pattern scanner, not an audit.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E🛡️%3C/text%3E%3C/svg%3E">
 <style>
 :root{--bg:#0b1220;--card:#131c2e;--line:#24314d;--tx:#e8eefc;--mut:#93a4c4;--acc:#38bdf8}
 *{box-sizing:border-box}body{margin:0;font-family:system-ui,sans-serif;background:var(--bg);color:var(--tx)}
 .wrap{max-width:760px;margin:0 auto;padding:16px}
-h1{font-size:24px;margin:8px 0 4px}.sub{color:var(--mut);font-size:14px;margin-bottom:16px}
-.tabs{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:12px}
+h1{font-size:24px;margin:8px 0 4px}.sub{color:var(--mut);font-size:14px;margin-bottom:12px}
+.group{color:var(--mut);font-size:12px;text-transform:uppercase;letter-spacing:.08em;margin:10px 0 6px}
+.tabs{display:flex;gap:8px;overflow-x:auto;padding-bottom:6px;-webkit-overflow-scrolling:touch}
+.tabs button{flex:0 0 auto;white-space:nowrap}
 button{font:inherit;border:1px solid var(--line);background:var(--card);color:var(--tx);
- border-radius:12px;padding:12px;min-height:48px;cursor:pointer}
+ border-radius:12px;padding:10px 14px;min-height:44px;cursor:pointer}
 button.on{border-color:var(--acc);color:var(--acc)}
+button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible,a:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
 input,select,textarea{width:100%;font:inherit;background:var(--card);color:var(--tx);
  border:1px solid var(--line);border-radius:12px;padding:12px;margin-bottom:10px}
 textarea{min-height:180px;font-family:ui-monospace,monospace;font-size:13px}
 #scan{background:var(--acc);color:#04263a;font-weight:700;border:0;width:100%}
+#scan:disabled{opacity:.6}
+.row{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px}
+.row button{min-height:38px;padding:6px 12px;font-size:13px}
 .score{display:flex;gap:14px;align-items:center;background:var(--card);border:1px solid var(--line);
  border-radius:16px;padding:16px;margin:16px 0}
 .big{font-size:44px;font-weight:800}.grade{font-size:20px;color:var(--acc)}
@@ -30,25 +45,35 @@ pre{background:#0a0f1c;border:1px solid var(--line);border-radius:10px;padding:1
 .ev{color:var(--mut);font-family:ui-monospace,monospace;font-size:12px;word-break:break-all}
 .disc{color:var(--mut);font-size:13px;border:1px dashed var(--line);border-radius:12px;padding:12px;margin-top:16px}
 .err{color:#fca5a5}.meta{color:var(--mut);font-size:13px;word-break:break-all}
+a{color:var(--acc)}
+.spin{display:inline-block;width:14px;height:14px;border:2px solid var(--line);
+ border-top-color:var(--acc);border-radius:50%;animation:sp 1s linear infinite;vertical-align:-2px}
+@keyframes sp{to{transform:rotate(360deg)}}
 </style></head><body><div class="wrap">
 <h1>🛡️ HabitScanner</h1>
-<p class="sub">Paste a contract address — Solidity/EVM (incl. X Layer, Injective EVM), Rust/Solana, NEAR, Sui/Move, Zcash, Stellar/Soroban, Injective/CosmWasm, TON, Aptos — get bugs, misaligned code, and a fix for each finding.</p>
-<div class="tabs">
- <button data-k="evm" class="on">EVM address<br><small>Solidity chains</small></button>
- <button data-k="solana">Solana address<br><small>Rust programs</small></button>
- <button data-k="near">NEAR address<br><small>account id</small></button>
- <button data-k="sui">Sui address<br><small>package / object</small></button>
- <button data-k="solidity">Paste Solidity</button>
- <button data-k="rust">Paste Rust<br><small>Anchor / near-sdk / Soroban / CosmWasm / Zcash</small></button>
- <button data-k="zcash">Zcash address<br><small>t1/t3 · zs/u1 shielded</small></button>
- <button data-k="move">Paste Move<br><small>Sui / Aptos</small></button>
- <button data-k="stellar">Stellar address (XLM/Soroban)<br><small>contract id C…</small></button>
- <button data-k="injective">Injective address (INJ/CosmWasm)<br><small>contract inj1…</small></button>
- <button data-k="ton">TON address<br><small>contract EQ…/UQ…</small></button>
- <button data-k="aptos">Aptos address<br><small>package 0x…</small></button>
- <button data-k="ton_source">Paste TON<br><small>Tact / FunC</small></button>
+<p class="sub">Paste a contract address — EVM, Solana, NEAR, Sui, Zcash, Stellar, Injective, TON, Aptos — get bugs, misaligned code, and a fix for each finding.
+<a href="https://github.com/wadezigh96/HabitScanner">GitHub</a> · <a href="https://github.com/wadezigh96/HabitScanner#mcp-claude-codex-grok-">MCP for AI agents</a></p>
+<div class="group">Address</div>
+<div class="tabs" role="tablist" aria-label="Address scanners">
+ <button data-k="evm" class="on" aria-pressed="true">EVM</button>
+ <button data-k="solana" aria-pressed="false">Solana</button>
+ <button data-k="near" aria-pressed="false">NEAR</button>
+ <button data-k="sui" aria-pressed="false">Sui</button>
+ <button data-k="zcash" aria-pressed="false">Zcash</button>
+ <button data-k="stellar" aria-pressed="false">Stellar (XLM)</button>
+ <button data-k="injective" aria-pressed="false">Injective (INJ)</button>
+ <button data-k="ton" aria-pressed="false">TON</button>
+ <button data-k="aptos" aria-pressed="false">Aptos</button>
+</div>
+<div class="group">Paste source</div>
+<div class="tabs" role="tablist" aria-label="Source scanners">
+ <button data-k="solidity" aria-pressed="false">Solidity</button>
+ <button data-k="rust" aria-pressed="false">Rust</button>
+ <button data-k="move" aria-pressed="false">Move</button>
+ <button data-k="ton_source" aria-pressed="false">TON Tact/FunC</button>
 </div>
 <div id="addrBox">
+ <label for="chain" class="meta">Chain (EVM only)</label>
  <select id="chain">
   <option value="ethereum">Ethereum</option><option value="base">Base</option>
   <option value="arbitrum">Arbitrum</option><option value="optimism">Optimism</option>
@@ -56,66 +81,139 @@ pre{background:#0a0f1c;border:1px solid var(--line);border-radius:10px;padding:1
   <option value="xlayer">X Layer</option>
   <option value="injective">Injective EVM</option>
  </select>
+ <label for="address" class="meta">Contract address</label>
  <input id="address" placeholder="0x… contract address" autocomplete="off" spellcheck="false">
+ <div class="row"><button id="example" type="button">Try an example</button>
+ <button id="copyLink" type="button">Copy result link</button></div>
 </div>
+<label for="source" class="meta" id="sourceLabel" hidden>Source code (sent only for this scan, not stored)</label>
 <textarea id="source" placeholder="Paste source code here…" hidden></textarea>
 <button id="scan">Scan</button>
-<div id="out"></div>
+<div class="row" id="filters" hidden>
+ <span class="meta" style="align-self:center">Show:</span>
+ <button data-sev="all" class="on" type="button">All</button>
+ <button data-sev="critical" type="button">Critical</button>
+ <button data-sev="high" type="button">High</button>
+ <button data-sev="medium" type="button">Medium</button>
+ <button data-sev="low" type="button">Low</button>
+ <button data-sev="info" type="button">Info</button>
+</div>
+<div id="out" aria-live="polite"></div>
 <p class="disc">⚠️ Pattern scanner only — <b>not an audit</b>. It flags known risky patterns;
 a clean result does <b>not</b> guarantee a contract is safe. Get a professional audit before holding real funds.</p>
+<p class="disc">Privacy: pasted source is sent to this server only to run the scan and is not stored or logged. Addresses are public on-chain data. Never paste a seed phrase or private key anywhere.</p>
 <p class="disc">HabitScanner is still in its early stage. If you would like to support its long-term development, donations are welcome here:<br><code id="donateAddr">0x82061dbe1cd647d046f1a9d0da4afdfc73494f34</code>
 <button id="copyDonate" type="button" style="min-height:36px;padding:6px 12px;margin-left:8px">Copy</button></p><p class="disc"><a aria-label="Send feedback by email" href="mailto:xyzkames@gmail.com?subject=HabitScanner%20feedback" style="display:inline-block;padding:10px 18px;border:1px solid var(--line);border-radius:8px;color:var(--acc);text-decoration:none">✉️ Send feedback</a></p></div><script>
-let kind='evm';
+let kind='evm', lastResult=null, sevFilter='all';
 const $=id=>document.getElementById(id);
-document.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>{
- document.querySelectorAll('.tabs button').forEach(x=>x.classList.remove('on'));
- b.classList.add('on');kind=b.dataset.k;
- const paste=(kind==='solidity'||kind==='rust'||kind==='move'||kind==='ton_source');
- $('source').hidden=!paste;$('addrBox').hidden=paste;
+const PASTE=['solidity','rust','move','ton_source'];
+const EXAMPLES={
+ evm:['0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48','ethereum'],
+ solana:['TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA'],
+ near:['wrap.near'], sui:['0x2'],
+ stellar:['CAS3J7GYLGXMF6TDJBBYYSE3HQ6BBSMLNUQ34T6TZMYMW2EVH34XOWMA'],
+ ton:['EQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_sDs'],
+ aptos:['0x1']};
+const PLACEHOLDERS={
+ solana:'Solana program or mint address — never paste a seed/private key',
+ near:'NEAR account id, e.g. wrap.near',
+ sui:'Sui package / object id, 0x… — never paste a private key',
+ zcash:'Zcash address t1/t3/tex1/zs/u1 — never paste a key',
+ stellar:'Soroban contract id C… — never paste an S… secret key',
+ injective:'Injective CosmWasm contract inj1… — never paste a seed/private key',
+ ton:'TON contract EQ…/UQ… or 0:… — never paste a seed phrase',
+ aptos:'Aptos package address 0x… — never paste a private key',
+ evm:'0x… contract address'};
+function setKind(k,clear=true){
+ kind=k;
+ document.querySelectorAll('.tabs button').forEach(x=>{
+  const on=x.dataset.k===k;x.classList.toggle('on',on);
+  x.setAttribute('aria-pressed',on?'true':'false')});
+ const paste=PASTE.includes(kind);
+ $('source').hidden=!paste;$('sourceLabel').hidden=!paste;$('addrBox').hidden=paste;
  $('chain').style.display=(kind==='evm')?'':'none';
- $('address').placeholder=(kind==='solana')?'Solana program address (base58)'
-   :(kind==='near')?'NEAR account id, e.g. wrap.near'
-   :(kind==='sui')?'Sui package / object id, 0x…'
-   :(kind==='zcash')?'Zcash address t1/t3/tex1/zs/u1 — never paste a key'
-   :(kind==='stellar')?'Soroban contract id C… — never paste an S… secret key'
-   :(kind==='injective')?'Injective CosmWasm contract inj1… — never paste a seed/private key'
-   :(kind==='ton')?'TON contract EQ…/UQ… or 0:… — never paste a seed phrase'
-   :(kind==='aptos')?'Aptos package address 0x… — never paste a private key'
-   :'0x… contract address';
+ $('address').placeholder=PLACEHOLDERS[kind]||PLACEHOLDERS.evm;
  $('source').placeholder=(kind==='move')?'Paste Move source (Sui or Aptos) here…'
    :(kind==='ton_source')?'Paste Tact or FunC source here…'
-   :(kind==='rust')?'Paste Rust source (Anchor, near-sdk, Soroban or CosmWasm) here…'
+   :(kind==='rust')?'Paste Rust source (Anchor, near-sdk, Soroban, CosmWasm or Zcash) here…'
    :'Paste Solidity source here…';
-});
+ $('example').style.display=EXAMPLES[kind]?'':'none';
+ if(clear){$('out').innerHTML='';$('filters').hidden=true;lastResult=null}
+}
+document.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>setKind(b.dataset.k));
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 $('copyDonate').onclick=async()=>{try{await navigator.clipboard.writeText($('donateAddr').textContent);$('copyDonate').textContent='Copied ✓'}catch(e){$('copyDonate').textContent='Copy failed'}};
+$('example').onclick=()=>{const ex=EXAMPLES[kind];if(!ex)return;
+ $('address').value=ex[0];if(ex[1])$('chain').value=ex[1];$('scan').click()};
+function resultLink(){
+ const u=new URL(location.href);
+ u.search='';u.searchParams.set('kind',kind);
+ if(kind==='evm')u.searchParams.set('chain',$('chain').value);
+ u.searchParams.set('address',$('address').value.trim());
+ return u.toString()}
+$('copyLink').onclick=async()=>{
+ if(PASTE.includes(kind)||!$('address').value.trim()){
+  $('out').innerHTML='<p class="err">Result links work for address scans — enter an address first.</p>';return}
+ try{await navigator.clipboard.writeText(resultLink());
+  $('copyLink').textContent='Link copied ✓';
+  setTimeout(()=>$('copyLink').textContent='Copy result link',2000)}
+ catch(e){$('copyLink').textContent='Copy failed'}};
+document.querySelectorAll('#filters button').forEach(b=>b.onclick=()=>{
+ sevFilter=b.dataset.sev;
+ document.querySelectorAll('#filters button').forEach(x=>x.classList.toggle('on',x===b));
+ if(lastResult)render(lastResult)});
 $('address').addEventListener('keydown',e=>{if(e.key==='Enter')$('scan').click()});
+function render(d){
+ lastResult=d;
+ const meta=Object.entries(d.meta||{})
+  .filter(([k])=>k!=='untrusted_data_note')
+  .map(([k,v])=>`${esc(k)}: ${esc(Array.isArray(v)?v.join(', '):typeof v==='object'?JSON.stringify(v):v)}`).join('<br>');
+ let h=`<div class="score"><div class="big">${d.score??'—'}</div><div>
+   <div class="grade">${d.score==null?'Not scanned — no score':'Grade '+esc(d.grade)+' / 100'}</div>
+   <div class="meta">${Object.entries(d.counts).map(([k,v])=>`${v} ${k}`).join(' · ')||'no findings'}</div>
+   <div class="meta">${meta}</div>
+  </div></div>`;
+ const shown=d.findings.filter(f=>sevFilter==='all'||f.severity===sevFilter);
+ if(!d.findings.length)h+='<p>No known risky patterns found. Still not a guarantee of safety.</p>';
+ else if(!shown.length)h+=`<p class="meta">No ${esc(sevFilter)} findings.</p>`;
+ for(const f of shown){
+  h+=`<div class="f ${esc(f.severity)}"><span class="tag">${esc(f.severity)}</span>
+   <span class="tag">confidence ${esc(f.confidence)}</span>${f.line?`<span class="tag">line ${f.line}</span>`:''}
+   <h3>${esc(f.title)}</h3>
+   ${f.evidence?`<p class="ev">${esc(f.evidence)}</p>`:''}
+   <p>${esc(f.why)}</p><b>Fix / remediation</b><pre>${esc(f.fix)}</pre></div>`;
+ }
+ $('out').innerHTML=h;$('filters').hidden=!d.findings.length;
+}
 $('scan').onclick=async()=>{
- const paste=(kind==='solidity'||kind==='rust'||kind==='move'||kind==='ton_source');
+ const paste=PASTE.includes(kind);
  if(paste?!$('source').value.trim():!$('address').value.trim()){
   $('out').innerHTML='<p class="err">Paste '+(paste?'source code':'an address')+' first.</p>';return}
- $('out').innerHTML='<p class="meta">Scanning… (address scans can take up to a minute)</p>';$('scan').disabled=true;
+ const t0=Date.now();
+ $('out').innerHTML='<p class="meta"><span class="spin"></span> Scanning… <span id="elapsed">0s</span> (address scans can take up to a minute)</p>';
+ $('scan').disabled=true;$('filters').hidden=true;
+ const tick=setInterval(()=>{const e=$('elapsed');
+  if(e)e.textContent=Math.round((Date.now()-t0)/1000)+'s'},500);
  const payload={kind,chain:$('chain').value,address:$('address').value.trim(),source:$('source').value};
  try{
   const ctl=new AbortController();setTimeout(()=>ctl.abort(),90000);
   const r=await fetch('/api/scan',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload),signal:ctl.signal});
-  const d=await r.json();
-  if(!r.ok)throw new Error(d.error||'scan failed');
-  let h=`<div class="score"><div class="big">${d.score??'—'}</div><div>
-    <div class="grade">${d.score==null?'Not scanned — no score':'Grade '+esc(d.grade)+' / 100'}</div>
-    <div class="meta">${Object.entries(d.counts).map(([k,v])=>`${v} ${k}`).join(' · ')||'no findings'}</div>
-    <div class="meta">${Object.entries(d.meta||{}).map(([k,v])=>`${esc(k)}: ${esc(v)}`).join('<br>')}</div>
-   </div></div>`;
-  if(!d.findings.length)h+='<p>No known risky patterns found. Still not a guarantee of safety.</p>';
-  for(const f of d.findings){
-   h+=`<div class="f ${esc(f.severity)}"><span class="tag">${esc(f.severity)}</span>
-    <span class="tag">confidence ${esc(f.confidence)}</span>${f.line?`<span class="tag">line ${f.line}</span>`:''}
-    <h3>${esc(f.title)}</h3>
-    ${f.evidence?`<p class="ev">${esc(f.evidence)}</p>`:''}
-    <p>${esc(f.why)}</p><b>Fix / remediation</b><pre>${esc(f.fix)}</pre></div>`;
-  }
-  $('out').innerHTML=h;
+  let d=null;try{d=await r.json()}catch(e){}
+  if(!r.ok)throw new Error((d&&d.error)||('Scan failed (HTTP '+r.status+'). Please retry.'));
+  if(!d||!Array.isArray(d.findings))throw new Error('Unexpected response from scanner. Please retry.');
+  if(!paste)history.replaceState(null,'',resultLink());
+  render(d);
  }catch(e){$('out').innerHTML=`<p class="err">${esc(e.name==='AbortError'?'Scan timed out — upstream is slow, please retry.':e.message)}</p>`}
- $('scan').disabled=false;
+ clearInterval(tick);$('scan').disabled=false;
 };
+// Deep link: ?kind=ton&address=EQ... (&chain=base for EVM) auto-scans.
+(function(){
+ const q=new URLSearchParams(location.search);
+ const k=q.get('kind'),a=q.get('address');
+ if(k&&document.querySelector(`.tabs button[data-k="${CSS.escape(k)}"]`)){
+  setKind(k,false);
+  if(q.get('chain'))$('chain').value=q.get('chain');
+  if(a&&!PASTE.includes(k)){$('address').value=a;$('scan').click()}
+ }else setKind('evm',false);
+})();
 </script></body></html>

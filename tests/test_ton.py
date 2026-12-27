@@ -29,7 +29,7 @@ def fake_account(state="active", balance="5000000000", code="dGVzdA=="):
 def fake_methods(jetton=None, wallet=None, seqno=None, pubkey=None):
     table = {"get_jetton_data": jetton, "get_wallet_data": wallet,
              "seqno": seqno, "get_public_key": pubkey}
-    return lambda address, method: table.get(method)
+    return lambda address, method: (table.get(method), False)
 
 
 class TestTonAddressParse(unittest.TestCase):

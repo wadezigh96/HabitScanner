@@ -78,9 +78,9 @@ class NewChecks(unittest.TestCase):
             raise Exception("no")
         vuln = "pragma solidity 0.8.24;\ncontract I { function f() public { require(tx.origin == owner); } }"
         with mock.patch.object(app, "http_json", fake), \
-             mock.patch.object(app, "fetch_evm_source",
+             mock.patch.object(app, "fetch_evm_source_status",
                                side_effect=[("pragma solidity 0.8.24;\ncontract P {}",
-                                             "Sourcify"), (vuln, "Sourcify")]):
+                                             "Sourcify", []), (vuln, "Sourcify", [])]):
             r = app.scan_evm_address("ethereum", "0x" + "1" * 40)
         self.assertEqual(r["meta"]["proxy_implementation"], impl)
         self.assertIn("tx-origin", ids(r))
