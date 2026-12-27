@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Contract Bug Scanner — pattern-based scanner for Solidity/EVM (incl.
-X Layer), Rust/Solana, NEAR (Rust/near-sdk), Sui (Move), Zcash
-(transparent-address hygiene + Rust/Zcash source) and Stellar/Soroban
-(contract-id instance/Wasm checks + Rust/soroban-sdk source).
+X Layer, Injective EVM), Rust/Solana, NEAR (Rust/near-sdk), Sui (Move),
+Zcash (transparent-address hygiene + Rust/Zcash source), Stellar/Soroban
+(contract-id instance/Wasm checks + Rust/soroban-sdk source) and
+Injective/CosmWasm (inj1 contract admin/code checks + Rust/cosmwasm
+source).
 
 Python standard library only. This is NOT an audit: it flags known risky
 patterns and code misalignment, each with remediation guidance. A clean
@@ -490,6 +492,10 @@ def scan_rust(src):
             r"soroban_sdk|#\[contract\]|#\[contractimpl\]|"
             r"soroban_token_sdk|Env::default\(\)\.register", src):
         return scan_soroban_source(src)
+    if not is_anchor and re.search(
+            r"cosmwasm_std|cosmwasm_schema|cw20|cw_storage_plus|"
+            r"DepsMut|MessageInfo|#\[entry_point\]", src):
+        return scan_cosmwasm_source(src)
     _todo = todo_finding(src)
     src = strip_rust_test_modules(strip_comments(src))
 
@@ -694,6 +700,16 @@ CHAINS = {
     "xlayer": {"id": 196, "rpc": "https://rpc.xlayer.tech",
                "blockscout": None,
                "explorer": "https://www.oklink.com/xlayer"},
+    # Injective EVM (chainId 1776 = 0x6f0, verified live via public RPC
+    # sentry.evm-rpc.injective.network). Sourcify does not list 1776, but
+    # Injective's Blockscout (blockscout.injective.network) serves
+    # verified source via /api/v2/smart-contracts (verified live), so
+    # source comes from Blockscout or bytecode fallback via the RPC.
+    # This is the EVM side; CosmWasm contracts use kind "injective".
+    "injective": {"id": 1776,
+                  "rpc": "https://sentry.evm-rpc.injective.network",
+                  "blockscout": "https://blockscout.injective.network",
+                  "explorer": "https://blockscout.injective.network"},
 }
 
 
@@ -2516,8 +2532,383 @@ def scan_soroban_source(src):
                      {"lines": len(ls), "soroban": True})
 
 
+# ---------------------------------------------------------- Injective/INJ
+# CosmWasm contracts on Injective mainnet: bech32 inj1... addresses.
+# NOTE: unlike classic CosmWasm chains (32-byte contract addresses),
+# Injective contract addresses are 20 bytes / 42 chars — the same shape
+# as account addresses (verified live: nUSDT contract
+# inj1cy9hes20vww2yr6crvs75gxy5hpycya2hmjg9s). Length therefore cannot
+# distinguish account from contract; the LCD lookup decides, and an
+# account address honestly comes back not-found. 32-byte payloads are
+# also accepted in case of classic-format contracts. Data comes from
+# the public keyless LCD (lcd.injective.network, verified live):
+# contract info (code_id/creator/admin/label), code-info metadata
+# (checksum/instantiate_permission — full Wasm is NOT downloaded),
+# contract history (migration count) and read-only CW20 smart queries
+# (token_info/minter). Not-found is HTTP 500 code 2 "no such contract"
+# on this LCD (not 404); both are treated as not-found, anything else
+# is api-unavailable — never a fake immutable/safe verdict.
+INJECTIVE_LCD = "https://lcd.injective.network"
+_BECH32_CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+
+
+def _bech32_polymod(values):
+    chk = 1
+    gen = [0x3B6A57B2, 0x26508E6D, 0x1EA119FA, 0x3D4233DD, 0x2A1462B3]
+    for v in values:
+        b = chk >> 25
+        chk = ((chk & 0x1FFFFFF) << 5) ^ v
+        for i in range(5):
+            if (b >> i) & 1:
+                chk ^= gen[i]
+    return chk
+
+
+def _bech32_decode(address):
+    """Decode bech32 -> (hrp, payload_bytes). Raises ValueError."""
+    if address.lower() != address and address.upper() != address:
+        raise ValueError("mixed-case bech32")
+    address = address.lower()
+    pos = address.rfind("1")
+    if pos < 1 or pos + 7 > len(address):
+        raise ValueError("no bech32 separator/checksum")
+    hrp, data_part = address[:pos], address[pos + 1:]
+    if any(ord(c) < 33 or ord(c) > 126 for c in hrp):
+        raise ValueError("invalid bech32 hrp")
+    try:
+        data = [_BECH32_CHARSET.index(c) for c in data_part]
+    except ValueError:
+        raise ValueError("invalid bech32 character")
+    hrp_exp = [ord(c) >> 5 for c in hrp] + [0] + [ord(c) & 31 for c in hrp]
+    if _bech32_polymod(hrp_exp + data) != 1:
+        raise ValueError("bech32 checksum mismatch")
+    # 5-bit groups -> 8-bit bytes, no padding allowed
+    acc, bits, out = 0, 0, bytearray()
+    for v in data[:-6]:
+        acc = (acc << 5) | v
+        bits += 5
+        while bits >= 8:
+            bits -= 8
+            out.append((acc >> bits) & 0xFF)
+    if bits >= 5 or ((acc << (8 - bits)) & 0xFF):
+        raise ValueError("invalid bech32 padding")
+    return hrp, bytes(out)
+
+
+def parse_injective_contract_address(address):
+    """Validate an inj1... address; return payload bytes (20 or 32)."""
+    address = (address or "").strip()
+    if len(address.split()) > 1:
+        raise ValueError("That looks like a seed phrase / mnemonic. Never "
+                         "paste it anywhere — move funds to a new wallet "
+                         "if you shared it. Paste the contract address "
+                         "(inj1...) instead.")
+    if re.fullmatch(r"(0x)?[0-9a-fA-F]{64}", address):
+        raise ValueError("That looks like a private key (64 hex chars). "
+                         "Never paste it anywhere — rotate the account if "
+                         "you shared it. Paste the contract address "
+                         "(inj1...) instead.")
+    if not address.lower().startswith("inj1"):
+        # Name the actual hrp when it is some other bech32 chain.
+        m = re.match(r"^([a-z]{2,10})1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]+$",
+                     address.lower())
+        if m:
+            raise ValueError(f"That is a '{m.group(1)}1...' address, not "
+                             "Injective. Paste an Injective CosmWasm "
+                             "contract address (inj1...). For Injective "
+                             "EVM contracts (0x...) use the EVM tab.")
+        raise ValueError("Invalid Injective contract address (expected "
+                         "inj1... bech32). For Injective EVM contracts "
+                         "(0x...) use the EVM tab, chain Injective.")
+    try:
+        hrp, payload = _bech32_decode(address)
+    except ValueError as e:
+        raise ValueError(f"Invalid Injective contract address ({e} — "
+                         "check for typos).")
+    if hrp != "inj":
+        raise ValueError(f"That address has hrp '{hrp}', not 'inj'. Paste "
+                         "an Injective CosmWasm contract address (inj1...).")
+    if len(payload) not in (20, 32):
+        raise ValueError("Invalid Injective contract address (payload is "
+                         f"{len(payload)} bytes, expected 20).")
+    return payload
+
+
+def _injective_get(path, timeout=20):
+    """GET LCD path -> (http_status, parsed_json_or_None).
+    Network failures raise; HTTP errors return status + body JSON."""
+    url = INJECTIVE_LCD + path
+    req = urllib.request.Request(url, headers={
+        "Accept": "application/json", "User-Agent": "contract-scanner/1.0"})
+    try:
+        with _OPENER.open(req, timeout=timeout) as r:
+            raw = r.read(MAX_UPSTREAM_BYTES + 1)
+            if len(raw) > MAX_UPSTREAM_BYTES:
+                raise ValueError("upstream response too large")
+            return r.status, json.loads(raw.decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
+        try:
+            raw = e.read(65536)
+            return e.code, json.loads(raw.decode("utf-8", "replace"))
+        except Exception:
+            return e.code, None
+
+
+def _injective_smart_query(address, query):
+    """Read-only CosmWasm smart query; returns data dict or None.
+    Failures never fail the whole scan (non-CW20 contracts error here)."""
+    enc = base64.b64encode(json.dumps(query).encode()).decode()
+    try:
+        status, data = _injective_get(
+            f"/cosmwasm/wasm/v1/contract/{address}/smart/{enc}", timeout=15)
+    except Exception:
+        return None
+    if status != 200 or not isinstance(data, dict):
+        return None
+    out = data.get("data")
+    return out if isinstance(out, dict) else None
+
+
+def scan_injective_address(address):
+    address = (address or "").strip().lower()
+    parse_injective_contract_address(address)  # raises ValueError
+    meta = {"address": address,
+            "network": "Injective mainnet (CosmWasm, public LCD)",
+            "source": "Wasm checksum + admin metadata are on-chain; Rust "
+                      "source is not. Paste CosmWasm Rust source for "
+                      "code checks."}
+    findings = []
+    try:
+        status, data = _injective_get(f"/cosmwasm/wasm/v1/contract/{address}")
+    except Exception:
+        status, data = None, None
+    info = (data or {}).get("contract_info") if isinstance(data, dict) else None
+    if status != 200 or not isinstance(info, dict):
+        message = str((data or {}).get("message") or "") if isinstance(data, dict) else ""
+        if status == 404 or "no such contract" in message.lower():
+            findings.append(finding(
+                "not-found", "Contract not found on Injective mainnet",
+                "info", "high", address,
+                "No CosmWasm contract exists at this address. On "
+                "Injective, contract and account addresses have the same "
+                "inj1... shape, so this may be a wallet/account address, "
+                "a testnet address, or a typo.",
+                "// Verify the contract address on explorer.injective.network "
+                "(Contracts) and paste that inj1... address."))
+        else:
+            findings.append(finding(
+                "api-unavailable",
+                "Injective LCD did not answer — nothing was scanned",
+                "medium", "high", address,
+                "The public LCD could not be reached or returned an "
+                "unexpected reply, so this contract was NOT verified "
+                "either way. It is not proven immutable or safe.",
+                "// Retry in a few minutes."))
+        return summarize("injective", findings, meta)
+    code_id = str(info.get("code_id") or "")
+    creator = info.get("creator") or ""
+    admin = info.get("admin") or ""
+    meta.update({"code_id": code_id, "creator": creator,
+                 "admin": admin or "(none)",
+                 "label": info.get("label") or ""})
+    created = info.get("created") or {}
+    if isinstance(created, dict) and created.get("block_height"):
+        meta["created_block_height"] = str(created["block_height"])
+    if admin:
+        same = " (same as creator)" if admin == creator else ""
+        findings.append(finding(
+            "injective-admin",
+            "Contract has an admin who can migrate (replace) its code",
+            "high", "high", f"admin: {admin}{same}",
+            "The admin can migrate this contract to any other code_id "
+            "at any time, replacing its logic and taking over state/"
+            "funds. Users trust this key completely, even if today's "
+            "code is clean.",
+            "// Best: admin = multisig/governance with a public timelock "
+            "process. Strongest: clear the admin (MsgClearAdmin) so the "
+            "contract can never be migrated."))
+    else:
+        findings.append(finding(
+            "injective-immutable",
+            "No admin set — contract cannot be migrated (immutable code)",
+            "info", "high", f"code_id: {code_id}",
+            "With no admin, nobody can migrate this contract to new "
+            "code; what runs today is what runs forever (bugs included). "
+            "Privileged execute functions inside the code may still "
+            "exist — that needs source to check.",
+            "// No action. Publish source + code checksum so users can "
+            "audit the fixed code."))
+    if info.get("ibc_port_id"):
+        meta["ibc_port_id"] = info["ibc_port_id"]
+        findings.append(finding(
+            "injective-ibc-port", "Contract has an IBC port",
+            "info", "high", f"ibc_port_id: {info['ibc_port_id']}",
+            "This contract speaks IBC; cross-chain message handling is "
+            "extra attack surface (channel/counterparty validation).",
+            "// Verify channel allowlists and packet timeout/ack "
+            "handling in source."))
+    # Code metadata (checksum + instantiate permission); best effort.
+    if code_id:
+        try:
+            cstatus, cdata = _injective_get(
+                f"/cosmwasm/wasm/v1/code-info/{code_id}")
+        except Exception:
+            cstatus, cdata = None, None
+        if cstatus == 200 and isinstance(cdata, dict):
+            if cdata.get("checksum"):
+                meta["code_checksum"] = str(cdata["checksum"])
+            if cdata.get("creator"):
+                meta["code_creator"] = cdata["creator"]
+            perm = (cdata.get("instantiate_permission") or {}).get("permission")
+            if perm:
+                meta["instantiate_permission"] = perm
+            if perm == "Everybody":
+                findings.append(finding(
+                    "injective-instantiate-everybody",
+                    "Anyone can instantiate new contracts from this code",
+                    "info", "high", f"code_id {code_id}: Everybody",
+                    "Normal for CosmWasm, but lookalike contracts with "
+                    "the same code/label can be deployed by anyone — "
+                    "users must verify the exact contract address, not "
+                    "just the label.",
+                    "// Publish the canonical contract address + code "
+                    "checksum; wallets should pin the address."))
+    # Migration history; best effort.
+    try:
+        hstatus, hdata = _injective_get(
+            f"/cosmwasm/wasm/v1/contract/{address}/history")
+    except Exception:
+        hstatus, hdata = None, None
+    if hstatus == 200 and isinstance(hdata, dict):
+        entries = hdata.get("entries") or []
+        migrations = sum(1 for e in entries if isinstance(e, dict) and
+                         "MIGRATE" in str(e.get("operation") or ""))
+        meta["history_entries"] = len(entries)
+        meta["migrations"] = migrations
+        if migrations:
+            findings.append(finding(
+                "injective-migrated",
+                f"Contract code has been migrated {migrations} time(s)",
+                "medium", "high",
+                f"{migrations} migration(s) in contract history",
+                "The logic users originally trusted has already been "
+                "replaced at least once by the admin; past audits may "
+                "not cover the current code_id.",
+                "// Check each migration's code_id/checksum and whether "
+                "the current code was audited after the last migration."))
+    # CW20 detection via read-only smart queries; best effort.
+    token_info = _injective_smart_query(address, {"token_info": {}})
+    if token_info:
+        meta["cw20"] = {k: token_info.get(k) for k in
+                        ("name", "symbol", "decimals", "total_supply")
+                        if token_info.get(k) is not None}
+        minter_info = _injective_smart_query(address, {"minter": {}})
+        if minter_info and minter_info.get("minter"):
+            cap = minter_info.get("cap")
+            uncapped = cap is None
+            findings.append(finding(
+                "injective-cw20-minter",
+                "CW20 token has a minter" +
+                (" with NO supply cap" if uncapped else " (capped)"),
+                "high" if uncapped else "medium", "high",
+                f"minter: {minter_info['minter']}, cap: {cap}",
+                "The minter can create new tokens" +
+                (" without any on-chain supply limit, diluting holders "
+                 "at will." if uncapped else
+                 " up to the cap, diluting holders within that limit."),
+                "// Prefer no minter or a hard cap; if minting is "
+                "required, gate it behind multisig/governance and "
+                "publish the mint policy."))
+    findings.append(finding(
+        "source-unavailable",
+        "Rust source not available from contract address alone",
+        "medium", "high",
+        f"code_id {code_id}" +
+        (f", checksum {str(meta.get('code_checksum'))[:16]}…"
+         if meta.get("code_checksum") else ""),
+        "Only the compiled Wasm (by checksum) is on-chain; logic bugs "
+        "and info.sender gating cannot be checked from metadata alone.",
+        "// Publish the CosmWasm Rust source + code checksum so users "
+        "can verify the deployed Wasm, and paste the source into this "
+        "scanner for code checks."))
+    return summarize("injective", findings, meta)
+
+
+def scan_cosmwasm_source(src):
+    """CosmWasm (cosmwasm_std Rust) source checks (paste mode)."""
+    f = []
+    _todo = todo_finding(src, "CosmWasm contract")
+    src = strip_rust_test_modules(strip_comments(src))
+    ls = lines_of(src)
+    # Privileged execute handlers must check info.sender. CosmWasm has
+    # no implicit caller authentication beyond MessageInfo.sender.
+    priv_rx = re.compile(
+        r"(?:pub\s+)?fn\s+(execute_\w*(?:mint|admin|config|withdraw|"
+        r"pause|owner|update|set_\w+|sweep|rescue)\w*|mint|update_config|"
+        r"withdraw|set_\w+|pause|unpause|sweep|rescue)\s*\(")
+    for i, ln in find_lines(src, priv_rx.pattern):
+        window = "\n".join(ls[i - 1:i + 15])
+        if "info.sender" not in window and "sender" not in ln:
+            f.append(finding(
+                "cosmwasm-missing-sender-check",
+                "Privileged CosmWasm handler without info.sender check nearby",
+                "high", "medium", ln,
+                "CosmWasm execute handlers are callable by anyone; "
+                "without comparing info.sender to a stored admin/owner, "
+                "any account can run this privileged action.",
+                "pub fn execute_update_config(deps: DepsMut, info: MessageInfo, ...) "
+                "-> Result<Response, ContractError> {\n"
+                "    let cfg = CONFIG.load(deps.storage)?;\n"
+                "    if info.sender != cfg.admin {\n"
+                "        return Err(ContractError::Unauthorized);\n"
+                "    }\n    ...\n}", i))
+            break
+    if re.search(r"(?:pub\s+)?fn\s+migrate\s*\(", src):
+        i, ln = find_lines(src, r"(?:pub\s+)?fn\s+migrate\s*\(")[0]
+        f.append(finding(
+            "cosmwasm-migrate-entry",
+            "migrate entry point present (admin-gated by the chain)",
+            "info", "high", ln,
+            "Only the contract admin recorded on-chain can trigger "
+            "migration, and only if an admin is set; with no admin this "
+            "code is unreachable. Migration logic itself must still "
+            "handle state-version upgrades safely.",
+            "// Guard state version in migrate (cw2 get/set_contract_version) "
+            "and test migration from every live version.", i))
+    unwraps = find_lines(src, r"\.unwrap\(\)|\.expect\(")
+    if unwraps:
+        i, ln = unwraps[0]
+        f.append(finding(
+            "unwrap-in-program",
+            f"unwrap()/expect() in contract code ({len(unwraps)} occurrence(s))",
+            "medium", "high", ln,
+            "A panic traps the execution and can brick messages on "
+            "edge-case input or missing storage entries.",
+            "// Propagate errors with `?` and typed ContractError instead.",
+            i))
+    for i, ln in find_lines(src, r"\b(\w+)\s*(\+=|-=|\*=)\s*[\w\.\(\)]+;"):
+        if "checked_" not in ln and "saturating_" not in ln:
+            money = bool(re.search(
+                r"amount|balance|total|supply|fee|price|value|stake|reward",
+                ln, re.I))
+            f.append(finding(
+                "unchecked-arithmetic",
+                "Unchecked arithmetic (overflow wraps in release builds)",
+                "high" if money else "medium", "medium", ln,
+                "Release Wasm builds wrap on overflow unless overflow "
+                "checks are enabled; Uint128/Uint256 checked_* methods "
+                "exist for exactly this.",
+                "balance = balance.checked_add(amount)?;  // Uint128", i))
+            break
+    if _todo:
+        f.append(_todo)
+    return summarize("cosmwasm_source", f,
+                     {"lines": len(ls), "cosmwasm": True})
+
+
 # ------------------------------------------------------------------- server
-_ADDRESS_KINDS = {"evm", "solana", "near", "sui", "zcash", "stellar"}
+_ADDRESS_KINDS = {"evm", "solana", "near", "sui", "zcash", "stellar",
+                  "injective"}
 _SOURCE_KINDS = {"solidity", "rust", "near_source", "move", "zcash_source"}
 _scan_cache = {}
 _scan_cache_lock = threading.Lock()
@@ -2587,6 +2978,8 @@ def _handle_scan_uncached(payload, kind):
         return scan_zcash_source(payload.get("source") or "")
     if kind == "stellar":
         return scan_stellar_address((payload.get("address") or "").strip())
+    if kind == "injective":
+        return scan_injective_address((payload.get("address") or "").strip())
     raise ValueError("Unknown scan kind.")
 
 

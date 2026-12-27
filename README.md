@@ -12,12 +12,15 @@ python3 -m unittest discover -s tests -v
 
 ## Modes
 1. **EVM address** (Ethereum, Base, Arbitrum, Optimism, Polygon,
-   Ink, X Layer): verified source from Sourcify, then Blockscout (both keyless;
+   Ink, X Layer, Injective EVM): verified source from Sourcify, then Blockscout (both keyless;
    Ink — Kraken's OP-Stack L2, $INK, chainId 57073, public RPC
    `rpc-gel.inkonchain.com` — has Sourcify support, but its Blockscout
    explorer API answers 403 to keyless clients, so source comes from
    Sourcify or bytecode fallback; X Layer chainId 196 has Sourcify +
-   OKLink explorer, no Blockscout, and accepts the `XKO…` address form);
+   OKLink explorer, no Blockscout, and accepts the `XKO…` address form;
+   Injective EVM chainId 1776 — Sourcify does not list it, but
+   Injective's Blockscout serves verified source and the public RPC
+   `sentry.evm-rpc.injective.network` answers, both verified live);
    fallback bytecode-only checks via public RPC, labeled unverified.
 2. **Solana address**: executable/loader check + upgrade authority parsing
    via public mainnet RPC. Rust source is usually not on-chain, so this is
@@ -47,17 +50,29 @@ python3 -m unittest discover -s tests -v
    this is authority/metadata risk only. Account addresses (`G…`) are
    rejected with guidance; **never paste a secret key (`S…`)** — the
    scanner rejects it.
-7. **Paste Solidity** / **Paste Rust** (Anchor, near-sdk, Soroban or
-   Zcash, auto-detected) / **Paste Move** (Sui) source for pattern checks.
+7. **Injective address (INJ/CosmWasm)** (contract `inj1…`): admin who
+   can migrate/replace the code (or immutable when no admin),
+   code_id/checksum, instantiate permission, migration history, IBC
+   port, and CW20 token/minter detection via read-only smart queries —
+   via public mainnet LCD (`lcd.injective.network`, keyless). Injective
+   contract addresses are 20 bytes, the same shape as account
+   addresses, so an account address honestly returns not-found. Rust
+   source is not on-chain. **Never paste a seed phrase/private key** —
+   the scanner rejects key material. (Injective EVM `0x…` contracts:
+   use EVM mode, chain Injective EVM.)
+8. **Paste Solidity** / **Paste Rust** (Anchor, near-sdk, Soroban,
+   CosmWasm or Zcash, auto-detected) / **Paste Move** (Sui) source for
+   pattern checks.
 
 ## MCP (Claude, Codex, Grok, ...)
 `mcp_server.py` is an MCP server (stdlib only, JSON-RPC 2.0) with tools
 `scan_evm_contract(address, chain)`, `scan_solana_program(address)`,
 `scan_solidity_source(source)`, `scan_rust_source(source)` (Anchor,
-near-sdk, Soroban or Zcash), `scan_near_contract(address)`, `scan_sui_package(address)`,
+near-sdk, Soroban, CosmWasm or Zcash), `scan_near_contract(address)`, `scan_sui_package(address)`,
 `scan_move_source(source)`, `scan_zcash_address(address)`,
-`scan_stellar_contract(address)`.
-`scan_evm_contract` chains include `ink` and `xlayer`. It works over
+`scan_stellar_contract(address)`, `scan_injective_contract(address)`.
+`scan_evm_contract` chains include `ink`, `xlayer` and `injective`
+(Injective EVM). It works over
 stdio locally, and remotely over Streamable HTTP at `POST /mcp` on the web
 app (https://habitscanner.onrender.com/mcp once deployed).
 
@@ -134,6 +149,13 @@ explain the fixes."* Verified handshake: `initialize`
   external-reference executable (code unverified), upgrade/mint/
   set_admin/pause/clawback/burn/sweep exports, missing contractspecv0
   metadata, source unavailable from contract id.
+- Rust/CosmWasm: privileged execute handlers without info.sender check,
+  migrate entry point (chain admin-gated), unchecked arithmetic,
+  unwrap/expect; misalignment: TODOs.
+- Injective address: admin can migrate/replace code (or immutable, no
+  admin), migration history, CW20 minter (uncapped = high), IBC port,
+  anybody-can-instantiate lookalike note, source unavailable from
+  contract address.
 - Move/Sui: unguarded mint/admin functions without capability, public entry
   transfers, shared capability, copyable assets, unchecked coin split,
   sender-based auth, weak epoch/clock randomness, public init, &mut state
@@ -165,7 +187,10 @@ UpgradeCap. EVM contracts without verified source only get shallow bytecode
 checks. Stellar contract ids reveal executable type, Wasm exports and
 metadata, not Rust source or whether exported functions actually check
 require_auth; archived instance/code entries cannot be scanned until
-restored. Zcash shielded (zs/u1) balances and history are encrypted and
+restored. Injective contract addresses reveal admin/code metadata and
+CW20 minter, not Rust source or whether execute handlers check
+info.sender; account and contract addresses share the inj1… shape, so
+only the LCD lookup distinguishes them. Zcash shielded (zs/u1) balances and history are encrypted and
 cannot be inspected from an address; transparent-address checks are
 hygiene only, since Zcash has no general smart contracts.
 

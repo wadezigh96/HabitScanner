@@ -2,7 +2,7 @@
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>HabitScanner — Contract Bug Scanner</title>
-<meta name="description" content="Paste a contract address (Solidity/EVM, Rust/Solana, NEAR, Sui/Move, Zcash, Stellar/Soroban) and get bugs, misaligned code, and a fix for each finding. Early stage, pattern scanner, not an audit.">
+<meta name="description" content="Paste a contract address (Solidity/EVM, Rust/Solana, NEAR, Sui/Move, Zcash, Stellar/Soroban, Injective/CosmWasm) and get bugs, misaligned code, and a fix for each finding. Early stage, pattern scanner, not an audit.">
 <style>
 :root{--bg:#0b1220;--card:#131c2e;--line:#24314d;--tx:#e8eefc;--mut:#93a4c4;--acc:#38bdf8}
 *{box-sizing:border-box}body{margin:0;font-family:system-ui,sans-serif;background:var(--bg);color:var(--tx)}
@@ -32,17 +32,18 @@ pre{background:#0a0f1c;border:1px solid var(--line);border-radius:10px;padding:1
 .err{color:#fca5a5}.meta{color:var(--mut);font-size:13px;word-break:break-all}
 </style></head><body><div class="wrap">
 <h1>🛡️ HabitScanner</h1>
-<p class="sub">Paste a contract address — Solidity/EVM (incl. X Layer), Rust/Solana, NEAR, Sui/Move, Zcash, Stellar/Soroban — get bugs, misaligned code, and a fix for each finding.</p>
+<p class="sub">Paste a contract address — Solidity/EVM (incl. X Layer, Injective EVM), Rust/Solana, NEAR, Sui/Move, Zcash, Stellar/Soroban, Injective/CosmWasm — get bugs, misaligned code, and a fix for each finding.</p>
 <div class="tabs">
  <button data-k="evm" class="on">EVM address<br><small>Solidity chains</small></button>
  <button data-k="solana">Solana address<br><small>Rust programs</small></button>
  <button data-k="near">NEAR address<br><small>account id</small></button>
  <button data-k="sui">Sui address<br><small>package / object</small></button>
  <button data-k="solidity">Paste Solidity</button>
- <button data-k="rust">Paste Rust<br><small>Anchor / near-sdk / Soroban / Zcash</small></button>
+ <button data-k="rust">Paste Rust<br><small>Anchor / near-sdk / Soroban / CosmWasm / Zcash</small></button>
  <button data-k="zcash">Zcash address<br><small>t1/t3 · zs/u1 shielded</small></button>
  <button data-k="move">Paste Move<br><small>Sui</small></button>
  <button data-k="stellar">Stellar address (XLM/Soroban)<br><small>contract id C…</small></button>
+ <button data-k="injective">Injective address (INJ/CosmWasm)<br><small>contract inj1…</small></button>
 </div>
 <div id="addrBox">
  <select id="chain">
@@ -50,6 +51,7 @@ pre{background:#0a0f1c;border:1px solid var(--line);border-radius:10px;padding:1
   <option value="arbitrum">Arbitrum</option><option value="optimism">Optimism</option>
   <option value="polygon">Polygon</option><option value="ink">Ink ($INK)</option>
   <option value="xlayer">X Layer</option>
+  <option value="injective">Injective EVM</option>
  </select>
  <input id="address" placeholder="0x… contract address" autocomplete="off" spellcheck="false">
 </div>
@@ -73,9 +75,10 @@ document.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>{
    :(kind==='sui')?'Sui package / object id, 0x…'
    :(kind==='zcash')?'Zcash address t1/t3/tex1/zs/u1 — never paste a key'
    :(kind==='stellar')?'Soroban contract id C… — never paste an S… secret key'
+   :(kind==='injective')?'Injective CosmWasm contract inj1… — never paste a seed/private key'
    :'0x… contract address';
  $('source').placeholder=(kind==='move')?'Paste Sui Move source here…'
-   :(kind==='rust')?'Paste Rust source (Anchor, near-sdk or Soroban) here…'
+   :(kind==='rust')?'Paste Rust source (Anchor, near-sdk, Soroban or CosmWasm) here…'
    :'Paste Solidity source here…';
 });
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));

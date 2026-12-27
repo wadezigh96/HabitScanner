@@ -120,7 +120,7 @@ TOOLS = [
         "title": "Scan Rust/Anchor source code",
         "description": (
             "Scan pasted Rust source — Anchor/Solana, near-sdk/NEAR, "
-            "soroban-sdk/Stellar or Rust/Zcash (auto-detected) — for bug patterns (missing "
+            "soroban-sdk/Stellar, cosmwasm/Injective or Rust/Zcash (auto-detected) — for bug patterns (missing "
             "signer/owner checks, UncheckedAccount, PDA bump issues, unchecked "
             "arithmetic, unwrap, unsafe, unchecked CPI, ...) and misaligned "
             "code (TODO/unimplemented, missing declare_id). Each finding: "
@@ -307,6 +307,40 @@ TOOLS = [
             "required": ["kind", "score", "grade", "counts", "findings"]},
         "annotations": {"readOnlyHint": True, "openWorldHint": True},
     },
+    {
+        "name": "scan_injective_contract",
+        "title": "Scan Injective/CosmWasm contract by address",
+        "description": (
+            "Check a CosmWasm contract by inj1... address on Injective "
+            "mainnet via public LCD: admin (can migrate/replace code) or "
+            "immutable (no admin), code_id/checksum, instantiate "
+            "permission, migration history, IBC port, and CW20 "
+            "token_info/minter via read-only smart queries. Rust source "
+            "is not on-chain — use scan_rust_source with cosmwasm source "
+            "for code checks. Injective EVM contracts (0x...) go through "
+            "scan_evm_contract with chain 'injective'. NEVER pass a seed "
+            "phrase or private key. Pattern scanner, not an audit."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "address": {"type": "string",
+                            "description": "Injective CosmWasm contract address, inj1... Never a seed/private key."},
+            },
+            "required": ["address"],
+            "additionalProperties": False,
+        },
+        "outputSchema": {"type": "object", "properties": {
+            "kind": {"type": "string"},
+            "score": {"type": ["integer", "null"]},
+            "grade": {"type": "string"},
+            "counts": {"type": "object"},
+            "findings": {"type": "array", "items": {"type": "object"}},
+            "meta": {"type": "object"},
+            "disclaimer": {"type": "string"}},
+            "required": ["kind", "score", "grade", "counts", "findings"]},
+        "annotations": {"readOnlyHint": True, "openWorldHint": True},
+    },
 ]
 
 
@@ -326,6 +360,7 @@ _TOOL_ARGS = {
     "scan_solana_program": {"address"}, "scan_near_contract": {"address"},
     "scan_sui_package": {"address"}, "scan_zcash_address": {"address"},
     "scan_stellar_contract": {"address"},
+    "scan_injective_contract": {"address"},
     "scan_solidity_source": {"source"}, "scan_rust_source": {"source"},
     "scan_move_source": {"source"},
 }
@@ -362,6 +397,8 @@ def call_tool(name, args):
         return scanner.scan_zcash_address(_require_str(args, "address").strip())
     if name == "scan_stellar_contract":
         return scanner.scan_stellar_address(_require_str(args, "address").strip())
+    if name == "scan_injective_contract":
+        return scanner.scan_injective_address(_require_str(args, "address").strip())
     raise KeyError(name)
 
 
