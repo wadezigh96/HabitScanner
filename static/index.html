@@ -10,50 +10,224 @@
 <meta property="og:url" content="https://habitscanner.onrender.com/">
 <meta name="twitter:card" content="summary">
 <meta name="twitter:title" content="HabitScanner — Contract Bug Scanner">
+<meta name="theme-color" content="#193652">
 <meta name="twitter:description" content="Paste a contract address, get bugs + a fix for each finding. Pattern scanner, not an audit.">
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E🛡️%3C/text%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 128 128'%3E%3Crect width='128' height='128' rx='18' fill='%23193652'/%3E%3Cpath d='M64 16 L98 30 V60 C98 84 84 99 64 110 C44 99 30 84 30 60 V30 Z' fill='none' stroke='%23fafcfe' stroke-width='8'/%3E%3Cline x1='40' y1='54' x2='88' y2='54' stroke='%23e0657f' stroke-width='8'/%3E%3Cline x1='48' y1='72' x2='80' y2='72' stroke='%23c6e2ff' stroke-width='8'/%3E%3C/svg%3E">
 <style>
-:root{--bg:#0b1220;--card:#131c2e;--line:#24314d;--tx:#e8eefc;--mut:#93a4c4;--acc:#38bdf8}
-*{box-sizing:border-box}body{margin:0;font-family:system-ui,sans-serif;background:var(--bg);color:var(--tx)}
-.wrap{max-width:760px;margin:0 auto;padding:16px}
-h1{font-size:24px;margin:8px 0 4px}.sub{color:var(--mut);font-size:14px;margin-bottom:12px}
-.group{color:var(--mut);font-size:12px;text-transform:uppercase;letter-spacing:.08em;margin:10px 0 6px}
-.tabs{display:flex;gap:8px;overflow-x:auto;padding-bottom:6px;-webkit-overflow-scrolling:touch}
-.tabs button{flex:0 0 auto;white-space:nowrap}
-button{font:inherit;border:1px solid var(--line);background:var(--card);color:var(--tx);
- border-radius:12px;padding:10px 14px;min-height:44px;cursor:pointer}
-button.on{border-color:var(--acc);color:var(--acc)}
-button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible,a:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
-input,select,textarea{width:100%;font:inherit;background:var(--card);color:var(--tx);
- border:1px solid var(--line);border-radius:12px;padding:12px;margin-bottom:10px}
-textarea{min-height:180px;font-family:ui-monospace,monospace;font-size:13px}
-#scan{background:var(--acc);color:#04263a;font-weight:700;border:0;width:100%}
-#scan:disabled{opacity:.6}
-.row{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px}
-.row button{min-height:38px;padding:6px 12px;font-size:13px}
-.score{display:flex;gap:14px;align-items:center;background:var(--card);border:1px solid var(--line);
- border-radius:16px;padding:16px;margin:16px 0}
-.big{font-size:44px;font-weight:800}.grade{font-size:20px;color:var(--acc)}
-.f{background:var(--card);border:1px solid var(--line);border-left:6px solid var(--mut);
- border-radius:12px;padding:14px;margin-bottom:10px}
-.f.critical{border-left-color:#ef4444}.f.high{border-left-color:#f97316}
-.f.medium{border-left-color:#eab308}.f.low{border-left-color:#38bdf8}.f.info{border-left-color:#64748b}
-.tag{display:inline-block;font-size:11px;font-weight:700;text-transform:uppercase;
- border:1px solid var(--line);border-radius:99px;padding:2px 8px;margin-right:6px}
-pre{background:#0a0f1c;border:1px solid var(--line);border-radius:10px;padding:10px;
- overflow:auto;font-size:12px;white-space:pre-wrap}
-.ev{color:var(--mut);font-family:ui-monospace,monospace;font-size:12px;word-break:break-all}
-.disc{color:var(--mut);font-size:13px;border:1px dashed var(--line);border-radius:12px;padding:12px;margin-top:16px}
-.err{color:#fca5a5}.meta{color:var(--mut);font-size:13px;word-break:break-all}
-a{color:var(--acc)}
+/* Contract Inspector (Astra-led redesign): ink-blue instrument panel
+   on a pale blue work surface. Tool first, no hero, no gradients,
+   no pill chips, no floating SaaS cards. Maroon = critical only. */
+:root{
+ --bg:#e8eff6;--surface:#fafcfe;--panel:#193652;--panel-2:#10283e;
+ --ink:#10283e;--body:#2c4257;--muted:#506579;--line:#bbcbd9;
+ --line-2:#a9bed2;--accent:#185db5;--action:#c6e2ff;--action-hi:#aed5ff;
+ --maroon:#811d39;--sev-critical:#811d39;--sev-high:#a44013;
+ --sev-medium:#805900;--sev-low:#265f91;--sev-info:#526779;
+ --clear:#216748;
+ --sans:system-ui,-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;
+ --mono:ui-monospace,'SF Mono',SFMono-Regular,Menlo,Consolas,monospace}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--bg);color:var(--body);font-family:var(--sans);
+ font-size:17px;line-height:1.55;-webkit-font-smoothing:antialiased}
+body::before{content:"";position:fixed;top:0;left:0;height:3px;width:0;z-index:60;
+ background:var(--accent)}
+body.scanning::before{width:100%;animation:scanbar 1.4s ease-in-out infinite alternate}
+@keyframes scanbar{from{transform:scaleX(.2);transform-origin:left}
+ to{transform:scaleX(1);transform-origin:left}}
+a{color:var(--accent);text-underline-offset:3px}
+:focus-visible{outline:3px solid rgba(24,93,181,.5);outline-offset:2px}
+.topbar{background:var(--panel);color:#fff}
+.topbar-in{max-width:1200px;margin:0 auto;padding:0 20px;min-height:58px;
+ display:flex;align-items:center;gap:10px}
+.topbar .brand{font-size:18px;font-weight:700;letter-spacing:-.01em;color:#fff}
+.topbar .tag{font-size:14px;color:var(--action)}
+.topbar .sp{flex:1}
+.topbar a{color:var(--action);font-size:14.5px;font-weight:600;text-decoration:none;
+ padding:10px 6px;min-height:44px;display:inline-flex;align-items:center}
+.topbar a:hover{color:#fff;text-decoration:underline}
+.wrap{max-width:1200px;margin:0 auto;padding:26px 20px 40px}
+.intro{display:flex;align-items:flex-end;gap:24px;flex-wrap:wrap;margin-bottom:20px}
+h1{margin:0;color:var(--ink);font-size:32px;font-weight:700;letter-spacing:-.02em;line-height:1.15}
+.intro p{margin:6px 0 0;font-size:16.5px;color:var(--body)}
+.intro .cov{margin-left:auto;font-family:var(--mono);font-size:13.5px;color:var(--muted);
+ text-align:right;line-height:1.7}
+.grid{display:grid;gap:24px;align-items:start}
+@media(min-width:980px){
+ .grid{grid-template-columns:380px 1fr;gap:32px}
+ .scanner{position:sticky;top:20px}
+ h1{font-size:38px}}
+.scanner{background:var(--panel);border-radius:12px;padding:20px;color:#fff}
+.mode{display:grid;grid-template-columns:1fr 1fr;gap:4px;background:var(--panel-2);
+ border-radius:8px;padding:4px;margin-bottom:18px}
+.mode button{background:transparent;border:0;border-radius:6px;color:var(--action);
+ font:inherit;font-size:15px;font-weight:600;min-height:46px;padding:10px 8px;cursor:pointer}
+.mode button.on{background:var(--surface);color:var(--panel);font-weight:700}
+.group{font-size:14px;font-weight:700;color:#fff;margin:0 0 10px}
+.tabs{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin-bottom:18px}
+@media(min-width:980px){.tabs{grid-template-columns:repeat(2,1fr)}}
+.tabs button{background:rgba(250,252,254,.08);border:1px solid rgba(198,226,255,.35);
+ border-radius:6px;color:#eaf2fb;font:inherit;font-size:14.5px;font-weight:600;
+ min-height:46px;padding:9px 6px;cursor:pointer;line-height:1.25}
+.tabs button:hover{border-color:var(--action)}
+.tabs button.on{background:var(--action);border-color:var(--action);
+ color:var(--panel);font-weight:700}
+label.meta{display:block;font-size:14px;font-weight:700;color:#fff;margin:0 0 6px}
+input,select,textarea{width:100%;font:inherit;color:var(--ink);
+ background:var(--surface);border:1px solid var(--line-2);border-radius:8px;
+ padding:12px 14px;margin:0 0 16px;min-height:50px}
+input,textarea{font-family:var(--mono);font-size:15.5px}
+select{font-size:16px}
+input::placeholder,textarea::placeholder{color:#5f7488}
+input:focus,select:focus,textarea:focus{outline:none;border-color:var(--accent);
+ box-shadow:0 0 0 3px rgba(24,93,181,.35)}
+textarea{min-height:190px;font-size:14.5px;line-height:1.65}
+#scan{display:flex;justify-content:space-between;align-items:center;width:100%;
+ background:var(--action);color:var(--panel);border:0;border-radius:8px;
+ font:inherit;font-size:16.5px;font-weight:700;padding:15px 20px;min-height:54px;
+ cursor:pointer;transition:background .15s}
+#scan::after{content:"\2192";font-size:20px}
+#scan:hover{background:var(--action-hi)}
+#scan:disabled{opacity:.5;cursor:wait}
+.util{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
+.util button{background:none;border:0;color:var(--action);font:inherit;
+ font-size:14.5px;font-weight:600;min-height:44px;padding:9px 10px;cursor:pointer;
+ text-decoration:underline;text-underline-offset:3px}
+.util button:hover{color:#fff}
+.trust{margin:14px 0 0;padding-top:14px;border-top:1px solid rgba(198,226,255,.3);
+ font-size:14px;line-height:1.6;color:#d7e6f5}
+.trust b{color:#fff}
+.report-col{min-width:0}
+.empty{background:var(--surface);border:1px solid var(--line);border-radius:12px;
+ padding:44px 28px;text-align:center}
+.empty .mark{width:44px;height:44px;margin:0 auto 14px;border:2px solid var(--panel);
+ border-radius:8px;display:flex;align-items:center;justify-content:center;
+ font-family:var(--mono);font-weight:700;color:var(--panel);font-size:18px}
+.empty h2{margin:0 0 8px;color:var(--ink);font-size:22px}
+.empty p{margin:0 auto;max-width:44ch;font-size:16px}
+.empty .what{margin:22px auto 0;max-width:520px;text-align:left;
+ border-top:1px solid var(--line);padding-top:16px;font-size:15px}
+.empty .what li{margin:6px 0}
+.verdict{position:relative;background:var(--panel);color:#fff;border-radius:12px;
+ padding:24px}
+.verdict .reg{position:absolute;top:14px;left:14px;width:16px;height:16px;
+ border-top:2px solid var(--action);border-left:2px solid var(--action)}
+.verdict .rid{font-family:var(--mono);font-size:13px;color:var(--action);
+ margin-left:24px}
+.verdict-grid{display:grid;gap:14px;margin-top:12px}
+@media(min-width:700px){.verdict-grid{grid-template-columns:auto 1fr;column-gap:40px;align-items:center}}
+.score-label{font-size:14px;font-weight:700;letter-spacing:.05em;text-transform:uppercase;
+ color:var(--action)}
+.num{font-size:64px;font-weight:700;line-height:1;letter-spacing:-.03em;
+ font-variant-numeric:tabular-nums}
+.risk{display:inline-block;margin-top:8px;font-size:14px;font-weight:800;letter-spacing:.06em;color:var(--panel);background:var(--action);border-radius:4px;padding:4px 10px}
+.num small{font-size:19px;font-weight:500;color:var(--action)}
+.verdict h2{margin:0 0 6px;font-size:21px;line-height:1.3}
+.verdict .vsub{margin:0;font-size:15.5px;color:#d7e6f5;max-width:58ch}
+.verdict .meta{font-family:var(--mono);font-size:13.5px;line-height:1.7;
+ color:var(--action);margin-top:12px;word-break:break-word}
+.dist{margin-top:20px}
+.distbar{display:flex;gap:2px;height:10px;border-radius:3px;overflow:hidden;background:rgba(250,252,254,.15)}
+.distbar i{display:block;height:100%}
+.distlabels{display:flex;gap:16px;flex-wrap:wrap;margin-top:9px;font-size:14px;color:#eaf2fb}
+.distlabels b{font-variant-numeric:tabular-nums}
+#filters{display:flex;gap:4px;flex-wrap:wrap;align-items:center;margin:18px 0 4px}
+#filters .meta{font-size:14.5px;font-weight:700;color:var(--ink);margin-right:6px}
+#filters button{background:none;border:0;border-bottom:3px solid transparent;
+ color:var(--muted);font:inherit;font-size:14.5px;font-weight:600;
+ min-height:44px;padding:9px 8px;cursor:pointer}
+#filters button:hover{color:var(--ink)}
+#filters button.on{color:var(--ink);font-weight:700;border-bottom-color:var(--accent)}
+.findings{display:grid;gap:14px;margin-top:14px}
+.f{background:var(--surface);border:1px solid #c5d5e4;border-radius:10px;
+ padding:20px;display:grid;gap:11px}
+.f.critical{border-color:#d9a7b4;background:#fdf7f8}
+.fhead{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+.badge{font-size:12.5px;font-weight:800;letter-spacing:.05em;text-transform:uppercase;
+ padding:4px 9px;border-radius:4px;color:#fff}
+.f.critical .badge{background:var(--sev-critical)}
+.f.high .badge{background:var(--sev-high)}
+.f.medium .badge{background:var(--sev-medium)}
+.f.low .badge{background:var(--sev-low)}
+.f.info .badge{background:var(--sev-info)}
+.fid{font-family:var(--mono);font-size:13px;color:var(--muted)}
+.fsub{font-size:14px;color:var(--muted);font-weight:600}
+.f h3{margin:0;color:var(--ink);font-size:21px;font-weight:700;line-height:1.35}
+.f p{margin:0;font-size:17px;line-height:1.55;max-width:72ch}
+.evwrap{} .ev{border:1px solid var(--line);border-radius:6px}
+.evhead{color:var(--ink);font-size:13.5px;font-weight:800;
+ letter-spacing:.05em;text-transform:uppercase;padding:0 0 6px}
+.ev{font-family:var(--mono);font-size:14px;line-height:1.6;background:var(--bg);
+ color:var(--ink);padding:11px 14px;overflow-wrap:anywhere;margin:0;max-width:none}
+.f.critical .ev{border-left:3px solid var(--maroon)}
+.fixhead{display:flex;align-items:center;justify-content:space-between;gap:12px;
+ border-bottom:2px solid var(--panel);padding-bottom:6px;margin-top:4px}
+.fixhead span{font-size:13.5px;font-weight:800;letter-spacing:.05em;
+ text-transform:uppercase;color:var(--ink)}
+.copyfix{background:var(--surface);border:1px solid var(--line-2);border-radius:6px;
+ color:var(--panel);font:inherit;font-size:13.5px;font-weight:700;
+ min-height:44px;padding:8px 14px;cursor:pointer}
+.copyfix:hover{border-color:var(--panel)}
+pre{margin:0;background:#fff;border:1px solid var(--line);border-radius:6px;
+ padding:12px 14px;overflow:auto;font-family:var(--mono);font-size:14px;
+ line-height:1.65;white-space:pre-wrap;color:var(--ink)}
+.err{color:var(--maroon);font-weight:600;font-size:16px;line-height:1.6;
+ background:var(--surface);border:1px solid #d9a7b4;border-radius:10px;padding:18px}
 .spin{display:inline-block;width:14px;height:14px;border:2px solid var(--line);
- border-top-color:var(--acc);border-radius:50%;animation:sp 1s linear infinite;vertical-align:-2px}
+ border-top-color:var(--panel);border-radius:50%;animation:sp .8s linear infinite;
+ vertical-align:-2px}
 @keyframes sp{to{transform:rotate(360deg)}}
-</style></head><body><div class="wrap">
-<h1>🛡️ HabitScanner</h1>
-<p class="sub">Paste a contract address — EVM, Solana, NEAR, Sui, Zcash, Stellar, Injective, TON, Aptos, Tron — get bugs, misaligned code, and a fix for each finding.
-<a href="https://github.com/wadezigh96/HabitScanner">GitHub</a> · <a href="https://github.com/wadezigh96/HabitScanner#mcp-claude-codex-grok-">MCP for AI agents</a></p>
-<div class="group">Address</div>
+.scan-note{font-size:16px;color:var(--body);background:var(--surface);
+ border:1px solid var(--line);border-radius:10px;padding:18px}
+.notes{margin-top:36px;border-top:2px solid var(--panel);padding-top:20px}
+.notes h2{margin:0 0 14px;color:var(--ink);font-size:21px}
+.notes-grid{display:grid;gap:20px}
+@media(min-width:900px){.notes-grid{grid-template-columns:1fr 1fr 1fr}}
+.disc{margin:0;font-size:15px;line-height:1.65;word-break:break-word}
+.disc b{color:var(--ink)}
+.disc .nh{display:block;font-size:14px;font-weight:800;color:var(--ink);margin-bottom:8px}
+.disc code{display:block;font-family:var(--mono);color:var(--accent);font-size:13.5px;
+ line-height:1.6;word-break:break-all;margin:6px 0}
+.disc button{background:var(--surface);border:1px solid var(--line-2);border-radius:6px;
+ color:var(--panel);font:inherit;font-size:14px;font-weight:700;min-height:44px;
+ padding:8px 16px;cursor:pointer;margin-bottom:10px}
+footer{margin-top:36px;border-top:2px solid var(--panel);padding-top:16px;
+ display:flex;gap:16px;flex-wrap:wrap;justify-content:space-between;
+ font-size:14px;color:var(--muted)}
+footer .reg{display:inline-block;width:11px;height:11px;margin-right:8px;
+ border-top:2px solid var(--panel);border-left:2px solid var(--panel)}
+@media(max-width:640px){
+ .topbar .tag{display:none}
+ .wrap{padding:20px 16px 36px}
+ .intro .cov{display:none}
+ .verdict{padding:20px 18px}
+ .f{padding:16px}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}
+ html{scroll-behavior:auto}}
+</style>
+</head><body>
+<header class="topbar"><div class="topbar-in">
+<svg width="26" height="26" viewBox="0 0 128 128" role="img" aria-label="HabitScanner shield logo"><path d="M64 10 L104 26 V60 C104 88 86 106 64 118 C42 106 24 88 24 60 V26 Z" fill="none" stroke="#fafcfe" stroke-width="10"/><line x1="36" y1="52" x2="92" y2="52" stroke="#e0657f" stroke-width="10"/><line x1="46" y1="74" x2="82" y2="74" stroke="#c6e2ff" stroke-width="10"/></svg>
+<span class="brand">HabitScanner</span><span class="tag">Contract Inspector</span>
+<span class="sp"></span>
+<a href="https://github.com/wadezigh96/HabitScanner">GitHub</a>
+<a href="https://github.com/wadezigh96/HabitScanner#mcp-claude-codex-grok-">MCP</a>
+<a href="https://github.com/wadezigh96/HabitScanner#command-line-cli">CLI</a>
+</div></header>
+<main class="wrap">
+<div class="intro"><div>
+<h1>Scan a contract</h1>
+<p>Free. No API key. Address or source code — bugs, misaligned code, and a fix for each finding.</p>
+</div><div class="cov">10 networks · 16 scan kinds<br>14 MCP tools · v1.2.0 · keyless</div></div>
+<div class="grid">
+<section class="scanner" id="scanPanel" aria-label="Scanner">
+<div class="mode" role="group" aria-label="Input mode">
+<button type="button" data-mode="address" class="on" aria-pressed="true">Contract address</button>
+<button type="button" data-mode="paste" aria-pressed="false">Paste source</button>
+</div>
+<div id="addrTabs">
+<div class="group">Network</div>
 <div class="tabs" role="tablist" aria-label="Address scanners">
  <button data-k="evm" class="on" aria-pressed="true">EVM</button>
  <button data-k="solana" aria-pressed="false">Solana</button>
@@ -65,16 +239,17 @@ a{color:var(--acc)}
  <button data-k="ton" aria-pressed="false">TON</button>
  <button data-k="aptos" aria-pressed="false">Aptos</button>
  <button data-k="tron" aria-pressed="false">Tron (TRX)</button>
-</div>
-<div class="group">Paste source</div>
+</div></div>
+<div id="pasteTabs" hidden>
+<div class="group">Source language</div>
 <div class="tabs" role="tablist" aria-label="Source scanners">
  <button data-k="solidity" aria-pressed="false">Solidity</button>
  <button data-k="rust" aria-pressed="false">Rust</button>
  <button data-k="move" aria-pressed="false">Move</button>
  <button data-k="ton_source" aria-pressed="false">TON Tact/FunC</button>
-</div>
+</div></div>
 <div id="addrBox">
- <label for="chain" class="meta">Chain (EVM only)</label>
+ <label for="chain" class="meta" id="chainLabel">Chain (EVM only)</label>
  <select id="chain">
   <option value="ethereum">Ethereum</option><option value="base">Base</option>
   <option value="arbitrum">Arbitrum</option><option value="optimism">Optimism</option>
@@ -84,14 +259,18 @@ a{color:var(--acc)}
  </select>
  <label for="address" class="meta">Contract address</label>
  <input id="address" placeholder="0x… contract address" autocomplete="off" spellcheck="false">
- <div class="row"><button id="example" type="button">Try an example</button>
- <button id="copyLink" type="button">Copy result link</button></div>
 </div>
 <label for="source" class="meta" id="sourceLabel" hidden>Source code (sent only for this scan, not stored)</label>
 <textarea id="source" placeholder="Paste source code here…" hidden></textarea>
-<button id="scan">Scan</button>
-<div class="row" id="filters" hidden>
- <span class="meta" style="align-self:center">Show:</span>
+<button id="scan">Scan contract</button>
+<div class="util"><button id="example" type="button">Try an example</button>
+<button id="copyLink" type="button">Copy result link</button></div>
+<p class="trust"><b>Pattern scanner, not an audit.</b> A clean result does not guarantee a contract is safe. Never paste a seed phrase or private key.</p>
+</section>
+<section class="report-col" aria-label="Inspection report">
+<div id="out" aria-live="polite"></div>
+<div id="filters" hidden>
+ <span class="meta">Show</span>
  <button data-sev="all" class="on" type="button">All</button>
  <button data-sev="critical" type="button">Critical</button>
  <button data-sev="high" type="button">High</button>
@@ -99,12 +278,18 @@ a{color:var(--acc)}
  <button data-sev="low" type="button">Low</button>
  <button data-sev="info" type="button">Info</button>
 </div>
-<div id="out" aria-live="polite"></div>
-<p class="disc">⚠️ Pattern scanner only — <b>not an audit</b>. It flags known risky patterns;
-a clean result does <b>not</b> guarantee a contract is safe. Get a professional audit before holding real funds.</p>
-<p class="disc">Privacy: pasted source is sent to this server only to run the scan and is not stored or logged. Addresses are public on-chain data. Never paste a seed phrase or private key anywhere.</p>
-<p class="disc">HabitScanner is still in its early stage. If you would like to support its long-term development, donations are welcome here:<br><code id="donateAddr">0x82061dbe1cd647d046f1a9d0da4afdfc73494f34</code>
-<button id="copyDonate" type="button" style="min-height:36px;padding:6px 12px;margin-left:8px">Copy</button></p><p class="disc"><a aria-label="Send feedback by email" href="mailto:xyzkames@gmail.com?subject=HabitScanner%20feedback" style="display:inline-block;padding:10px 18px;border:1px solid var(--line);border-radius:8px;color:var(--acc);text-decoration:none">✉️ Send feedback</a></p></div><script>
+</section>
+</div>
+<section class="notes"><h2>Inspection notes</h2>
+<div class="notes-grid">
+<p class="disc"><span class="nh">Warning</span>Pattern scanner only — <b>not an audit</b>. It flags known risky patterns; a clean result does <b>not</b> guarantee a contract is safe. Get a professional audit before holding real funds.</p>
+<p class="disc"><span class="nh">Privacy</span>Pasted source is sent to this server only to run the scan and is not stored or logged. Addresses are public on-chain data. Never paste a seed phrase or private key anywhere.</p>
+<p class="disc"><span class="nh">Support</span>HabitScanner is still in its early stage. If you would like to support its long-term development, donations are welcome here:<br><code id="donateAddr">0x82061dbe1cd647d046f1a9d0da4afdfc73494f34</code><button id="copyDonate" type="button">Copy</button><br><a aria-label="Send feedback by email" href="mailto:xyzkames@gmail.com?subject=HabitScanner%20feedback">Send feedback ↗</a></p>
+</div></section>
+<footer><span><span class="reg"></span>HabitScanner · Contract Inspector</span>
+<span>v1.2.0 · 10 networks · keyless</span></footer>
+</main><script>
+
 let kind='evm', lastResult=null, sevFilter='all';
 const $=id=>document.getElementById(id);
 const PASTE=['solidity','rust','move','ton_source'];
@@ -127,23 +312,42 @@ const PLACEHOLDERS={
  aptos:'Aptos package address 0x… — never paste a private key',
  tron:'Tron contract T… (TRC20) — never paste a seed/private key',
  evm:'0x… contract address'};
+const EMPTY=`<div class="empty"><div class="mark" aria-hidden="true">⌖</div>
+<h2>Ready for inspection</h2>
+<p>Enter a contract address or paste source code to begin.</p>
+<ul class="what">
+<li><b>Safety score</b> with grade and scan coverage.</li>
+<li><b>Findings</b> ranked by severity, each with evidence.</li>
+<li><b>A fix</b> for every finding, ready to copy.</li>
+</ul></div>`;
+function setMode(paste){
+ document.querySelectorAll('.mode button').forEach(x=>{
+  const on=(x.dataset.mode==='paste')===paste;
+  x.classList.toggle('on',on);x.setAttribute('aria-pressed',on?'true':'false')});
+ $('addrTabs').hidden=paste;$('pasteTabs').hidden=!paste;
+}
 function setKind(k,clear=true){
  kind=k;
  document.querySelectorAll('.tabs button').forEach(x=>{
   const on=x.dataset.k===k;x.classList.toggle('on',on);
   x.setAttribute('aria-pressed',on?'true':'false')});
  const paste=PASTE.includes(kind);
+ setMode(paste);
  $('source').hidden=!paste;$('sourceLabel').hidden=!paste;$('addrBox').hidden=paste;
- $('chain').style.display=(kind==='evm')?'':'none';
+ $('chain').style.display=(kind==='evm')?'':'none';$('chainLabel').style.display=(kind==='evm')?'':'none';
  $('address').placeholder=PLACEHOLDERS[kind]||PLACEHOLDERS.evm;
  $('source').placeholder=(kind==='move')?'Paste Move source (Sui or Aptos) here…'
    :(kind==='ton_source')?'Paste Tact or FunC source here…'
    :(kind==='rust')?'Paste Rust source (Anchor, near-sdk, Soroban, CosmWasm or Zcash) here…'
    :'Paste Solidity source here…';
  $('example').style.display=EXAMPLES[kind]?'':'none';
- if(clear){$('out').innerHTML='';$('filters').hidden=true;lastResult=null}
+ if(clear){$('out').innerHTML=EMPTY;$('filters').hidden=true;lastResult=null}
 }
 document.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>setKind(b.dataset.k));
+document.querySelectorAll('.mode button').forEach(b=>b.onclick=()=>{
+ const paste=b.dataset.mode==='paste';
+ if(paste===PASTE.includes(kind))return;
+ setKind(paste?'solidity':'evm')});
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 $('copyDonate').onclick=async()=>{try{await navigator.clipboard.writeText($('donateAddr').textContent);$('copyDonate').textContent='Copied ✓'}catch(e){$('copyDonate').textContent='Copy failed'}};
 $('example').onclick=()=>{const ex=EXAMPLES[kind];if(!ex)return;
@@ -166,35 +370,72 @@ document.querySelectorAll('#filters button').forEach(b=>b.onclick=()=>{
  document.querySelectorAll('#filters button').forEach(x=>x.classList.toggle('on',x===b));
  if(lastResult)render(lastResult)});
 $('address').addEventListener('keydown',e=>{if(e.key==='Enter')$('scan').click()});
+const SEVC={critical:'#e0657f',high:'#e08a4c',medium:'#d9b23c',low:'#7fb0e0',info:'#9db2c6'};
 function render(d){
  lastResult=d;
  const meta=Object.entries(d.meta||{})
   .filter(([k])=>k!=='untrusted_data_note')
   .map(([k,v])=>`${esc(k)}: ${esc(Array.isArray(v)?v.join(', '):typeof v==='object'?JSON.stringify(v):v)}`).join('<br>');
- let h=`<div class="score"><div class="big">${d.score??'—'}</div><div>
-   <div class="grade">${d.score==null?'Not scanned — no score':'Grade '+esc(d.grade)+' / 100'}</div>
-   <div class="meta">${Object.entries(d.counts).map(([k,v])=>`${v} ${k}`).join(' · ')||'no findings'}</div>
+ const total=Object.values(d.counts).reduce((a,b)=>a+b,0);
+ const verdict=d.score==null?'Not scanned — no score'
+  :d.score>=75?'Fewer risky patterns found'
+  :d.score>=55?'Some risky patterns found'
+  :d.score>=40?'Several risky patterns found'
+  :'Serious risky patterns found';
+ const risk=d.score==null?'NOT SCORED':d.score>=75?'LOWER RISK':d.score>=55?'MODERATE RISK':d.score>=40?'ELEVATED RISK':'HIGH RISK';
+ const vsub=d.score==null
+  ?'This target could not be read, so no score was given. An unreadable contract is not a safe contract.'
+  :'Automated pattern inspection. Findings below are ranked by severity; a clean result still does not guarantee safety.';
+ const segs=Object.entries(d.counts).filter(([,v])=>v>0)
+  .map(([k,v])=>`<i style="width:${total?Math.round(v/total*100):0}%;background:${SEVC[k]||SEVC.info}"></i>`).join('');
+ const labels=Object.entries(d.counts)
+  .map(([k,v])=>`<span><b>${v}</b> ${esc(k)}</span>`).join('');
+ let h=`<div class="verdict"><span class="reg" aria-hidden="true"></span>
+  <span class="rid">INSPECTION REPORT · ${esc(kind.toUpperCase())}</span>
+  <div class="verdict-grid"><div>
+   <div class="score-label">Safety score</div>
+   <div class="risk">${esc(risk)}</div>
+   <div class="num" role="img" aria-label="Safety score ${d.score??'none'} of 100">${d.score??'—'}<small> /100</small></div>
+  </div><div>
+   <h2>${esc(verdict)}${d.score==null?'':' · Grade '+esc(d.grade)}</h2>
+   <p class="vsub">${esc(vsub)}</p>
    <div class="meta">${meta}</div>
-  </div></div>`;
+  </div></div>
+  ${total?`<div class="dist"><div class="distbar" role="img" aria-label="Severity distribution: ${Object.entries(d.counts).map(([k,v])=>v+' '+k).join(', ')}">${segs}</div>
+  <div class="distlabels">${labels}</div></div>`:''}
+ </div>`;
  const shown=d.findings.filter(f=>sevFilter==='all'||f.severity===sevFilter);
- if(!d.findings.length)h+='<p>No known risky patterns found. Still not a guarantee of safety.</p>';
- else if(!shown.length)h+=`<p class="meta">No ${esc(sevFilter)} findings.</p>`;
- for(const f of shown){
-  h+=`<div class="f ${esc(f.severity)}"><span class="tag">${esc(f.severity)}</span>
-   <span class="tag">confidence ${esc(f.confidence)}</span>${f.line?`<span class="tag">line ${f.line}</span>`:''}
+ if(!d.findings.length)h+='<p class="scan-note" style="margin-top:14px">No known risky patterns found. Still not a guarantee of safety.</p>';
+ else if(!shown.length)h+=`<p class="scan-note" style="margin-top:14px">No ${esc(sevFilter)} findings.</p>`;
+ if(shown.length)h+='<div class="findings">';
+ shown.forEach((f,i)=>{
+  h+=`<article class="f ${esc(f.severity)}">
+   <div class="fhead"><span class="badge">${esc(f.severity)}</span>
+   <span class="fid">Finding ${String(i+1).padStart(2,'0')}</span>
+   <span class="fsub">confidence ${esc(f.confidence)}${f.line?` · line ${f.line}`:''}</span></div>
    <h3>${esc(f.title)}</h3>
-   ${f.evidence?`<p class="ev">${esc(f.evidence)}</p>`:''}
-   <p>${esc(f.why)}</p><b>Fix / remediation</b><pre>${esc(f.fix)}</pre></div>`;
- }
+   <p>${esc(f.why)}</p>
+   ${f.evidence?`<div class="evwrap"><div class="evhead">EVIDENCE</div><p class="ev">${esc(f.evidence)}</p></div>`:''}
+   <div class="fixhead"><span>Recommended fix</span>
+   <button type="button" class="copyfix" data-fix="${i}">Copy fix</button></div>
+   <pre>${esc(f.fix)}</pre></article>`;
+ });
+ if(shown.length)h+='</div>';
  $('out').innerHTML=h;$('filters').hidden=!d.findings.length;
+ const v=$('out').querySelector('.verdict');if(v)v.after($('filters'));
+ document.querySelectorAll('.copyfix').forEach(b=>b.onclick=async()=>{
+  const f=shown[Number(b.dataset.fix)];if(!f)return;
+  try{await navigator.clipboard.writeText(f.fix);b.textContent='Copied ✓';
+   setTimeout(()=>b.textContent='Copy fix',2000)}
+  catch(e){b.textContent='Copy failed'}});
 }
 $('scan').onclick=async()=>{
  const paste=PASTE.includes(kind);
  if(paste?!$('source').value.trim():!$('address').value.trim()){
   $('out').innerHTML='<p class="err">Paste '+(paste?'source code':'an address')+' first.</p>';return}
  const t0=Date.now();
- $('out').innerHTML='<p class="meta"><span class="spin"></span> Scanning… <span id="elapsed">0s</span> (address scans can take up to a minute)</p>';
- $('scan').disabled=true;$('filters').hidden=true;
+ $('out').innerHTML='<p class="scan-note"><span class="spin"></span> Scanning… <span id="elapsed">0s</span> (address scans can take up to a minute)</p>';
+ $('scan').disabled=true;$('filters').hidden=true;document.body.classList.add('scanning');
  const tick=setInterval(()=>{const e=$('elapsed');
   if(e)e.textContent=Math.round((Date.now()-t0)/1000)+'s'},500);
  const payload={kind,chain:$('chain').value,address:$('address').value.trim(),source:$('source').value};
@@ -206,17 +447,18 @@ $('scan').onclick=async()=>{
   if(!d||!Array.isArray(d.findings))throw new Error('Unexpected response from scanner. Please retry.');
   if(!paste)history.replaceState(null,'',resultLink());
   render(d);
+  $('out').scrollIntoView({behavior:'smooth',block:'start'});
  }catch(e){$('out').innerHTML=`<p class="err">${esc(e.name==='AbortError'?'Scan timed out — upstream is slow, please retry.':e.message)}</p>`}
- clearInterval(tick);$('scan').disabled=false;
+ clearInterval(tick);$('scan').disabled=false;document.body.classList.remove('scanning');
 };
 // Deep link: ?kind=ton&address=EQ... (&chain=base for EVM) auto-scans.
 (function(){
  const q=new URLSearchParams(location.search);
  const k=q.get('kind'),a=q.get('address');
  if(k&&document.querySelector(`.tabs button[data-k="${CSS.escape(k)}"]`)){
-  setKind(k,false);
+  setKind(k,false);$('out').innerHTML=EMPTY;
   if(q.get('chain'))$('chain').value=q.get('chain');
   if(a&&!PASTE.includes(k)){$('address').value=a;$('scan').click()}
- }else setKind('evm',false);
+ }else{setKind('evm',false);$('out').innerHTML=EMPTY}
 })();
 </script></body></html>

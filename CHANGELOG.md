@@ -1,6 +1,19 @@
 # Changelog
 
 ## Unreleased
+- Website redesign, Astra-led "Contract Inspector" (no scanner
+  behavior change): tool-first layout with no hero/stats/gradients/
+  pill chips — ink-blue (#193652) scanner panel on pale-blue
+  (#e8eff6) work surface, segmented Address/Paste mode, rectangular
+  network selector, navy verdict panel with safety score, explicit
+  risk label and segmented severity distribution, finding panels
+  with rectangular severity badges, evidence blocks and copyable
+  recommended fixes, empty "Ready for inspection" state, desktop
+  sticky scanner + report column, maroon reserved for critical,
+  17px readable body, 44px touch targets, visible focus,
+  `prefers-reduced-motion` respected, system fonts only (CSP
+  unchanged). Concept + critique by GPT-6.3 Astra via OpenRouter,
+  applied selectively. Logo redrawn white/maroon on ink blue.
 - CLI (`cli.py`, stdlib only): `scan` / `kinds` / `version` subcommands
   reusing the exact web/MCP scanner (`handle_scan`). Address kinds via
   `--address` (+ `--chain` for EVM), source kinds via `--file`
