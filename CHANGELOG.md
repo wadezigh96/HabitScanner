@@ -9,7 +9,8 @@
 - README Support section: polite voluntary-donation wording (free
   forever, optional, no feature/priority promised) with a
   per-network address table (EVM, Solana, Zcash transparent, Sui,
-  NEAR, Stellar, TON), each address format-verified before publishing.
+  NEAR, Stellar, TON, Aptos, Tron), each address format-verified before
+  publishing.
 - Flaky-test fix: performance tests now measure CPU time
   (`time.process_time`) instead of wall clock, which failed under
   loaded CI runners; deep-audit writer iteration is sorted for

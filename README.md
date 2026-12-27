@@ -353,6 +353,8 @@ comfortably afford. Thank you for considering it.
 | NEAR | `ea9122066aeb4076e9c0908a9964c1b3fc049791d0957eab974465188493497c` |
 | Stellar (XLM) | `GARLNJ7P2563NA5RV2N5TIVY55AT4O7KENNAXS6GFRIVUYWIOEGAGRL2` |
 | TON | `UQCoaUJliLn8MqyMORFkHRk5vCW1nWfF_CDZHMW37CCaGJlR` |
+| Aptos | `0xec2c5b4af66add31a70a38f53ef75999c7682d2f6b83594d58a98618e6d59bf6` |
+| Tron | `TUFsjs1cKscpZn3cb9CJ65djaEbWwZ8i9h` |
 
 Please double-check the network and address before sending — crypto
 transfers cannot be reversed, and sending on the wrong network may
