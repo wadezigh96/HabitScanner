@@ -104,7 +104,7 @@ class TestAptosMoveSource(unittest.TestCase):
                "}\n")
         r = app.scan_move(src)
         ids = {f["id"] for f in r["findings"]}
-        self.assertIn("aptos-move-unguarded-mint", ids)
+        self.assertIn("deep-move-unguarded-mint", ids)
         self.assertIn("aptos-move-unguarded-admin", ids)
         self.assertTrue(r["meta"]["aptos_move"])
 

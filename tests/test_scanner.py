@@ -232,7 +232,7 @@ class NearSource(unittest.TestCase):
 class MoveSource(unittest.TestCase):
     def test_vuln_detected(self):
         r = app.scan_move(VULN_MOVE); got = ids(r)
-        for want in ("move-unguarded-mint", "move-unguarded-admin",
+        for want in ("deep-move-unguarded-mint", "move-unguarded-admin",
                      "move-shared-cap", "move-copyable-asset",
                      "move-magic-abort-codes", "move-cap-has-store"):
             self.assertIn(want, got, want)
@@ -240,7 +240,8 @@ class MoveSource(unittest.TestCase):
     def test_safe_cleaner(self):
         r = app.scan_move(SAFE_MOVE)
         self.assertGreater(r["score"], app.scan_move(VULN_MOVE)["score"])
-        for bad in ("move-unguarded-mint", "move-unguarded-admin",
+        for bad in ("move-unguarded-mint", "deep-move-unguarded-mint",
+                    "move-unguarded-admin",
                     "move-shared-cap", "move-copyable-asset",
                     "move-magic-abort-codes"):
             self.assertNotIn(bad, ids(r), bad)

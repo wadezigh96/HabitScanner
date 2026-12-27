@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deep Audit stage 1 — structural Solidity analysis (stdlib only).
+"""Deep Audit stages 1-2 — structural source analysis (stdlib only).
 
 This is a lightweight structural parser, NOT a compiler AST and NOT an
 audit. It extracts contracts, state variables, modifiers and functions,
@@ -7,11 +7,16 @@ then reasons per-function and across functions: who can call what, which
 state each function writes, where external calls happen relative to state
 writes, and whether guards are consistent across paired setters.
 
+Stage 1: Solidity. Stage 2 adds Rust (Anchor/native + NEAR/Soroban/
+CosmWasm idioms), Move (Sui/Aptos), TON (Tact/FunC), a multi-level
+Solidity internal call graph, an access matrix and a fund-flow summary.
+
 Known limits (reported to users, see docs): inheritance from files that
 are not in the scanned source is recognised only by common guard names
 (onlyOwner, onlyRole, _checkOwner, ...); inline assembly is not analysed
-beyond presence; complex local-variable shadowing and multi-hop internal
-call chains (beyond one level) can hide or invent paths.
+beyond presence; macro-generated code (Anchor/Move/Tact) is read as
+written, not expanded; complex local-variable shadowing and conditional
+helper calls can hide or invent paths. This is NOT an audit.
 """
 import bisect
 import re
@@ -38,7 +43,8 @@ def strip_comments_strings(src):
                 state = "line"; out.append("  "); i += 2; continue
             if c == "/" and nxt == "*":
                 state = "block"; out.append("  "); i += 2; continue
-            if c in "\"'":
+            if c == '"' or (c == "'" and re.match(
+                    r"'(\\.|[^'\\])'", src[i:i + 4])):
                 state = c
             out.append(c); i += 1
         elif state in "\"'":
@@ -134,7 +140,7 @@ class Function:
     __slots__ = ("name", "contract", "visibility", "mutability", "modifiers",
                  "params", "body", "start", "end", "line", "end_line",
                  "header", "guarded", "non_reentrant", "writes", "calls", "payable",
-                 "internal_calls")
+                 "internal_calls", "reachable", "body_all")
 
     def __init__(self, **kw):
         for k, v in kw.items():
@@ -145,6 +151,8 @@ class Function:
         self.writes = []        # (var, pos, category or None)
         self.calls = []         # (kind, pos, text)
         self.internal_calls = []
+        self.reachable = []
+        self.body_all = ""
 
     @property
     def public(self):
@@ -376,6 +384,33 @@ def _analyse_functions(contracts):
                                 if (nm in func_names
                                     or nm in _ALL_BY_NAME)
                                 and nm != f.name]
+    # Multi-level internal call graph: resolve edges, propagate guards
+    # (a guard inside a helper, or on a callee, closes the caller path),
+    # and build a bounded transitive body for action detection.
+    for c, f in all_funcs:
+        f.reachable = _helpers(c, f)
+    changed = True
+    while changed:
+        changed = False
+        for _c, f in all_funcs:
+            for g in f.reachable:
+                if g.guarded and not f.guarded:
+                    f.guarded = True; changed = True
+                if g.non_reentrant and not f.non_reentrant:
+                    f.non_reentrant = True; changed = True
+    max_depth = 2 if len(all_funcs) > 1500 else 6
+    for _c, f in all_funcs:
+        seen, parts, frontier = {id(f)}, [f.body], list(f.reachable)
+        depth = 0
+        while frontier and depth < max_depth:
+            nxt = []
+            for g in frontier:
+                if id(g) in seen:
+                    continue
+                seen.add(id(g)); parts.append(g.body)
+                nxt.extend(g.reachable)
+            frontier, depth = nxt, depth + 1
+        f.body_all = "\n".join(parts)[:160000]
     return all_funcs
 
 
@@ -401,9 +436,7 @@ def _helpers(c, f):
 
 
 def _body_plus_helpers(c, f):
-    if not f.internal_calls:
-        return f.body
-    return f.body + "\n" + "\n".join(g.body for g in _helpers(c, f))
+    return f.body_all or f.body
 
 
 def deep_audit(src):
@@ -671,7 +704,44 @@ def deep_audit(src):
                 "path (proxy pattern).",
                 f.line, f.end_line)
 
+    # Access matrix + fund-flow summary (meta only, no score impact):
+    # which public functions are sensitive / can move funds out, and
+    # whether each is guarded (incl. via multi-level internal calls).
+    access_matrix, fund_flow = [], []
+    for c, f in pairs:
+        if not f.public or f.view or c.kind == "interface":
+            continue
+        body_all = f.body_all or f.body
+        actions = []
+        if re.match(r"mint", f.name) or "_mint(" in body_all:
+            actions.append("mint")
+        if re.match(r"burn", f.name) or "_burn(" in body_all:
+            actions.append("burn")
+        if re.match(r"upgrade|setImplementation|_authorizeUpgrade", f.name):
+            actions.append("upgrade")
+        if re.match(r"initialize|reinitialize", f.name):
+            actions.append("initialize")
+        sens = sorted({cat[1] for _v, _p, cat in f.writes if cat})
+        if sens:
+            actions.append("sensitive-write:" + ",".join(sens))
+        via = sorted({k for k, _p, _t in f.calls})
+        outflow = bool(re.match(
+            r"withdraw|sweep|rescue|recover|drain|claim", f.name)) or \
+            any(k in ("transfer", "send") for k in via) or \
+            bool(re.search(r"\.call\s*\{[^}]*value|safeTransfer\s*\(",
+                           body_all))
+        if outflow:
+            actions.append("fund-outflow")
+            fund_flow.append({"function": f.name, "contract": c.name,
+                              "guarded": bool(f.guarded),
+                              "via": via or ["name"]})
+        if actions:
+            access_matrix.append({"function": f.name, "contract": c.name,
+                                  "guarded": bool(f.guarded),
+                                  "actions": actions})
     meta = {
+        "language": "solidity",
+        "units_label": "contract(s)",
         "contracts": len(contracts),
         "functions_analyzed": len(pairs),
         "state_variables": sum(len(c.state_vars) for c in contracts),
@@ -679,10 +749,759 @@ def deep_audit(src):
         "guarded_functions": sum(1 for _c, f in pairs if f.guarded),
         "external_calls": sum(len(f.calls) for _c, f in pairs),
         "deep_findings": len(findings),
+        "call_graph_edges": sum(len(f.reachable) for _c, f in pairs),
+        "access_matrix": access_matrix[:30],
+        "access_matrix_total": len(access_matrix),
+        "fund_flow": fund_flow[:30],
+        "fund_flow_total": len(fund_flow),
         "parser": "lightweight structural (not a compiler AST)",
         "_guarded_ranges": [[f.line, f.end_line] for _c, f in pairs
                              if f.guarded],
         "_nonreentrant_ranges": [[f.line, f.end_line]
                                   for _c, f in pairs if f.non_reentrant],
     }
+    return findings, meta
+
+
+# ======================================================================
+# Deep Audit stage 2 — Rust / Move / TON structural analysis.
+# Same contract as stage 1: returns (findings, meta) where findings use
+# the scanner shape plus private _end (function end line) for dedupe,
+# and meta carries _guarded_ranges for false-positive suppression.
+# Lightweight parsers, NOT compiler ASTs, NOT an audit.
+# ======================================================================
+
+class _GFn:
+    __slots__ = ("name", "public", "params", "body", "line", "end_line",
+                 "header", "guarded", "actions", "writes", "reachable",
+                 "body_all", "attrs", "_accounts")
+
+    def __init__(self, **kw):
+        for k, v in kw.items():
+            setattr(self, k, v)
+        self.guarded = False
+        self.actions = set()
+        self.writes = []          # sensitive field names written
+        self.reachable = []
+        self.body_all = ""
+        self.attrs = getattr(self, "attrs", "")
+        self._accounts = None
+
+
+def _g_meta(language, units_label, units, fns, findings, extra=None):
+    access, fund = [], []
+    for f in fns:
+        if not f.public:
+            continue
+        if f.actions:
+            access.append({"function": f.name,
+                           "guarded": bool(f.guarded),
+                           "actions": sorted(f.actions)})
+        if "fund-outflow" in f.actions or "withdraw" in f.actions:
+            fund.append({"function": f.name,
+                         "guarded": bool(f.guarded),
+                         "via": sorted(f.actions)})
+    meta = {
+        "language": language,
+        "units_label": units_label,
+        "contracts": units,
+        "functions_analyzed": len(fns),
+        "guarded_functions": sum(1 for f in fns if f.guarded),
+        "deep_findings": len(findings),
+        "call_graph_edges": sum(len(f.reachable) for f in fns),
+        "access_matrix": access[:30],
+        "access_matrix_total": len(access),
+        "fund_flow": fund[:30],
+        "fund_flow_total": len(fund),
+        "parser": "lightweight structural (not a compiler AST)",
+        "_guarded_ranges": [[f.line, f.end_line] for f in fns if f.guarded],
+        "_nonreentrant_ranges": [],
+    }
+    if extra:
+        meta.update(extra)
+    return meta
+
+
+def _g_link(fns, guard_rx):
+    """Resolve internal calls, propagate guards transitively, build a
+    bounded transitive body per function."""
+    by_name = {}
+    for f in fns:
+        by_name.setdefault(f.name, []).append(f)
+    for f in fns:
+        called = set(re.findall(r"(?<![\w.])([A-Za-z_]\w*)\s*\(", f.body))
+        called |= set(re.findall(r"\.\s*([A-Za-z_]\w*)\s*\(", f.body))
+        called |= set(re.findall(r"::\s*([A-Za-z_]\w*)\s*\(", f.body))
+        f.reachable = [g for nm in called if nm != f.name
+                       for g in by_name.get(nm, [])]
+        if guard_rx.search(f.body):
+            f.guarded = True
+    changed = True
+    while changed:
+        changed = False
+        for f in fns:
+            if not f.guarded and any(g.guarded for g in f.reachable):
+                f.guarded = True
+                changed = True
+    max_depth = 2 if len(fns) > 1500 else 6
+    for f in fns:
+        seen, parts, frontier = {id(f)}, [f.body], list(f.reachable)
+        depth = 0
+        while frontier and depth < max_depth:
+            nxt = []
+            for g in frontier:
+                if id(g) in seen:
+                    continue
+                seen.add(id(g))
+                parts.append(g.body)
+                nxt.extend(g.reachable)
+            frontier, depth = nxt, depth + 1
+        f.body_all = "\n".join(parts)[:160000]
+    return fns
+
+
+_SENS_FIELD = re.compile(
+    r"(authority|admin|owner|fee|tax|paused|pause|blacklist|supply|"
+    r"treasury|recipient|oracle|upgrade|config|rate|limit)", re.I)
+
+
+def _sens_writes(body):
+    out = []
+    for m in re.finditer(
+            r"\.([A-Za-z_]\w*)\s*(\[[^\]]*\]\s*)?(\+\+|--|\+=|-=|\*=|/=|"
+            r"=(?![=>]))", body):
+        if _SENS_FIELD.search(m.group(1)):
+            out.append(m.group(1))
+    return out
+
+
+# ------------------------------------------------------------------ Rust
+
+_RUST_GUARD = re.compile(
+    r"require_keys_eq!|assert_keys_eq!|require_keys_neq!|"
+    r"only_owner|only_admin|ensure_admin|assert_admin|check_admin|"
+    r"require_admin|assert_owner|check_owner|is_admin\s*\(|"
+    r"\.key\(\)\s*==|==\s*[\w\.]*\.key\(\)|"
+    r"(authority|admin|owner)\s*==|==\s*[\w\.]*\b(authority|admin|owner)\b|"
+    r"predecessor_account_id\(\)\s*==|==\s*env::predecessor_account_id|"
+    r"require_auth\s*\(|"
+    r"info\.sender\s*(!=|==)|sender\s*!=\s*[\w\.]*\b(admin|owner)\b|"
+    r"assert_eq!\s*\([^;]*(sender|predecessor|authority|admin|owner)|"
+    r"access_control|has_one\s*=|constraint\s*=[^]]*(authority|admin|owner)")
+
+
+def _rust_accounts_structs(src):
+    """Anchor #[derive(Accounts)] structs: name -> guard/init facts."""
+    structs = {}
+    for m in re.finditer(r"struct\s+([A-Za-z_]\w*)\s*(?:<[^>{]*>)?\s*\{",
+                         src):
+        name = m.group(1)
+        start = m.end() - 1
+        end = _match(src, start, "{", "}")
+        body = src[start + 1:end]
+        before = src[max(0, m.start() - 300):m.start()]
+        is_accounts = "Accounts" in before or "Context" in src
+        signer_fields = re.findall(
+            r"(?:pub\s+)?(\w+)\s*:\s*Signer\b", body)
+        bound = False
+        for sf in signer_fields:
+            if re.search(r"has_one\s*=\s*" + re.escape(sf) + r"\b", body) or \
+                    re.search(r"constraint\s*=[^]]*\b" + re.escape(sf) +
+                              r"\b[^]]*(authority|admin|owner)", body):
+                bound = True
+        structs[name] = {
+            "is_accounts": is_accounts,
+            "signer_fields": signer_fields,
+            "bound_signer": bound,
+            "init": bool(re.search(r"#\[account\([^]]*\binit\b(?![_])",
+                                   body)),
+            "init_if_needed": "init_if_needed" in body,
+            "close": bool(re.search(r"close\s*=", body)),
+        }
+    return structs
+
+
+def _rust_functions(src, lines):
+    fns = []
+    rx = re.compile(
+        r"(?P<attrs>(?:#\[[^\]]*\]\s*)*)"
+        r"(?P<pub>pub(?:\s*\([^)]*\))?\s+)?"
+        r"(?:async\s+)?(?:unsafe\s+)?(?:extern\s+\"[^\"]*\"\s+)?"
+        r"fn\s+(?P<name>[A-Za-z_]\w*)\s*(?:<[^>{;]*>)?\s*\(")
+    for m in rx.finditer(src):
+        pstart = m.end() - 1
+        pend = _match(src, pstart, "(", ")")
+        params = src[pstart + 1:pend]
+        # find body brace (skip return type / where clause); ';' = decl
+        j = pend + 1
+        brace = None
+        while j < len(src) and j < pend + 600:
+            if src[j] == "{":
+                brace = j
+                break
+            if src[j] == ";":
+                break
+            j += 1
+        if brace is None:
+            continue
+        bend = _match(src, brace, "{", "}")
+        header = " ".join(src[m.start():brace].split())[:200]
+        fns.append(_GFn(
+            name=m.group("name"), public=bool(m.group("pub")),
+            params=params, body=src[brace + 1:bend],
+            line=lines.no(m.start()), end_line=lines.no(bend),
+            header=header, attrs=m.group("attrs") or ""))
+    return fns
+
+
+def deep_audit_rust(src):
+    stripped = strip_comments_strings(src or "")
+    lines = _Lines(stripped)
+    structs = _rust_accounts_structs(stripped)
+    fns = _rust_functions(stripped, lines)
+    for f in fns:
+        if _RUST_GUARD.search(f.attrs):
+            f.guarded = True
+        # Anchor Context<AccountsStruct> binding: a Signer bound to the
+        # stored authority via has_one/constraint is a real guard.
+        cm = re.search(r"Context\s*<[^>]*?([A-Z]\w*)\s*(?:<[^>]*>)?\s*>",
+                       f.params)
+        if cm and cm.group(1) in structs:
+            st = structs[cm.group(1)]
+            f._accounts = st
+            if st["bound_signer"]:
+                f.guarded = True
+        else:
+            f._accounts = None
+    _g_link(fns, _RUST_GUARD)
+    findings, seen = [], set()
+
+    def add(key, *args, **kw):
+        if key not in seen:
+            seen.add(key)
+            findings.append(_finding(*args, **kw))
+
+    # sensitive-field writers for paired-asymmetry analysis
+    for f in fns:
+        f.writes = _sens_writes(f.body_all)
+    writers = {}
+    for f in fns:
+        if f.public:
+            for var in set(f.writes):
+                writers.setdefault(var, []).append(f)
+
+    for f in fns:
+        if not f.public:
+            continue
+        body = f.body_all
+        is_mint = bool(re.search(
+            r"mint_to|MintTo|\.mint\s*\(|::mint\s*\(", body)) or \
+            "mint" in f.name
+        is_burn = bool(re.search(r"burn_checked|::burn\s*\(|\.burn\s*\(",
+                                 body)) or bool(re.match(r"burn", f.name))
+        outflow = bool(re.search(
+            r"token::transfer|transfer_checked|invoke_signed|"
+            r"lamports\(\)\.borrow_mut|try_borrow_mut_lamports|"
+            r"bank_msg|BankMsg::Send|cosmos_msg|Promise::new|"
+            r"transfer\s*\([^)]*\)\.invoke", body))
+        is_withdraw = bool(re.match(
+            r"withdraw|sweep|drain|rescue|claim_fees|execute_withdraw",
+            f.name)) or (outflow and bool(re.search(
+                r"vault|treasury|pool|reserve", body, re.I)))
+        is_init = bool(re.match(r"initialize|init\b|init_|instantiate",
+                                f.name))
+        is_upgrade = bool(re.search(
+            r"set_upgrade_authority|upgrade_authority\s*=|"
+            r"update_current_contract_wasm|BpfLoaderUpgradeable|"
+            r"migrate\s*\(", body)) and bool(re.match(
+            r"upgrade|migrate|set_upgrade", f.name))
+        cpi = bool(re.search(r"\binvoke(_signed)?\s*\(|CpiContext",
+                             body))
+        if is_mint:
+            f.actions.add("mint")
+        if is_burn:
+            f.actions.add("burn")
+        if is_withdraw:
+            f.actions.add("withdraw")
+            f.actions.add("fund-outflow")
+        elif outflow:
+            f.actions.add("fund-outflow")
+        if is_init:
+            f.actions.add("initialize")
+        if is_upgrade:
+            f.actions.add("upgrade")
+        if cpi:
+            f.actions.add("cpi")
+        if f.writes:
+            f.actions.add("sensitive-write:" + ",".join(sorted(set(
+                f.writes))[:4]))
+        if f.guarded:
+            continue
+        ev = f.header
+        if is_init:
+            st = getattr(f, "_accounts", None)
+            already = bool(re.search(
+                r"already|initialized|is_initialized|require!\s*\(\s*!",
+                body, re.I))
+            creates = bool(st and st["init"] and not st["init_if_needed"])
+            if not creates and not already and (
+                    f.writes or re.search(r"authority|admin|owner", body)):
+                add(("rust-init", f.name), "deep-rust-reinitialize",
+                    f"Deep audit: {f.name}() can re-run initialization "
+                    "without an init/already-initialized guard",
+                    "critical", "medium", ev,
+                    "Structural check: this public initializer writes "
+                    "authority/state, its accounts struct has no plain "
+                    "`init` constraint, and no already-initialized check "
+                    "is visible — it may be re-run to seize the program "
+                    "state.",
+                    "#[account(init, payer = authority, space = 8 + 32)]\n"
+                    "// or: require!(!state.initialized, AlreadyInit);",
+                    f.line, f.end_line)
+            continue
+        if is_mint:
+            add(("rust-mint", f.name), "deep-rust-unguarded-mint",
+                f"Deep audit: {f.name}() mints without a signer/owner "
+                "check", "critical", "high", ev,
+                "Structural check: a public instruction reaches a mint "
+                "CPI/helper and neither its accounts struct (bound "
+                "Signer) nor its body verifies the caller is the "
+                "authority.",
+                "#[account(has_one = authority)]\npub state: Account<'info, State>,\n"
+                "pub authority: Signer<'info>,",
+                f.line, f.end_line)
+        if is_withdraw:
+            add(("rust-withdraw", f.name), "deep-rust-unguarded-withdraw",
+                f"Deep audit: {f.name}() moves funds out without a "
+                "signer/owner check", "critical", "medium", ev,
+                "Structural check: a public instruction transfers "
+                "tokens/lamports out of a vault/treasury/pool and no "
+                "bound Signer or authority comparison guards it.",
+                "#[account(mut, has_one = authority)]\npub vault: Account<'info, Vault>,\n"
+                "pub authority: Signer<'info>,",
+                f.line, f.end_line)
+        if is_upgrade:
+            add(("rust-upgrade", f.name),
+                "deep-rust-unguarded-upgrade-authority",
+                f"Deep audit: {f.name}() touches upgrade authority "
+                "without a signer/owner check", "critical", "medium", ev,
+                "Structural check: upgrade-authority / wasm-upgrade "
+                "path is public and unguarded; whoever calls it may "
+                "replace the program logic.",
+                "// Gate behind the stored admin signer (has_one / "
+                "require_keys_eq!) or a multisig.",
+                f.line, f.end_line)
+        if not is_mint and not is_withdraw:
+            for var in sorted(set(f.writes)):
+                paired = [g for g in writers.get(var, [])
+                          if g.guarded and g is not f]
+                if paired:
+                    add(("rust-paired", f.name, var),
+                        "deep-rust-paired-unguarded",
+                        f"Deep audit: {f.name}() writes '{var}' "
+                        f"unguarded while {paired[0].name}() is guarded",
+                        "high", "high", ev,
+                        "Cross-function check: one path changing "
+                        f"'{var}' verifies the authority, this public "
+                        "path does not.",
+                        f"// Add the same authority check as "
+                        f"{paired[0].name}() (has_one / require_keys_eq!).",
+                        f.line, f.end_line)
+                else:
+                    add(("rust-sens", f.name, var),
+                        "deep-rust-unguarded-sensitive-write",
+                        f"Deep audit: {f.name}() writes sensitive state "
+                        f"'{var}' without a signer/owner check",
+                        "high", "medium", ev,
+                        "Structural check: this public instruction "
+                        f"writes '{var}' and no bound Signer, constraint "
+                        "or authority comparison guards it.",
+                        "#[account(has_one = authority)] + Signer, or "
+                        "require_keys_eq!(authority.key(), state.authority);",
+                        f.line, f.end_line)
+                break
+    meta = _g_meta("rust", "struct(s)/module(s)",
+                   len(structs) or len(re.findall(r"\bmod\s+\w+", stripped)),
+                   fns, findings,
+                   {"accounts_structs": sum(
+                       1 for s in structs.values() if s["is_accounts"])})
+    return findings, meta
+
+
+# ------------------------------------------------------------------ Move
+
+_MOVE_GUARD = re.compile(
+    r"assert_admin|only_admin|assert_owner|check_admin|"
+    r"signer::address_of\s*\([^)]*\)\s*==|"
+    r"assert!\s*\([^;]*(sender|signer::address_of)[^;]*==|"
+    r"tx_context::sender\s*\([^)]*\)\s*==")
+
+
+def deep_audit_move(src, aptos=False):
+    stripped = strip_comments_strings(src or "")
+    lines = _Lines(stripped)
+    # capability structs: *Cap without copy/drop abilities
+    cap_types = {"TreasuryCap", "AdminCap", "UpgradeCap", "MintCap",
+                 "BurnCap", "PauseCap"}
+    for m in re.finditer(
+            r"struct\s+([A-Za-z_]\w*)\s*(?:<[^>{]*>)?\s*(?:has\s+([^{;]+))?",
+            stripped):
+        name, abilities = m.group(1), m.group(2) or ""
+        if name.endswith("Cap") and not re.search(r"\b(copy|drop)\b",
+                                                 abilities):
+            cap_types.add(name)
+    fns = []
+    rx = re.compile(
+        r"(?P<vis>public(?:\s*\(\s*(?:entry|package|friend)\s*\))?\s+)?"
+        r"(?P<entry>entry\s+)?fun\s+(?P<name>[A-Za-z_]\w*)\s*"
+        r"(?:<[^>{;]*>)?\s*\(")
+    for m in rx.finditer(stripped):
+        pstart = m.end() - 1
+        pend = _match(stripped, pstart, "(", ")")
+        params = stripped[pstart + 1:pend]
+        j, brace = pend + 1, None
+        while j < len(stripped) and j < pend + 400:
+            if stripped[j] == "{":
+                brace = j
+                break
+            if stripped[j] == ";":
+                break
+            j += 1
+        if brace is None:
+            continue
+        bend = _match(stripped, brace, "{", "}")
+        vis = m.group("vis") or ""
+        public = bool(m.group("entry")) or (
+            bool(vis) and "package" not in vis and "friend" not in vis)
+        f = _GFn(name=m.group("name"), public=public, params=params,
+                 body=stripped[brace + 1:bend],
+                 line=lines.no(m.start()), end_line=lines.no(bend),
+                 header=" ".join(stripped[m.start():brace].split())[:200])
+        param_types = re.findall(r"\b([A-Z]\w*)\b", params)
+        if any(t in cap_types for t in param_types):
+            f.guarded = True
+        fns.append(f)
+    _g_link(fns, _MOVE_GUARD)
+    findings, seen = [], set()
+
+    def add(key, *args, **kw):
+        if key not in seen:
+            seen.add(key)
+            findings.append(_finding(*args, **kw))
+
+    for f in fns:
+        f.writes = _sens_writes(f.body_all)
+    writers = {}
+    for f in fns:
+        if f.public:
+            for var in set(f.writes):
+                writers.setdefault(var, []).append(f)
+
+    for f in fns:
+        if not f.public:
+            continue
+        body = f.body_all
+        is_mint = bool(re.search(
+            r"coin::mint|mint_with_cap|::mint\s*\(|create_coin", body)) \
+            or bool(re.match(r"mint|create_coin", f.name))
+        is_burn = bool(re.search(r"coin::burn|::burn\s*\(", body)) \
+            or bool(re.match(r"burn", f.name))
+        transfer_out = bool(re.search(
+            r"transfer::(public_)?transfer|coin::extract|"
+            r"balance::(split|take)|coin::split", body))
+        shared = bool(re.search(
+            r"&\s*mut\s+\w*(Pool|Vault|Treasury(?!Cap)|Config|State|Registry)",
+            f.params))
+        is_withdraw = bool(re.match(r"withdraw|sweep|drain|rescue",
+                                    f.name)) or (transfer_out and shared)
+        if is_mint:
+            f.actions.add("mint")
+        if is_burn:
+            f.actions.add("burn")
+        if is_withdraw:
+            f.actions.add("withdraw")
+            f.actions.add("fund-outflow")
+        elif transfer_out:
+            f.actions.add("fund-outflow")
+        if f.name == "init":
+            f.actions.add("initialize")
+        if f.writes:
+            f.actions.add("sensitive-write:" + ",".join(sorted(set(
+                f.writes))[:4]))
+        if f.guarded:
+            continue
+        ev = f.header
+        if f.name == "init":
+            add(("move-init", f.name), "deep-move-public-init",
+                "Deep audit: init() is public/entry and can be "
+                "re-called", "high", "high", ev,
+                "Structural check: module init is externally callable; "
+                "re-running it can re-create capabilities/state. Move "
+                "init must be private and run once at publish.",
+                "fun init(ctx: &mut TxContext) { /* private */ }",
+                f.line, f.end_line)
+            continue
+        if is_mint:
+            add(("move-mint", f.name), "deep-move-unguarded-mint",
+                f"Deep audit: {f.name}() mints without a capability "
+                "parameter", "critical", "high", ev,
+                "Structural check: this public entry function reaches "
+                "a mint call and takes no TreasuryCap/AdminCap (or "
+                "checked signer), so anyone can mint.",
+                "public entry fun mint(cap: &mut TreasuryCap<T>, "
+                "amount: u64, recipient: address, "
+                "ctx: &mut TxContext) { /* cap check + supply cap */ }",
+                f.line, f.end_line)
+        if is_withdraw:
+            add(("move-withdraw", f.name),
+                "deep-move-unguarded-withdraw",
+                f"Deep audit: {f.name}() moves pooled funds without a "
+                "capability parameter", "critical", "medium", ev,
+                "Structural check: this public entry function "
+                "transfers/splits coins or balances from shared state "
+                "and takes no capability (or checked signer).",
+                "public entry fun withdraw(_: &AdminCap, "
+                "pool: &mut Pool, amount: u64, ctx: &mut TxContext) "
+                "{ /* ... */ }",
+                f.line, f.end_line)
+        if not is_mint and not is_withdraw:
+            for var in sorted(set(f.writes)):
+                paired = [g for g in writers.get(var, [])
+                          if g.guarded and g is not f]
+                if paired:
+                    add(("move-paired", f.name, var),
+                        "deep-move-paired-unguarded",
+                        f"Deep audit: {f.name}() writes '{var}' "
+                        f"unguarded while {paired[0].name}() requires "
+                        "a capability", "high", "high", ev,
+                        "Cross-function check: one path changing "
+                        f"'{var}' is capability-gated, this public "
+                        "entry path is not.",
+                        f"public entry fun {f.name}(_: &AdminCap, "
+                        "/* ... */) { /* ... */ }",
+                        f.line, f.end_line)
+                else:
+                    add(("move-sens", f.name, var),
+                        "deep-move-unguarded-sensitive-write",
+                        f"Deep audit: {f.name}() writes sensitive "
+                        f"state '{var}' without a capability",
+                        "high", "medium", ev,
+                        "Structural check: this public entry function "
+                        f"writes '{var}' and takes no capability "
+                        "parameter or checked signer.",
+                        f"public entry fun {f.name}(_: &AdminCap, "
+                        "/* ... */) { /* ... */ }",
+                        f.line, f.end_line)
+                break
+    units = len(re.findall(r"\bmodule\b", stripped))
+    meta = _g_meta("aptos-move" if aptos else "sui-move", "module(s)",
+                   units, fns, findings,
+                   {"capability_types": sorted(cap_types)[:20]})
+    return findings, meta
+
+
+# ------------------------------------------------------------------- TON
+
+_TON_GUARD = re.compile(
+    r"ctx\.sender\s*==|sender\s*==|==\s*ctx\.sender|"
+    r"require\s*\([^)]*sender|nativeThrowUnless\s*\([^)]*sender|"
+    r"throw_unless\s*\([^;]*(sender|equal_slices)|"
+    r"equal_slices\s*\([^)]*sender|sender_address\s*\(\s*\)\s*==|"
+    r"assert_sender|only_owner|check_sender")
+
+
+def deep_audit_ton(src):
+    raw = src or ""
+    is_tact = bool(re.search(r"contract\s+\w+\s*(with|{)|import\s+\"@stdlib",
+                             raw))
+    stripped = strip_comments_strings(raw)
+    if not is_tact:
+        stripped = re.sub(r";[^\n]*", "", stripped)  # FunC ;; comments
+    lines = _Lines(stripped)
+    fns = []
+    if is_tact:
+        # receive handlers + plain functions inside the contract
+        for m in re.finditer(
+                r"\b(receive|fun)\s*\(\s*([^)]*)\)\s*"
+                r"(?::\s*[^{]+)?\{", stripped):
+            brace = m.end() - 1
+            bend = _match(stripped, brace, "{", "}")
+            kind, arg = m.group(1), m.group(2).strip()
+            if kind == "receive":
+                name = "receive(" + (arg.split(":")[-1].strip()
+                                     .strip('"') or "msg") + ")"
+                public = True
+            else:
+                # Tact fun name precedes the paren: handled below
+                continue
+            fns.append(_GFn(
+                name=name, public=public, params=arg,
+                body=stripped[brace + 1:bend],
+                line=lines.no(m.start()), end_line=lines.no(bend),
+                header=" ".join(stripped[m.start():brace].split())[:200]))
+        for m in re.finditer(
+                r"\bfun\s+([A-Za-z_]\w*)\s*\(([^)]*)\)\s*"
+                r"(?::\s*[^{]+)?\{", stripped):
+            brace = m.end() - 1
+            bend = _match(stripped, brace, "{", "}")
+            fns.append(_GFn(
+                name=m.group(1), public=False, params=m.group(2),
+                body=stripped[brace + 1:bend],
+                line=lines.no(m.start()), end_line=lines.no(bend),
+                header=" ".join(stripped[m.start():brace].split())[:200]))
+    else:
+        # FunC: split recv_internal into per-op handler segments; a
+        # sender check before the first branch guards every segment.
+        m = re.search(r"\brecv_internal\s*\([^)]*\)\s*(?:impure\s*)?\{",
+                      stripped)
+        if m:
+            brace = m.end() - 1
+            bend = _match(stripped, brace, "{", "}")
+            body = stripped[brace + 1:bend]
+            base = brace + 1
+            branches = list(re.finditer(
+                r"if\s*\(\s*op\s*==\s*(?:op::)?([A-Za-z_]\w*|0x[0-9a-fA-F]+)",
+                body))
+            if not branches:
+                fns.append(_GFn(
+                    name="recv_internal", public=True, params="",
+                    body=body, line=lines.no(m.start()),
+                    end_line=lines.no(bend),
+                    header="recv_internal(...)"))
+            else:
+                prelude = body[:branches[0].start()]
+                prelude_guarded = bool(_TON_GUARD.search(prelude))
+                for idx, b in enumerate(branches):
+                    seg_end = (branches[idx + 1].start()
+                               if idx + 1 < len(branches) else len(body))
+                    seg = body[b.start():seg_end]
+                    f = _GFn(
+                        name="recv_internal:" + b.group(1), public=True,
+                        params="", body=seg,
+                        line=lines.no(base + b.start()),
+                        end_line=lines.no(base + seg_end),
+                        header=" ".join(seg[:120].split())[:200])
+                    if prelude_guarded:
+                        f.guarded = True
+                    fns.append(f)
+        # other FunC functions as helpers
+        for m in re.finditer(
+                r"(?:^|\n)\s*(?:\(\)|int|slice|cell|builder|tuple)\s+"
+                r"([A-Za-z_]\w*)\s*\(([^)]*)\)\s*(?:impure\s*)?\{",
+                stripped):
+            if m.group(1) in ("recv_internal", "recv_external"):
+                continue
+            brace = m.end() - 1
+            bend = _match(stripped, brace, "{", "}")
+            fns.append(_GFn(
+                name=m.group(1), public=False, params=m.group(2),
+                body=stripped[brace + 1:bend],
+                line=lines.no(m.start()), end_line=lines.no(bend),
+                header=" ".join(stripped[m.start():brace].split())[:200]))
+    _g_link(fns, _TON_GUARD)
+    findings, seen = [], set()
+
+    def add(key, *args, **kw):
+        if key not in seen:
+            seen.add(key)
+            findings.append(_finding(*args, **kw))
+
+    for f in fns:
+        f.writes = _sens_writes(f.body_all) + [
+            m.group(1) for m in re.finditer(
+                r"self\.([A-Za-z_]\w*)\s*=(?![=>])", f.body_all)
+            if _SENS_FIELD.search(m.group(1))]
+    writers = {}
+    for f in fns:
+        if f.public:
+            for var in set(f.writes):
+                writers.setdefault(var, []).append(f)
+
+    for f in fns:
+        if not f.public:
+            continue
+        body = f.body_all
+        lname = f.name.lower()
+        is_mint = "mint" in lname or bool(re.search(
+            r"jetton.*mint|mint.*jetton|op::mint|Mint\s*\{", body, re.I))
+        is_burn = "burn" in lname
+        is_upgrade = bool(re.search(r"set_code\s*\(|nativeSetCode\s*\(",
+                                    body))
+        is_withdraw = any(k in lname for k in
+                          ("withdraw", "sweep", "drain", "rescue"))
+        sends = bool(re.search(
+            r"send_raw_message|nativeSendMessage|\bsend\s*\(", body))
+        if is_mint:
+            f.actions.add("mint")
+        if is_burn:
+            f.actions.add("burn")
+        if is_upgrade:
+            f.actions.add("upgrade")
+        if is_withdraw:
+            f.actions.add("withdraw")
+            f.actions.add("fund-outflow")
+        elif sends:
+            f.actions.add("fund-outflow")
+        if f.writes:
+            f.actions.add("sensitive-write:" + ",".join(sorted(set(
+                f.writes))[:4]))
+        if f.guarded:
+            continue
+        ev = f.header
+        privileged = is_mint or is_burn or is_withdraw or is_upgrade \
+            or bool(f.writes)
+        if not privileged:
+            continue
+        if is_upgrade:
+            add(("ton-upgrade", f.name), "deep-ton-unguarded-upgrade",
+                f"Deep audit: handler {f.name} replaces contract code "
+                "without a sender check", "critical", "high", ev,
+                "Structural check: this receive handler reaches "
+                "set_code and never verifies ctx.sender/sender_address "
+                "is the admin — anyone may replace the logic.",
+                "require(ctx.sender == self.owner, \"not owner\");\n"
+                "// FunC: throw_unless(401, equal_slices(sender_address, admin_address));",
+                f.line, f.end_line)
+        elif is_mint or is_withdraw or is_burn:
+            what = "mints" if is_mint else (
+                "burns" if is_burn else "withdraws funds")
+            add(("ton-handler", f.name), "deep-ton-unguarded-handler",
+                f"Deep audit: handler {f.name} {what} without a "
+                "sender check", "critical" if is_mint else "high",
+                "high", ev,
+                "Structural check: this receive handler performs a "
+                "privileged action and never verifies the sender is "
+                "the owner/admin.",
+                "require(ctx.sender == self.owner, \"not owner\");\n"
+                "// FunC: throw_unless(401, equal_slices(sender_address, admin_address));",
+                f.line, f.end_line)
+        else:
+            for var in sorted(set(f.writes)):
+                paired = [g for g in writers.get(var, [])
+                          if g.guarded and g is not f]
+                if paired:
+                    add(("ton-paired", f.name, var),
+                        "deep-ton-paired-unguarded",
+                        f"Deep audit: handler {f.name} writes '{var}' "
+                        f"unguarded while {paired[0].name} checks the "
+                        "sender", "high", "high", ev,
+                        "Cross-handler check: one handler changing "
+                        f"'{var}' verifies the sender, this one does "
+                        "not.",
+                        "require(ctx.sender == self.owner, \"not owner\");",
+                        f.line, f.end_line)
+                else:
+                    add(("ton-sens", f.name, var),
+                        "deep-ton-unguarded-sensitive-write",
+                        f"Deep audit: handler {f.name} writes "
+                        f"sensitive state '{var}' without a sender "
+                        "check", "high", "medium", ev,
+                        "Structural check: this receive handler writes "
+                        f"'{var}' and never verifies the sender.",
+                        "require(ctx.sender == self.owner, \"not owner\");",
+                        f.line, f.end_line)
+                break
+    units = len(re.findall(r"\bcontract\s+\w+", stripped)) or 1
+    meta = _g_meta("ton-tact" if is_tact else "ton-func", "contract(s)",
+                   units, fns, findings)
     return findings, meta

@@ -27,8 +27,9 @@ cli.py         CLI (scan/kinds/version); same handle_scan() path,
                human or --json output, exit 0/2/3 (see README)
 ```
 
-- `deep_audit.py` — structural Solidity analysis for Deep Audit
-  stage 1 (see above); stdlib only, linear-time parsing.
+- `deep_audit.py` — structural source analysis for Deep Audit
+  stages 1–2 (Solidity, Rust, Move, TON); stdlib only, linear-time
+  parsing.
 - `app.py` — web server, JSON API, all 16 scan kinds, scoring,
   rate limiting, caching. ~5k lines, stdlib only.
 - `mcp_server.py` — MCP JSON-RPC 2.0 server, 14 tools, stdio and
@@ -117,7 +118,7 @@ endpoint.
 
 ## Testing
 
-`python3 -m unittest discover -s tests` — 198 tests, all upstreams
+`python3 -m unittest discover -s tests` — 229 tests, all upstreams
 mocked, no network. Regression tests exist for every honesty rule in
 [SCORING.md](SCORING.md) (unscored wrong-paste paths, grade caps,
 partial-never-cached, rate-limit IP handling, …).

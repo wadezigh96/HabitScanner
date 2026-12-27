@@ -11,7 +11,7 @@ and a fix for each one.**
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/)
 [![Dependencies: none](https://img.shields.io/badge/dependencies-none%20(stdlib%20only)-brightgreen.svg)](#quick-start)
 [![Tests: 216](https://img.shields.io/badge/tests-216%20passing-brightgreen.svg)](#testing)
-[![Version 1.4.0](https://img.shields.io/badge/version-1.4.0-orange.svg)](CHANGELOG.md)
+[![Version 1.5.0](https://img.shields.io/badge/version-1.5.0-orange.svg)](CHANGELOG.md)
 
 **[Live demo](https://habitscanner.onrender.com)** ·
 **[MCP endpoint](https://habitscanner.onrender.com/mcp)** ·
@@ -30,11 +30,13 @@ pasted instead of a contract, upstream API down, shielded address),
 it says so and returns **no score** instead of a fake "safe" grade.
 
 > **Not an audit.** HabitScanner is a pattern + structural scanner.
-> Solidity/EVM source also gets Deep Audit stage 1: a structural
-> per-function and cross-function analysis (guards, state writes,
-> external-call ordering, paired setters). It can still false-positive
-> and miss logic bugs. A clean score never guarantees a contract is
-> safe. See [Honest limits](#honest-limits).
+> Pasted/verified source also gets Deep Audit (stages 1–2): a
+> structural per-function and cross-function analysis for Solidity,
+> Rust, Move and TON (guards/capabilities/sender checks, state writes,
+> mint/withdraw paths, paired-setter asymmetry, access matrix and
+> fund-flow summary). It can still false-positive and miss logic
+> bugs. A clean score never guarantees a contract is safe. See
+> [Honest limits](#honest-limits).
 
 Result links are shareable: `?kind=tron&address=T…` (add `&chain=base`
 for EVM) opens the site and runs the scan. Example:
@@ -291,13 +293,14 @@ security headers (CSP, nosniff, frame-deny, HSTS, COOP). Details:
 
 ## Honest limits
 
-- Pattern + structural scanner, **not an audit**. Deep Audit stage 1
-  parses Solidity structure (contracts, state, modifiers, functions)
-  with a lightweight parser — not a compiler AST. Inheritance from
-  files outside the scanned source is recognised only by common guard
-  names; inline assembly and multi-hop internal call chains are only
-  partly covered. Checks can false-positive and miss logic bugs. A
-  clean score does not guarantee safety.
+- Pattern + structural scanner, **not an audit**. Deep Audit parses
+  Solidity/Rust/Move/TON structure with lightweight parsers — not
+  compiler ASTs, and macros are read as written, not expanded.
+  Inheritance/imports outside the scanned source are recognised only
+  by common guard/capability names; inline assembly is not analysed;
+  conditional helper calls can hide or invent paths. Checks can
+  false-positive and miss logic bugs. A clean score does not
+  guarantee safety.
 - Address scans see authority and metadata, not always source:
   Solana/NEAR/Stellar/Injective/TON/Aptos/Tron addresses reveal who
   *can* act, not whether each function actually checks the caller.

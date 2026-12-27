@@ -1,5 +1,30 @@
 # Changelog
 
+## 1.5.0 — 2026-12-27
+- Deep Audit stage 2 (`deep_audit.py`, stdlib only): structural
+  analysis extended beyond Solidity.
+  - Rust (Anchor/native + NEAR/Soroban/CosmWasm idioms): pub/extern
+    functions, Anchor accounts structs (bound Signer via
+    has_one/constraint, init vs init_if_needed), signer/owner guards
+    (require_keys_eq!, predecessor, require_auth, info.sender),
+    CPI/mint/burn/withdraw, sensitive state writes, paired-setter
+    asymmetry, re-runnable initialize, upgrade-authority paths.
+  - Move (Sui/Aptos): public entry functions, capability parameters
+    (AdminCap/TreasuryCap, copy/drop "caps" rejected), checked
+    signer, mint/withdraw from shared state, sensitive writes,
+    paired asymmetry, public init.
+  - TON (Tact/FunC): receive handlers / per-op recv_internal
+    branches, sender checks, mint/burn/withdraw, set_code upgrade,
+    sensitive writes, paired asymmetry.
+  - Solidity: multi-level internal call graph (guard in a helper or
+    caller closes the callee path), access-matrix and fund-flow
+    summaries in result meta (also for Rust/Move/TON).
+  Structural findings dedupe against regex findings for the same bug
+  and suppress regex findings inside proven-guarded functions.
+  Benchmarks unchanged: USDC Ethereum 45/D, WETH Robinhood 0/F.
+  Honest limits: lightweight parsers, not compiler ASTs; macros not
+  expanded. Still not an audit. 229 tests.
+
 ## 1.4.0 — 2026-12-27
 - Deep Audit stage 1 for Solidity/EVM (`deep_audit.py`, stdlib only):
   lightweight structural parser (contracts, state variables, modifiers

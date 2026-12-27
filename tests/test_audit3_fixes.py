@@ -360,7 +360,7 @@ class SourceGuardWindows(unittest.TestCase):
                "public entry fun mint(_: &FakeCap, amount: u64, "
                "ctx: &mut TxContext) { coin::mint(amount, ctx); }\n}\n")
         r = app.scan_move(src)
-        self.assertIn("move-unguarded-mint", ids(r))
+        self.assertIn("deep-move-unguarded-mint", ids(r))
 
     def test_chainlink_staleness(self):
         src = ("pragma solidity 0.8.24;\ncontract T { function p() public "

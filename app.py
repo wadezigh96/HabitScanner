@@ -36,7 +36,7 @@ DISCLAIMER = ("Pattern + structural scanner only — not an audit. It flags "
               "a clean result does NOT guarantee the contract is safe. "
               "Get a professional audit before holding real funds.")
 
-VERSION = "1.4.0"
+VERSION = "1.5.0"
 SEV_WEIGHT = {"critical": 45, "high": 30, "medium": 14, "low": 5, "info": 0}
 CONF_FACTOR = {"high": 1.0, "medium": 0.75, "low": 0.45}
 SCAN_DEADLINE_SECONDS = 45.0
@@ -235,6 +235,72 @@ def find_lines(src, pattern, flags=0):
             out.append((i, ln))
     return out
 
+
+
+def _with_deep(findings, src, deep_fn, dedupe, suppress_ids, meta):
+    """Merge Deep Audit structural findings with regex findings.
+
+    Structural finding replaces the regex finding for the same bug in
+    the same function (no double deduction); regex findings inside a
+    function the structural pass proved guarded are suppressed."""
+    try:
+        deep_findings, deep_meta = deep_fn(src)
+    except Exception:
+        deep_findings, deep_meta = [], {"error": "deep audit parser failed"}
+    guarded = deep_meta.pop("_guarded_ranges", [])
+    deep_meta.pop("_nonreentrant_ranges", [])
+
+    def _in(line, ranges):
+        return bool(line) and any(lo <= line <= hi for lo, hi in ranges)
+
+    out = [x for x in findings
+           if not (x["id"] in suppress_ids and _in(x.get("line"), guarded))]
+    for df in deep_findings:
+        mapped = dedupe.get(df["id"], set())
+        lo = df.get("line") or 0
+        hi = df.pop("_end", None) or lo
+        if mapped:
+            out = [x for x in out if not (
+                x["id"] in mapped and x.get("line")
+                and lo <= x["line"] <= hi)]
+    meta = dict(meta)
+    meta["deep_audit"] = deep_meta
+    return out + deep_findings, meta
+
+
+_RUST_DEDUPE = {
+    "deep-rust-unguarded-mint": {"no-signer-check"},
+    "deep-rust-unguarded-withdraw": {"close-no-authority"},
+    "deep-rust-reinitialize": {"init-if-needed"},
+}
+_RUST_SUPPRESS = {"unchecked-account", "anchor-no-constraint",
+                  "close-no-authority", "init-if-needed",
+                  "near-privileged-no-auth", "soroban-missing-require-auth",
+                  "cosmwasm-missing-sender-check"}
+_MOVE_DEDUPE = {
+    "deep-move-unguarded-mint": {"move-unguarded-mint",
+                                 "aptos-move-unguarded-mint"},
+    "deep-move-unguarded-withdraw": {"move-unguarded-admin",
+                                     "move-public-entry-transfer",
+                                     "aptos-move-unguarded-admin"},
+    "deep-move-unguarded-sensitive-write": {"move-unguarded-admin",
+                                            "aptos-move-unguarded-admin"},
+    "deep-move-paired-unguarded": {"move-unguarded-admin",
+                                   "aptos-move-unguarded-admin"},
+    "deep-move-public-init": {"move-public-init"},
+}
+_MOVE_SUPPRESS = {"move-unguarded-mint", "move-unguarded-admin",
+                  "move-public-entry-transfer",
+                  "aptos-move-unguarded-mint", "aptos-move-unguarded-admin"}
+_TON_DEDUPE = {
+    "deep-ton-unguarded-handler": {"ton-source-unguarded-privileged"},
+    "deep-ton-unguarded-upgrade": {"ton-source-set-code",
+                                   "ton-source-unguarded-privileged"},
+    "deep-ton-unguarded-sensitive-write": {
+        "ton-source-unguarded-privileged"},
+    "deep-ton-paired-unguarded": {"ton-source-unguarded-privileged"},
+}
+_TON_SUPPRESS = {"ton-source-unguarded-privileged"}
 
 # ---------------------------------------------------------------- Solidity
 def scan_solidity(src):
@@ -808,7 +874,10 @@ def scan_rust(src):
                          "info", "medium", "",
                          "Program id binding is missing; deployment/config drift is likelier.",
                          "declare_id!(\"YourProgramId1111111111111111111111111111\");"))
-    return summarize("rust", f, {"lines": len(lines_of(src)), "anchor": is_anchor})
+    f, _meta = _with_deep(f, src, _deep_audit.deep_audit_rust,
+                          _RUST_DEDUPE, _RUST_SUPPRESS,
+                          {"lines": len(lines_of(src)), "anchor": is_anchor})
+    return summarize("rust", f, _meta)
 
 
 # ----------------------------------------------------------------- network
@@ -1267,9 +1336,15 @@ def _scan_proxy_implementation(chain, address, result):
             for _k in ("contracts", "functions_analyzed",
                        "state_variables", "modifiers",
                        "guarded_functions", "external_calls",
-                       "deep_findings"):
+                       "deep_findings", "call_graph_edges",
+                       "access_matrix_total", "fund_flow_total"):
                 if isinstance(_da.get(_k), int):
                     _cur[_k] = _cur.get(_k, 0) + _da[_k]
+            for _k in ("access_matrix", "fund_flow"):
+                _cur[_k] = ((_cur.get(_k) or []) +
+                            (_da.get(_k) or []))[:30]
+            for _k in ("language", "units_label"):
+                _cur.setdefault(_k, _da.get(_k))
             _cur["parser"] = _da.get("parser")
             _cur["includes_implementation"] = True
             result["meta"]["deep_audit"] = _cur
@@ -1704,7 +1779,10 @@ def scan_near_source(src):
                          "#[near_bindgen]\n#[derive(BorshDeserialize, BorshSerialize)]\npub struct Contract { /* ... */ }"))
     if _todo:
         f.append(_todo)
-    return summarize("near_source", f, {"lines": len(ls), "near_sdk": True})
+    f, _meta = _with_deep(f, src, _deep_audit.deep_audit_rust,
+                          _RUST_DEDUPE, _RUST_SUPPRESS,
+                          {"lines": len(ls), "near_sdk": True})
+    return summarize("near_source", f, _meta)
 
 
 def near_query(request_type, account_id):
@@ -2286,7 +2364,10 @@ def scan_move(src):
                          "event::emit(Minted { amount, recipient });"))
     if _todo:
         f.append(_todo)
-    return summarize("move", f, {"lines": len(ls)})
+    f, _meta = _with_deep(f, src, _deep_audit.deep_audit_move,
+                          _MOVE_DEDUPE, _MOVE_SUPPRESS,
+                          {"lines": len(ls)})
+    return summarize("move", f, _meta)
 
 
 # ------------------------------------------------------------------ Zcash
@@ -3189,8 +3270,10 @@ def scan_soroban_source(src):
             break
     if _todo:
         f.append(_todo)
-    return summarize("soroban_source", f,
-                     {"lines": len(ls), "soroban": True})
+    f, _meta = _with_deep(f, src, _deep_audit.deep_audit_rust,
+                          _RUST_DEDUPE, _RUST_SUPPRESS,
+                          {"lines": len(ls), "soroban": True})
+    return summarize("soroban_source", f, _meta)
 
 
 # ---------------------------------------------------------- Injective/INJ
@@ -3651,8 +3734,10 @@ def scan_cosmwasm_source(src):
             break
     if _todo:
         f.append(_todo)
-    return summarize("cosmwasm_source", f,
-                     {"lines": len(ls), "cosmwasm": True})
+    f, _meta = _with_deep(f, src, _deep_audit.deep_audit_rust,
+                          _RUST_DEDUPE, _RUST_SUPPRESS,
+                          {"lines": len(ls), "cosmwasm": True})
+    return summarize("cosmwasm_source", f, _meta)
 
 
 
@@ -4117,8 +4202,10 @@ def scan_ton_source(src):
         break
     if _todo:
         f.append(_todo)
-    return summarize("ton_source", f,
-                     {"lines": len(ls), "language": lang})
+    f, _meta = _with_deep(f, src, _deep_audit.deep_audit_ton,
+                          _TON_DEDUPE, _TON_SUPPRESS,
+                          {"lines": len(ls), "language": lang})
+    return summarize("ton_source", f, _meta)
 
 
 # ------------------------------------------------------------------- Aptos
@@ -4423,7 +4510,11 @@ def scan_aptos_move_source(src):
                 "assert!(signer::address_of(admin) == @admin, ENotAdmin);", i))
     if _todo:
         f.append(_todo)
-    return summarize("move", f, {"lines": len(ls), "aptos_move": True})
+    f, _meta = _with_deep(
+        f, src, lambda s_: _deep_audit.deep_audit_move(s_, aptos=True),
+        _MOVE_DEDUPE, _MOVE_SUPPRESS,
+        {"lines": len(ls), "aptos_move": True})
+    return summarize("move", f, _meta)
 
 
 # -------------------------------------------------------------------- Tron

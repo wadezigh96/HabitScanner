@@ -127,7 +127,7 @@ class TestTonSource(unittest.TestCase):
                "  send_raw_message(msg, 160);\n}\n")
         r = app.scan_ton_source(src)
         ids = {f["id"] for f in r["findings"]}
-        self.assertIn("ton-source-set-code", ids)
+        self.assertIn("deep-ton-unguarded-upgrade", ids)
         self.assertIn("ton-source-drain-mode", ids)
         self.assertIn("ton-source-no-throw-unless", ids)
 
@@ -137,6 +137,8 @@ class TestTonSource(unittest.TestCase):
         r = app.scan_ton_source(src)
         self.assertEqual(r["meta"]["language"], "Tact")
         self.assertNotIn("ton-source-set-code",
+                         {f["id"] for f in r["findings"]})
+        self.assertNotIn("deep-ton-unguarded-upgrade",
                          {f["id"] for f in r["findings"]})
 
 

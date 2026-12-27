@@ -86,9 +86,16 @@ def format_human(result, color=False, width=None, max_findings=None):
         lines.append(f"Coverage: {meta['coverage']}")
     da = meta.get("deep_audit") or {}
     if da.get("functions_analyzed") is not None:
-        lines.append(f"Deep audit: {da['functions_analyzed']} functions "
-                     f"analyzed, {da.get('contracts', 0)} contract(s), "
-                     f"{da.get('guarded_functions', 0)} guarded")
+        _am = da.get("access_matrix") or []
+        _unguarded = sum(1 for x in _am if not x.get("guarded"))
+        lines.append(
+            f"Deep audit ({da.get('language', 'source')}): "
+            f"{da['functions_analyzed']} functions analyzed, "
+            f"{da.get('contracts', 0)} {da.get('units_label', 'contract(s)')}, "
+            f"{da.get('guarded_functions', 0)} guarded, "
+            f"{da.get('access_matrix_total', len(_am))} sensitive public "
+            f"({_unguarded} unguarded in shown matrix), "
+            f"{da.get('fund_flow_total', 0)} fund-outflow")
     counts = result.get("counts") or {}
     if counts:
         order = ["critical", "high", "medium", "low", "info"]

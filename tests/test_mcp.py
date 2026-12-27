@@ -84,7 +84,7 @@ class Protocol(unittest.TestCase):
                                    "module a::b { public entry fun mint("
                                    "amount: u64, ctx: &mut TxContext) {} }"}})["result"]
         self.assertFalse(r["isError"])
-        self.assertIn("move-unguarded-mint",
+        self.assertIn("deep-move-unguarded-mint",
                       {f["id"] for f in r["structuredContent"]["findings"]})
         for tool in ("scan_near_contract", "scan_sui_package",
                      "scan_zcash_address"):
