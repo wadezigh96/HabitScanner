@@ -352,6 +352,7 @@ comfortably afford. Thank you for considering it.
 | Sui | `0x7785118345e88d599bc932569d866b195ba4b6b1da42fe16a2a98d40486dd8f5` |
 | NEAR | `ea9122066aeb4076e9c0908a9964c1b3fc049791d0957eab974465188493497c` |
 | Stellar (XLM) | `GARLNJ7P2563NA5RV2N5TIVY55AT4O7KENNAXS6GFRIVUYWIOEGAGRL2` |
+| TON | `UQCoaUJliLn8MqyMORFkHRk5vCW1nWfF_CDZHMW37CCaGJlR` |
 
 Please double-check the network and address before sending — crypto
 transfers cannot be reversed, and sending on the wrong network may

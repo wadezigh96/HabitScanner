@@ -1,10 +1,15 @@
 # Changelog
 
 ## Unreleased
+- CI flake root-caused and fixed: early POST rejects (413/429/403/
+  415/503/404) now drain the unread request body (bounded to just
+  past the 1MB cap, 2s timeout) after responding. Closing the
+  socket while a client was still sending a >1MB body raced into
+  client-side BrokenPipe instead of a readable 413.
 - README Support section: polite voluntary-donation wording (free
   forever, optional, no feature/priority promised) with a
   per-network address table (EVM, Solana, Zcash transparent, Sui,
-  NEAR, Stellar), each address format-verified before publishing.
+  NEAR, Stellar, TON), each address format-verified before publishing.
 - Flaky-test fix: performance tests now measure CPU time
   (`time.process_time`) instead of wall clock, which failed under
   loaded CI runners; deep-audit writer iteration is sorted for

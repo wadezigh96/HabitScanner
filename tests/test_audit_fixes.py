@@ -165,8 +165,14 @@ class HttpServer(unittest.TestCase):
                           r.headers["Content-Security-Policy"])
 
     def test_oversized_body_413(self):
-        code, _, _ = self._post("/api/scan", b"x" * (app.MAX_BODY_BYTES + 1))
-        self.assertEqual(code, 413)
+        # Regression: rejecting from headers + closing while the client
+        # is still sending 1MB raced into BrokenPipe on the client
+        # (flaked CI). The server must drain (bounded) so every client
+        # reliably reads the 413.
+        for _ in range(15):
+            code, _, _ = self._post("/api/scan",
+                                    b"x" * (app.MAX_BODY_BYTES + 1))
+            self.assertEqual(code, 413)
 
     def test_rate_limit_429(self):
         with mock.patch.object(app, "_RATE_PER_MIN", 2):

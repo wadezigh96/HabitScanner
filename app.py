@@ -5189,15 +5189,42 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self._send(404, json.dumps({"error": "not found"}))
 
+    def _reject(self, code, body, length=0, extra_headers=None):
+        """Send an error, then drain the unread request body (bounded).
+
+        Rejecting from the headers alone and closing the socket while the
+        client is still sending a large body races: the client can die
+        with BrokenPipe/ConnectionReset instead of ever reading the error
+        (this flaked CI: test_oversized_body_413). Draining up to just
+        past the body cap lets well-behaved clients finish sending and
+        read the response; anything larger is cut off, so a huge or
+        slow-drip body cannot hold the thread (2s socket timeout)."""
+        self._send(code, body, extra_headers=extra_headers)
+        remaining = min(max(length, 0), MAX_BODY_BYTES + 65536)
+        try:
+            self.connection.settimeout(2)
+            while remaining > 0:
+                chunk = self.rfile.read(min(65536, remaining))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+        except OSError:
+            pass
+
     def do_POST(self):
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = -1
         if self._path not in ("/api/scan", "/mcp"):
-            return self._send(404, json.dumps({"error": "not found"}))
+            return self._reject(404, json.dumps({"error": "not found"}),
+                                length)
         # Each scan fans out to public APIs: bound per-IP rate + concurrency
         # so this free service cannot be used as an amplification/DoS relay.
         if _rate_limited(self._client_ip()):
-            return self._send(429, json.dumps(
+            return self._reject(429, json.dumps(
                 {"error": "Rate limit: too many scans, retry in a minute."}),
-                extra_headers={"Retry-After": "60"})
+                length, extra_headers={"Retry-After": "60"})
         # Cross-site POST guard for BOTH endpoints: browser Origin must
         # match Host (non-browser clients send none), and the body must
         # be declared JSON (blocks simple-request form posts that would
@@ -5206,24 +5233,22 @@ class Handler(BaseHTTPRequestHandler):
         if origin:
             ohost = urllib.parse.urlparse(origin).netloc
             if ohost != self.headers.get("Host", ""):
-                return self._send(403, json.dumps(
-                    {"error": "Origin not allowed."}))
+                return self._reject(403, json.dumps(
+                    {"error": "Origin not allowed."}), length)
         ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip()
         if ctype != "application/json":
-            return self._send(415, json.dumps(
-                {"error": "Content-Type must be application/json."}))
-        try:
-            length = int(self.headers.get("Content-Length") or 0)
-        except ValueError:
-            length = -1
+            return self._reject(415, json.dumps(
+                {"error": "Content-Type must be application/json."}), length)
         if length < 0:
-            return self._send(400, json.dumps({"error": "Bad Content-Length."}))
+            return self._reject(400, json.dumps(
+                {"error": "Bad Content-Length."}))
         if length > MAX_BODY_BYTES:
-            return self._send(413, json.dumps(
-                {"error": f"Body too large (max {MAX_BODY_BYTES} bytes)."}))
+            return self._reject(413, json.dumps(
+                {"error": f"Body too large (max {MAX_BODY_BYTES} bytes)."}),
+                length)
         if not _SCAN_SLOTS.acquire(blocking=False):
-            return self._send(503, json.dumps(
-                {"error": "Scanner busy, retry in a few seconds."}))
+            return self._reject(503, json.dumps(
+                {"error": "Scanner busy, retry in a few seconds."}), length)
         try:
             payload = json.loads(self.rfile.read(length) or b"{}")
         except Exception:
