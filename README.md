@@ -393,7 +393,7 @@ comfortably afford. Thank you for considering it.
 
 | Network | Address |
 | --- | --- |
-| EVM | `0x82061dbe1cd647d046f1a9d0da4afdfc73494f34` |
+| EVM | `0x0ccbe6f3e9f993175172a50c65b644308d8812c1` |
 | Solana | `EqWf545EuM9grpHj4gVhckVEAr4qU6vTU5A2nXXYcKvR` |
 | Zcash (transparent) | `t1PjGQDziF9ETSzZYLLxmsJacjR9Rw65twZ` |
 | Sui | `0x7785118345e88d599bc932569d866b195ba4b6b1da42fe16a2a98d40486dd8f5` |

@@ -1,6 +1,8 @@
 # Changelog
 
 ## Unreleased
+- EVM donation address updated in the website footer and README Support table to
+  `0x0ccbe6f3e9f993175172a50c65b644308d8812c1`.
 - Bypass detection (Solidity Deep Audit): guards that look like access
   control but can be walked around are now flagged with specific
   remediation — parameter guards called with something other than
