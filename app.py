@@ -37,7 +37,7 @@ DISCLAIMER = ("Pattern + structural scanner only — not an audit. It flags "
               "a clean result does NOT guarantee the contract is safe. "
               "Get a professional audit before holding real funds.")
 
-VERSION = "1.6.2"
+VERSION = "1.6.3"
 SEV_WEIGHT = {"critical": 45, "high": 30, "medium": 14, "low": 5, "info": 0}
 CONF_FACTOR = {"high": 1.0, "medium": 0.75, "low": 0.45}
 SCAN_DEADLINE_SECONDS = 45.0
@@ -1364,6 +1364,88 @@ def _merge(result, extra):
                                 result["findings"] + extra, result["meta"]))
 
 
+def _label_cockroach(cockroach, target, target_address=None):
+    """Copy a cockroach result labelled with what was actually probed.
+
+    For proxies the verdicts are over the implementation source, not
+    the proxy shell users call — say so in the payload itself, so no
+    surface (web, CLI, MCP, API consumer) can misread them."""
+    cr = dict(cockroach or {})
+    cr.setdefault("agent", "cockroach")
+    cr.setdefault("mode", "local-simulation")
+    cr["live_attack"] = False
+    cr["target"] = target
+    if target_address:
+        cr["target_address"] = target_address
+    if target == "implementation":
+        cr["scope_note"] = (
+            "Verdicts are over the implementation source "
+            f"({target_address}), not the proxy shell.")
+    results = []
+    for r in cr.get("results") or []:
+        r = dict(r)
+        r.setdefault("target", target)
+        if target_address:
+            r.setdefault("target_address", target_address)
+        results.append(r)
+    cr["results"] = results
+    summary = {"confirmed": 0, "blocked": 0, "inconclusive": 0}
+    for r in results:
+        if r.get("verdict") in summary:
+            summary[r["verdict"]] += 1
+    cr["summary"] = summary
+    return cr
+
+
+def _cockroach_inconclusive(target, target_address, reason, remediation):
+    """Honest placeholder when a proxy target cannot be probed at all
+    (unverified implementation, unscanned diamond facets): an explicit
+    inconclusive verdict, never a silent null."""
+    return _label_cockroach({
+        "note": "Simulated against a structural state model of the "
+                "source. No transaction was sent and no deployed "
+                "contract was touched. Not an audit.",
+        "results": [{
+            "finding_id": "proxy-cockroach-inconclusive",
+            "family": "proxy", "scenario": "Proxy target not probed",
+            "target_function": None,
+            "actor": "attacker (unprivileged external account, "
+                     "no keys, no role)",
+            "preconditions": [],
+            "plan": [reason], "steps": [],
+            "verdict": "inconclusive", "expected_impact": "",
+            "evidence": reason, "source_line": None,
+            "remediation": remediation, "mode": "local-simulation"}]},
+        target, target_address)
+
+
+def _merge_cockroach(result, extra):
+    """Merge an extra labelled cockroach result into result meta,
+    keeping any shell verdicts and labelling them as the shell."""
+    cur = result["meta"].get("cockroach")
+    if not cur:
+        result["meta"]["cockroach"] = extra
+        return
+    cur = _label_cockroach(cur, cur.get("target") or "proxy shell",
+                           cur.get("target_address"))
+    merged = dict(cur)
+    merged["results"] = cur["results"] + extra["results"]
+    summary = {"confirmed": 0, "blocked": 0, "inconclusive": 0}
+    for r in merged["results"]:
+        if r.get("verdict") in summary:
+            summary[r["verdict"]] += 1
+    merged["summary"] = summary
+    targets = {r.get("target") for r in merged["results"]}
+    merged["target"] = ("implementation" if targets == {"implementation"}
+                        else "proxy shell + implementation"
+                        if "implementation" in targets else cur["target"])
+    notes = [n for n in (cur.get("scope_note"), extra.get("scope_note"))
+             if n]
+    if notes:
+        merged["scope_note"] = " ".join(dict.fromkeys(notes))
+    result["meta"]["cockroach"] = merged
+
+
 def _scan_proxy_implementation(chain, address, result,
                                prefetched_code=None):
     """If this is an EIP-1967 proxy, also scan the implementation contract
@@ -1408,6 +1490,15 @@ def _scan_proxy_implementation(chain, address, result,
                     "does not cover every facet.",
                     "// Verify every facet source + diamondCut authority "
                     "(multisig/timelock)."))
+                # Facet logic is not probed: say so in the cockroach
+                # verdict instead of leaving it absent/null.
+                _merge_cockroach(result, _cockroach_inconclusive(
+                    "diamond facets", address,
+                    f"Diamond proxy with {n} facet(s): facet sources "
+                    "were not probed by the cockroach agent, so no "
+                    "defense verdict is claimed for facet logic.",
+                    "// Verify every facet source, then paste it for a "
+                    "cockroach simulation."))
     _merge(result, extra)
     if isinstance(impl_res, Exception):
         _merge(result, [finding(
@@ -1501,6 +1592,14 @@ def _scan_proxy_implementation(chain, address, result,
             _cur["parser"] = _da.get("parser")
             _cur["includes_implementation"] = True
             result["meta"]["deep_audit"] = _cur
+        # The cockroach verdicts belong to the implementation source
+        # just scanned; carry them to the main result, labelled as
+        # such (minimal/EIP-1967/beacon all land here). Without this
+        # the proxy result reported meta.cockroach = null even
+        # though the implementation was probed.
+        _merge_cockroach(result, _label_cockroach(
+            impl_result["meta"].get("cockroach"),
+            "implementation", impl))
     else:
         if impl_errors:
             result["findings"].append(finding(
@@ -1518,6 +1617,17 @@ def _scan_proxy_implementation(chain, address, result,
             "// Verify the implementation source on Sourcify/Blockscout."))
         merged = summarize(result["kind"], result["findings"], result["meta"])
         result.update(merged)
+        # No verified implementation source = nothing to simulate.
+        # Explicit inconclusive, never a silent null.
+        _merge_cockroach(result, _cockroach_inconclusive(
+            "implementation", impl,
+            "Implementation source is not verified"
+            + (" (source providers failed to answer, so verified "
+               "status is unknown)" if impl_errors else "")
+            + f" ({impl}); the cockroach agent cannot simulate "
+              "defenses it cannot read, so no verdict is claimed.",
+            "// Verify the implementation source on "
+            "Sourcify/Blockscout, then rescan."))
 
 
 # ------------------------------------------------------------------ Solana

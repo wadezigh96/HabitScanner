@@ -103,7 +103,8 @@ def format_human(result, color=False, width=None, max_findings=None):
             "Cockroach agent (local simulation, no live attack): "
             f"{_s.get('confirmed', 0)} confirmed, "
             f"{_s.get('blocked', 0)} blocked, "
-            f"{_s.get('inconclusive', 0)} inconclusive")
+            f"{_s.get('inconclusive', 0)} inconclusive"
+            + (f" — {cr['scope_note']}" if cr.get("scope_note") else ""))
     counts = result.get("counts") or {}
     if counts:
         order = ["critical", "high", "medium", "low", "info"]

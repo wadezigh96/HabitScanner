@@ -8,8 +8,11 @@ import os
 import sys
 import time
 import unittest
+import urllib.error
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+import app  # noqa: E402
 import cockroach_agent  # noqa: E402
 import deep_audit  # noqa: E402
 
@@ -199,6 +202,131 @@ class Cockroach(unittest.TestCase):
         out = cockroach_agent.probe_source(src, findings)
         with_fix = [r for r in out["results"] if r["remediation"]]
         self.assertTrue(with_fix)
+
+
+class ProxyCockroach(unittest.TestCase):
+    """v1.6.3: proxy results must carry the cockroach verdicts over
+    the implementation source, labelled as such — live gap was
+    meta.cockroach = null on a Base minimal proxy whose
+    implementation had been probed. Unverified implementation (or
+    unscanned diamond facets) = explicit inconclusive, never null.
+    """
+
+    def _minimal_proxy_scan(self, impl_src):
+        impl = "5d" * 20
+        clone = "0x363d3d373d3d3d363d73" + impl + \
+            "5af43d82803e903d91602b57fd5bf3"
+
+        def fake(url, payload=None, timeout=15, **k):
+            if "sourcify" in url:
+                if impl in url and impl_src:
+                    return {"sources": [{"name": "I.sol",
+                                         "content": impl_src}]}
+                raise urllib.error.HTTPError(url, 404, "nf", None, None)
+            if "blockscout" in url:
+                raise urllib.error.HTTPError(url, 404, "nf", None, None)
+            if payload.get("method") == "eth_getCode":
+                return {"result": clone}
+            return {"result": "0x" + "0" * 64}
+        with mock.patch.object(app, "http_json", fake):
+            return app.scan_evm_address("base", "0x" + "4" * 40), \
+                "0x" + impl
+
+    def test_minimal_proxy_vuln_impl_confirmed_labelled(self):
+        r, impl = self._minimal_proxy_scan(VULN[0][2])
+        cr = r["meta"]["cockroach"]
+        self.assertIsNotNone(cr)
+        self.assertFalse(cr["live_attack"])
+        self.assertEqual(cr["target"], "implementation")
+        self.assertEqual(cr["target_address"], impl)
+        self.assertIn("implementation source", cr["scope_note"])
+        self.assertIn("not the proxy shell", cr["scope_note"])
+        self.assertGreaterEqual(cr["summary"]["confirmed"], 1)
+        self.assertTrue(all(x["target"] == "implementation"
+                            for x in cr["results"]))
+
+    def test_minimal_proxy_safe_impl_blocked_not_confirmed(self):
+        r, impl = self._minimal_proxy_scan(SAFE[0][2])
+        cr = r["meta"]["cockroach"]
+        self.assertEqual(cr["target"], "implementation")
+        self.assertEqual(cr["summary"]["confirmed"], 0)
+        self.assertGreaterEqual(cr["summary"]["blocked"], 1)
+
+    def test_unverified_impl_inconclusive_not_null(self):
+        r, impl = self._minimal_proxy_scan(None)
+        cr = r["meta"]["cockroach"]
+        self.assertIsNotNone(cr)
+        self.assertEqual(cr["target"], "implementation")
+        self.assertEqual(cr["target_address"], impl)
+        self.assertEqual(cr["summary"],
+                         {"confirmed": 0, "blocked": 0,
+                          "inconclusive": 1})
+        self.assertIn("not verified", cr["results"][0]["evidence"])
+
+    def test_eip1967_shell_and_impl_both_labelled(self):
+        impl = "0x" + "2" * 40
+
+        def fake(url, payload=None, timeout=15, **k):
+            if payload and payload.get("method") == "eth_getStorageAt":
+                return {"result": "0x" + "0" * 24 + "2" * 40}
+            raise Exception("no")
+        with mock.patch.object(app, "http_json", fake), \
+             mock.patch.object(
+                 app, "fetch_evm_source_status",
+                 side_effect=[(SAFE[0][2], "Sourcify", []),
+                              (VULN[0][2], "Sourcify", [])]):
+            r = app.scan_evm_address("ethereum", "0x" + "1" * 40)
+        cr = r["meta"]["cockroach"]
+        self.assertEqual(cr["target"], "proxy shell + implementation")
+        targets = {x["target"] for x in cr["results"]}
+        self.assertEqual(targets, {"proxy shell", "implementation"})
+        impl_hits = [x for x in cr["results"]
+                     if x["target"] == "implementation"
+                     and x["verdict"] == "confirmed"]
+        self.assertTrue(impl_hits)
+
+    def test_beacon_impl_cockroach_carried(self):
+        beacon = "0x" + "b" * 40
+        impl = "0x" + "c" * 40
+        result = app.summarize("evm", [], {"chain": "ethereum"})
+
+        def rpc(chain, method, params):
+            if method == "eth_getStorageAt":
+                slot = params[1]
+                if slot == app._BEACON_SLOT:
+                    return {"result": "0x" + "0" * 24 + "b" * 40}
+                return {"result": "0x" + "0" * 64}
+            if method == "eth_call" and params[0].get("to") == beacon:
+                return {"result": "0x" + "0" * 24 + "c" * 40}
+            return {"result": "0x"}
+        with mock.patch.object(app, "_evm_rpc", rpc), \
+             mock.patch.object(app, "fetch_evm_source_status",
+                               return_value=(VULN[0][2], "Sourcify", [])):
+            app._scan_proxy_implementation(
+                "ethereum", "0x" + "1" * 40, result,
+                prefetched_code="0x6000")
+        cr = result["meta"]["cockroach"]
+        self.assertEqual(cr["target"], "implementation")
+        self.assertEqual(cr["target_address"], impl)
+        self.assertGreaterEqual(cr["summary"]["confirmed"], 1)
+
+    def test_diamond_facets_inconclusive_labelled(self):
+        result = app.summarize("evm", [], {"chain": "ethereum"})
+        # facets(): offset word + length word (2) + facet words
+        facets = "0x" + "0" * 62 + "20" + "0" * 63 + "2" + "0" * 128
+
+        def rpc(chain, method, params):
+            if method == "eth_call":
+                return {"result": facets}
+            return {"result": "0x" + "0" * 64}
+        with mock.patch.object(app, "_evm_rpc", rpc):
+            app._scan_proxy_implementation(
+                "ethereum", "0x" + "1" * 40, result,
+                prefetched_code="0x6000")
+        cr = result["meta"]["cockroach"]
+        self.assertEqual(cr["summary"]["inconclusive"], 1)
+        self.assertEqual(cr["results"][0]["target"], "diamond facets")
+        self.assertIn("not probed", cr["results"][0]["evidence"])
 
 
 if __name__ == "__main__":

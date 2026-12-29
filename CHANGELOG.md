@@ -1,6 +1,16 @@
 # Changelog
 
 ## Unreleased
+- Cockroach on proxies (v1.6.3): proxy results now carry
+  `meta.cockroach` from the implementation scan, labelled
+  `target: implementation` with a scope note that verdicts are over
+  the implementation source, not the proxy shell (minimal clone,
+  EIP-1967 and beacon paths; a verified shell's own verdicts are
+  kept and labelled `proxy shell`). Live gap fixed: the reported
+  Base minimal proxy returned `meta.cockroach = null` although its
+  implementation had been probed. An unverified implementation —
+  or diamond facets, which are not probed — now returns an
+  explicit inconclusive cockroach verdict instead of null.
 - Cockroach agent: local defense-testing simulation for Solidity
   source. Per finding it builds a precise attack plan (actor,
   preconditions, steps, expected impact) and replays it against a
