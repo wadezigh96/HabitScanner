@@ -30,6 +30,10 @@ cli.py         CLI (scan/kinds/version); same handle_scan() path,
 - `deep_audit.py` — structural source analysis for Deep Audit
   stages 1–2 (Solidity, Rust, Move, TON); stdlib only, linear-time
   parsing.
+- `cockroach_agent.py` — local defense-testing simulation for
+  Solidity source: per-finding attack plans replayed against a
+  deterministic state model (confirmed / blocked / inconclusive).
+  Simulation only; no transaction is sent.
 - `app.py` — web server, JSON API, all 16 scan kinds, scoring,
   rate limiting, caching. ~5k lines, stdlib only.
 - `mcp_server.py` — MCP JSON-RPC 2.0 server, 14 tools, stdio and
@@ -43,23 +47,30 @@ cli.py         CLI (scan/kinds/version); same handle_scan() path,
 
 1. **Validate** — kind allowlist, per-chain address format and
    checksum (base58check, bech32, strkey CRC16, TON friendly-address
-   CRC16, …), key-material rejection (seed phrases, private keys,
-   `suiprivkey1…`, Stellar `S…` secrets).
+   CRC16, …), rejection of recognized key material (seed phrases,
+   private keys, `suiprivkey1…`, Stellar `S…` secrets) — a safety
+   net, not a guarantee that every secret format is detected.
 2. **Cache lookup** — complete address scans are cached 2 minutes,
    keyed per kind + chain + address (case-sensitive where the chain
    is). Validation runs before the cache, so malformed input is never
-   served a cached answer. Partial and unscored results are not
+   served a cached answer. Partial (but scored) results are cached
+   60 seconds and stay labelled partial, so a retry after an upstream
+   outage does not re-pay full latency; unscored results are never
    cached.
 3. **Fetch** — keyless public upstreams only (see table). HTTPS only,
    same-host redirects only, 8 MB response cap, one transient retry,
    never retry on 429. Several chains have a fallback upstream.
 4. **Check** — authority/metadata checks for address scans; pattern
    checks for source (comments/strings/interfaces stripped first,
-   line numbers preserved, guard windows are per-function). Solidity
-   additionally runs Deep Audit stage 1 (`deep_audit.py`): a
-   lightweight structural parser (contracts/state/modifiers/functions)
-   with per-function and cross-function checks, deduped against the
-   pattern findings. It is not a compiler AST.
+   line numbers preserved, guard windows are per-function). Pasted or
+   verified source additionally runs Deep Audit stages 1–2
+   (`deep_audit.py`, Solidity/Rust/Move/TON): a lightweight structural
+   parser with per-function and cross-function checks, deduped
+   against the pattern findings; Solidity source also gets
+   cockroach-agent
+   simulation verdicts per finding (`cockroach_agent.py`, labelled
+   with their scope — e.g. proxy verdicts are over the implementation
+   source). Neither is a compiler AST or a live attack.
 5. **Score** — severity × confidence deductions, grade caps,
    coverage label, or an honest no-score result
    ([SCORING.md](SCORING.md)).
@@ -67,9 +78,11 @@ cli.py         CLI (scan/kinds/version); same handle_scan() path,
    Never the address, never pasted source. (stderr because MCP stdio
    uses stdout as its protocol channel.)
 
-A 45-second deadline bounds each scan end to end; slow upstreams
-produce an honest `api-unavailable` / partial result instead of
-hanging.
+A hard 45-second deadline bounds each scan end to end: the scan runs
+in a worker and the caller waits at most the deadline plus 1s grace.
+An overrun returns an honest unscored `scan-timeout` result (coverage
+labelled partial) instead of hanging, while the finished worker
+result is cached briefly so a retry usually reads it instantly.
 
 ## Upstreams (all keyless)
 
@@ -108,6 +121,10 @@ data — so abuse is bounded instead:
   frame-deny, HSTS, COOP. All interpolated values are HTML-escaped.
 - No SSRF surface: upstream hosts are fixed in code; user input never
   becomes a URL host.
+- MCP: JSON-RPC notifications (no `id`) are never executed or
+  answered (a notification `tools/call` runs no scan); echoed
+  method/tool/argument names in errors are capped at 64 chars; stdio
+  lines are capped at 1,000,000 chars.
 
 ## Deployment
 
@@ -118,7 +135,7 @@ endpoint.
 
 ## Testing
 
-`python3 -m unittest discover -s tests` — 236 tests, all upstreams
-mocked, no network. Regression tests exist for every honesty rule in
+`python3 -m unittest discover -s tests` — the current unittest
+suite, all upstreams mocked, no network. Regression tests exist for every honesty rule in
 [SCORING.md](SCORING.md) (unscored wrong-paste paths, grade caps,
 partial-never-cached, rate-limit IP handling, …).

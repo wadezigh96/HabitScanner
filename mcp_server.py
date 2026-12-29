@@ -24,6 +24,18 @@ LATEST_PROTOCOL = SUPPORTED_PROTOCOLS[0]
 
 CHAINS = list(scanner.CHAINS)
 
+# Echoed client-supplied names (method/tool/argument/chain) are capped
+# so an error message cannot reflect an arbitrarily long string back.
+_ECHO_CAP = 64
+# One stdio line = one JSON-RPC message; cap it like the HTTP body so
+# a single line cannot grow without bound in memory. A max-size
+# pasted source (400k chars) fits comfortably.
+MAX_STDIO_LINE_CHARS = 1_000_000
+
+
+def _cap(value):
+    return str(value)[:_ECHO_CAP]
+
 TOOLS = [
     {
         "name": "scan_evm_contract",
@@ -505,7 +517,11 @@ def call_tool(name, args):
         raise ValueError("Tool arguments must be a JSON object.")
     extra = set(args) - _TOOL_ARGS[name]
     if extra:
-        raise ValueError(f"Unknown argument(s): {', '.join(sorted(extra))}")
+        names = sorted(str(e) for e in extra)
+        shown = ", ".join(_cap(e) for e in names[:8])
+        if len(names) > 8:
+            shown += f", ... (+{len(names) - 8} more)"
+        raise ValueError(f"Unknown argument(s): {shown}")
     # Route through handle_scan: same cache, deadline, validation and
     # logging as the web API (MCP must not bypass the cache).
     _addr_tools = {
@@ -521,7 +537,7 @@ def call_tool(name, args):
     if name == "scan_evm_contract":
         chain = args.get("chain", "ethereum")
         if not isinstance(chain, str) or chain not in scanner.CHAINS:
-            raise ValueError(f"Unsupported chain: {chain}. "
+            raise ValueError(f"Unsupported chain: {_cap(chain)}. "
                              f"Supported: {', '.join(CHAINS)}")
         return scanner.handle_scan(
             {"kind": "evm", "chain": chain,
@@ -552,7 +568,10 @@ def handle_mcp(message):
         return _error(None, -32600, "Invalid Request: expected a JSON object.")
     method = message.get("method")
     req_id = message.get("id")
-    is_notification = "id" not in message
+    if "id" not in message:
+        # Notification (JSON-RPC: no id): never execute it and never
+        # reply — including tools/call, which must not run a scan.
+        return None
     params = message.get("params") or {}
     if not isinstance(params, dict):
         return _error(req_id, -32602, "Invalid params: expected an object.")
@@ -574,8 +593,6 @@ def handle_mcp(message):
                 "Pattern scanner only — not an audit; a clean score does "
                 "not guarantee safety."),
         })
-    if method in ("notifications/initialized", "notifications/cancelled"):
-        return None
     if method == "ping":
         return _result(req_id, {})
     if method == "tools/list":
@@ -586,7 +603,7 @@ def handle_mcp(message):
         try:
             result = call_tool(name, args)
         except KeyError:
-            return _error(req_id, -32602, f"Unknown tool: {name}")
+            return _error(req_id, -32602, f"Unknown tool: {_cap(name)}")
         except ValueError as e:  # our validation messages are safe to show
             return _result(req_id, {
                 "content": [{"type": "text", "text": f"Scan failed: {e}"}],
@@ -604,16 +621,31 @@ def handle_mcp(message):
             "structuredContent": result,
             "isError": False,
         })
-    if is_notification:
-        return None  # unknown notifications are ignored
-    return _error(req_id, -32601, f"Method not found: {method}")
+    return _error(req_id, -32601, f"Method not found: {_cap(method)}")
 
 
 def serve_stdio(stdin=None, stdout=None):
     """MCP stdio transport: one JSON-RPC message per line."""
     stdin = stdin or sys.stdin
     stdout = stdout or sys.stdout
-    for line in stdin:
+    while True:
+        line = stdin.readline(MAX_STDIO_LINE_CHARS + 1)
+        if not line:
+            break
+        if len(line) > MAX_STDIO_LINE_CHARS and not line.endswith("\n"):
+            # Overlong line: drain to its newline (bounded chunks),
+            # reject it, and keep serving the next message.
+            while True:
+                chunk = stdin.readline(MAX_STDIO_LINE_CHARS + 1)
+                if not chunk or chunk.endswith("\n"):
+                    break
+            response = _error(
+                None, -32600,
+                f"Invalid Request: message too large "
+                f"(max {MAX_STDIO_LINE_CHARS} chars per line).")
+            stdout.write(json.dumps(response) + "\n")
+            stdout.flush()
+            continue
         line = line.strip()
         if not line:
             continue

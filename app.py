@@ -37,7 +37,7 @@ DISCLAIMER = ("Pattern + structural scanner only — not an audit. It flags "
               "a clean result does NOT guarantee the contract is safe. "
               "Get a professional audit before holding real funds.")
 
-VERSION = "1.6.3"
+VERSION = "1.6.4"
 SEV_WEIGHT = {"critical": 45, "high": 30, "medium": 14, "low": 5, "info": 0}
 CONF_FACTOR = {"high": 1.0, "medium": 0.75, "low": 0.45}
 SCAN_DEADLINE_SECONDS = 45.0
@@ -45,27 +45,60 @@ MAX_BODY_BYTES = 1_000_000        # HTTP request body cap
 MAX_SOURCE_CHARS = 400_000        # pasted-source cap (regex CPU bound)
 MAX_UPSTREAM_BYTES = 8_000_000    # upstream response cap (memory bound)
 MAX_FINDINGS = 200
+BODY_READ_TIMEOUT_SECONDS = 10.0  # total slow-body budget (not per chunk)
+SOURCE_CPU_BUDGET_SECONDS = 8.0   # cooperative budget for regex loops
+MAX_DEEP_FUNCTIONS = 800          # above this, deep audit is skipped+labelled
+MAX_DEEP_CONTRACTS = 80
 # Nothing was actually scanned -> no score/grade (never a fake "A").
 UNSCORED_IDS = {"empty", "not-found", "no-code", "api-unavailable",
                 "zec-api-unavailable", "zec-shielded-uninspectable",
                 "not-program", "not-contract", "ton-plain-wallet", "ton-jetton-wallet",
                 "stellar-external-ref", "sui-unscanned-object", "sui-coin-object",
                 "authority-unverified", "scan-timeout",
+                "unrecognized-source",
                 "wrong-network"}
 # Findings that mean coverage is partial: grade is capped at C (see
 # summarize) and the result is cached only briefly (see handle_scan).
 PARTIAL_IDS = {"authority-unverified", "coverage-unverified",
-               "scan-timeout",
+               "scan-timeout", "diamond-proxy", "owner-unknown",
+               "deep-audit-skipped",
                "proxy-impl-unverified", "aptos-no-package-registry"}
 SEV_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
+
+
+_HEX64_RE = re.compile(r"\b(?:0x)?[0-9a-fA-F]{64}\b")
+
+
+def _redact_hex64(text):
+    """A bare 64-hex string in evidence may be a private key pasted by
+    mistake; never echo it back (tx hashes lose nothing by redaction)."""
+    return _HEX64_RE.sub("[redacted:64-hex]", str(text or ""))
+
+
+def _echo(value, cap=64):
+    """Cap user input echoed into an error message."""
+    return str(value)[:cap]
+
+
+def _env_int(name, default, lo, hi):
+    """Invalid env config must not crash the server at import/boot."""
+    try:
+        return max(lo, min(hi, int(os.environ.get(name, default))))
+    except (TypeError, ValueError):
+        return default
+
+
+class ScanBusyError(ValueError):
+    """All scan worker slots are busy (HTTP 503, not a bad request)."""
 
 
 def finding(fid, title, severity, confidence, evidence, why, fix, line=None):
     # Evidence/title may contain on-chain strings: cap hard (MCP consumers
     # are LLMs; see untrusted-data note in summarize).
-    return {"id": fid, "title": str(title)[:200], "severity": severity,
+    return {"id": fid, "title": _redact_hex64(title)[:200],
+            "severity": severity,
             "confidence": confidence, "line": line,
-            "evidence": (evidence or "").strip()[:300],
+            "evidence": _redact_hex64(evidence).strip()[:300],
             "why": why, "fix": fix}
 
 
@@ -83,13 +116,20 @@ def score(findings):
 
 
 def _coverage(findings, meta):
-    if meta.get("coverage"):
-        return meta["coverage"]
+    """Coverage can only be DOWNGRADED by findings, never locked to a
+    meta label set before a merge: a proxy shell scanned 'full' whose
+    implementation/diamond facets were not verified is partial."""
     ids = {f["id"] for f in findings}
-    if ids & PARTIAL_IDS:
+    declared = str(meta.get("coverage") or "")
+    if ids & PARTIAL_IDS or declared.startswith("partial"):
+        if declared and not declared.startswith(("partial", "full")):
+            return ("partial (some checks could not be verified; "
+                    + declared + ")")
         return "partial (some checks could not be verified)"
     if "source-unavailable" in ids or "unverified-source" in ids:
         return "address-only (source not available/verified)"
+    if declared:
+        return declared
     return "full for this scanner's checks"
 
 
@@ -109,6 +149,16 @@ def summarize(kind, findings, meta=None):
         meta["findings_total"] = len(findings)
         meta["findings_truncated"] = True
     shown = findings[:MAX_FINDINGS]
+    if len(findings) > MAX_FINDINGS:
+        # Partial/unscored markers must survive truncation: they are
+        # why the grade is capped, even under thousands of repeats.
+        _must = [x for x in findings
+                 if x["id"] in PARTIAL_IDS | UNSCORED_IDS][:50]
+        _must_ids = {id(x) for x in _must}
+        shown = sorted(
+            _must + [x for x in findings
+                     if id(x) not in _must_ids][:MAX_FINDINGS - len(_must)],
+            key=lambda f: (SEV_ORDER[f["severity"]], f["line"] or 0))
     if any(f["id"] in UNSCORED_IDS for f in findings):
         return {"kind": kind, "score": None, "grade": "—", "counts": counts,
                 "findings": shown, "meta": meta, "disclaimer": DISCLAIMER}
@@ -119,6 +169,7 @@ def summarize(kind, findings, meta=None):
     if counts.get("critical"):
         s = min(s, 54)
     if counts.get("high") or ids & PARTIAL_IDS or \
+            str(meta.get("coverage", "")).startswith("partial") or \
             ids & {"source-unavailable", "unverified-source"}:
         s = min(s, 74)
     grade = ("A" if s >= 90 else "B" if s >= 75 else "C" if s >= 55
@@ -213,16 +264,26 @@ def todo_finding(original_src, what="program"):
 
 
 def strip_rust_test_modules(src):
-    """Remove #[cfg(test)] mod ... { ... } blocks (balanced braces)."""
-    while True:
-        m = re.search(r"#\[cfg\(test\)\]\s*(?:pub\s+)?mod\s+\w+\s*\{", src)
-        if not m:
-            return src
+    """Remove #[cfg(test)] mod ... { ... } blocks (balanced braces).
+
+    Single pass: rescanning + re-concatenating the whole source per
+    test module was quadratic on files with many test modules."""
+    out, pos = [], 0
+    for m in re.finditer(
+            r"#\[cfg\(test\)\]\s*(?:pub\s+)?mod\s+\w+\s*\{", src):
+        if m.start() < pos:
+            continue  # nested inside an already-removed module
         depth, i = 1, m.end()
         while i < len(src) and depth:
             depth += {"{": 1, "}": -1}.get(src[i], 0)
             i += 1
-        src = src[:m.start()] + "\n" * src[m.start():i].count("\n") + src[i:]
+        out.append(src[pos:m.start()])
+        out.append("\n" * src[m.start():i].count("\n"))
+        pos = i
+    if not out:
+        return src
+    out.append(src[pos:])
+    return "".join(out)
 
 
 def lines_of(src):
@@ -238,6 +299,209 @@ def find_lines(src, pattern, flags=0):
     return out
 
 
+# ------------------------------------------------- source sanity / CPU
+_SECRET_LABEL_RE = re.compile(
+    r"(?i)\b(private[_\- ]?key|priv[_\- ]?key|secret[_\- ]?key|"
+    r"spending[_\- ]?key|signing[_\- ]?key)\b")
+_SEED_LABEL_RE = re.compile(
+    r"(?i)\b(seed[_\- ]?phrase|mnemonic(?:[_\- ]?phrase)?)\b")
+_SECRET_TOKEN_RE = re.compile(
+    r"\bsuiprivkey1[0-9a-z]{20,}\b|\bxprv[0-9A-Za-z]{50,}\b|"
+    r"\bsecret-extended-key\b")
+
+
+def _secret_finding(src):
+    """Clear key material in pasted source -> critical, never echoed.
+
+    A bare 64-hex hash is NOT flagged (tx/block hashes are normal);
+    the hex must sit next to an explicit private/secret-key label,
+    and labels about a hash/address/public key are excluded."""
+    if not src:
+        return None
+    hit = bool(_SECRET_TOKEN_RE.search(src))
+    if not hit:
+        for m in _SECRET_LABEL_RE.finditer(src):
+            window = src[m.end():m.end() + 160]
+            # privateKeyHash / private_key_address / ..._public: the
+            # label names a derivative, not the key itself.
+            if re.match(r"(?i)[_\-]?(hash|address|public|pubkey|id)\b",
+                        window):
+                continue
+            hexm = _HEX64_RE.search(window)
+            if hexm and not re.search(
+                    r"(?i)\b(hash|address|public)\b",
+                    window[:hexm.start()]):
+                hit = True
+                break
+    if not hit:
+        for m in _SEED_LABEL_RE.finditer(src):
+            window = src[m.end():m.end() + 400]
+            q = re.search(r'["\']([a-z]+(?: [a-z]+){11,23})["\']', window)
+            if q and len(q.group(1).split()) in (12, 15, 18, 21, 24):
+                hit = True
+                break
+    if not hit:
+        return None
+    return finding(
+        "secret-in-source",
+        "Private key / seed phrase material in pasted source",
+        "critical", "high", "[redacted: key material]",
+        "Key material in source (or pasted into a scanner) must be "
+        "treated as compromised: anyone who saw it can spend the funds.",
+        "// Remove it, rotate to a fresh wallet/key, and load keys from "
+        "a keystore/env at runtime — never from source.")
+
+
+_LANGUAGE_MARKERS = {
+    "solidity": r"pragma\s+solidity|\bcontract\s+\w+|\binterface\s+\w+|"
+                r"\blibrary\s+\w+|\bfunction\s+\w+\s*\(|"
+                r"\bconstructor\s*\(|\bmodifier\s+\w+|msg\.sender|"
+                r"\bevent\s+\w+\s*\(|\berror\s+\w+\s*\(|"
+                r"\bimport\s+(?:\{|\")",
+    "rust": r"\bfn\s+\w+\s*\(|\bstruct\s+\w+|\bimpl\b|"
+            r"\buse\s+\w+::|#\[|anchor_lang|AccountInfo|Signer",
+    "near_source": r"near_sdk|near_bindgen|env::|\bpub\s+fn\s+\w+\s*\(|"
+                   r"\bimpl\b|\bstruct\s+\w+",
+    "move": r"\bmodule\s+[\w:]+|\bfun\s+\w+\s*\(|\bstruct\s+\w+|"
+            r"\buse\s+\w+::|TxContext|signer::",
+    "ton_source": r"recv_internal|\bcontract\s+\w+\s*(?:with|\{)|"
+                  r"@stdlib|\bget\s+fun\s+\w+|send_raw_message|"
+                  r"throw_unless|\bfun\s+\w+\s*\(|method_id|"
+                  r"\bstruct\s+\w+\s*\{|\btrait\s+\w+|\breceive\s*\(",
+    "zcash_source": r"\bfn\s+\w+\s*\(|\bstruct\s+\w+|\bimpl\b|"
+                    r"\buse\s+\w+::|zcash|sapling|orchard|"
+                    r"UnifiedAddress|transparent",
+    "soroban_source": r"soroban|#\[contract|\bpub\s+fn\s+\w+\s*\(|"
+                      r"\bEnv\b|require_auth",
+    "cosmwasm_source": r"cosmwasm|DepsMut|MessageInfo|"
+                       r"\bfn\s+\w+\s*\(|entry_point",
+}
+
+
+def _unrecognized_finding(kind, src, label):
+    """Garbage / wrong-language paste: no functions and no language
+    markers means nothing was scanned — unscored, never 100/A."""
+    pattern = _LANGUAGE_MARKERS.get(kind)
+    if not pattern or re.search(pattern, src):
+        return None
+    return finding(
+        "unrecognized-source",
+        f"Source not recognized as {label} — nothing was scanned",
+        "medium", "high", "",
+        "No functions or language markers for this scanner were found, "
+        "so no checks ran. This is not a clean result.",
+        f"// Paste actual {label} source, or pick the matching scan kind.")
+
+
+def _source_gate(kind, src, label):
+    """(secret_finding, unrecognized_finding) for a pasted source."""
+    return _secret_finding(src), _unrecognized_finding(kind, src, label)
+
+
+class _CpuBudget:
+    """Cooperative deadline for heavy regex loops: check(i) is cheap
+    (clock read every 128 iterations) and returns True once spent."""
+
+    def __init__(self, seconds=None):
+        self.limit = (SOURCE_CPU_BUDGET_SECONDS if seconds is None
+                      else seconds)
+        self.start = time.monotonic()
+        self.truncated = False
+
+    def check(self, i):
+        if i % 128 == 0 and time.monotonic() - self.start > self.limit:
+            self.truncated = True
+            return True
+        return False
+
+    def finding(self):
+        return finding(
+            "coverage-unverified",
+            "Source analysis truncated (CPU budget)",
+            "medium", "high", "",
+            "This source has so many functions/patterns that analysis "
+            "stopped at the CPU budget; later code was not checked.",
+            "// Split the file or paste the relevant contract/module.")
+
+
+def _count_capped(pattern, src, cap):
+    n = 0
+    for _ in re.finditer(pattern, src):
+        n += 1
+        if n > cap:
+            break
+    return n
+
+
+def _deep_skip_reason(src):
+    """Cap what is handed to Deep Audit: past this many functions /
+    contracts the structural pass is skipped and labelled partial
+    instead of burning quadratic CPU."""
+    fns = _count_capped(
+        r"\b(?:function|fn|fun)\s+\w+\s*\(|recv_internal|"
+        r"\bconstructor\s*\(", src, MAX_DEEP_FUNCTIONS)
+    if fns > MAX_DEEP_FUNCTIONS:
+        return f">{MAX_DEEP_FUNCTIONS} functions"
+    units = _count_capped(
+        r"\b(?:contract|module|impl)\s+[\w:]+", src, MAX_DEEP_CONTRACTS)
+    if units > MAX_DEEP_CONTRACTS:
+        return f">{MAX_DEEP_CONTRACTS} contracts/modules"
+    return None
+
+
+def _deep_skipped_finding(reason):
+    return finding(
+        "deep-audit-skipped",
+        "Deep Audit skipped: source too large for structural pass",
+        "medium", "high", reason,
+        "Pattern checks ran, but the structural (call-graph / access-"
+        "matrix) pass was skipped to bound CPU, so cross-function "
+        "bugs may be missed.",
+        "// Paste one contract/module at a time for the full pass.")
+
+
+def _merged_ranges(ranges):
+    """Sorted, merged [lo, hi] ranges + starts, for bisect lookups
+    (the old any() scan per finding was quadratic in range count)."""
+    merged = []
+    for lo, hi in sorted((lo or 0, hi or lo or 0) for lo, hi in ranges):
+        if merged and lo <= merged[-1][1] + 1:
+            merged[-1][1] = max(merged[-1][1], hi)
+        else:
+            merged.append([lo, hi])
+    return merged, [r[0] for r in merged]
+
+
+def _in_ranges(line, merged_starts):
+    if not line:
+        return False
+    merged, starts = merged_starts
+    i = bisect.bisect_right(starts, line) - 1
+    return i >= 0 and merged[i][0] <= line <= merged[i][1]
+
+
+def _dedupe_deep(findings, deep_findings, dedupe, suppress_ids, guarded):
+    """Drop regex findings superseded/suppressed by deep findings,
+    in O((n+m) log m) instead of filtering the list per deep finding."""
+    guarded_idx = _merged_ranges(guarded)
+    by_mapped = {}
+    for df in deep_findings:
+        lo = df.get("line") or 0
+        hi = df.pop("_end", None) or lo
+        for mapped_id in dedupe.get(df["id"], ()):  # ids this replaces
+            by_mapped.setdefault(mapped_id, []).append((lo, hi))
+    mapped_idx = {k: _merged_ranges(v) for k, v in by_mapped.items()}
+    out = []
+    for x in findings:
+        line = x.get("line")
+        if x["id"] in suppress_ids and _in_ranges(line, guarded_idx):
+            continue
+        idx = mapped_idx.get(x["id"])
+        if idx and _in_ranges(line, idx):
+            continue
+        out.append(x)
+    return out
+
 
 def _with_deep(findings, src, deep_fn, dedupe, suppress_ids, meta):
     """Merge Deep Audit structural findings with regex findings.
@@ -245,30 +509,21 @@ def _with_deep(findings, src, deep_fn, dedupe, suppress_ids, meta):
     Structural finding replaces the regex finding for the same bug in
     the same function (no double deduction); regex findings inside a
     function the structural pass proved guarded are suppressed."""
+    meta = dict(meta)
+    skip = _deep_skip_reason(src)
+    if skip:
+        meta["deep_audit"] = {"skipped": skip}
+        return findings + [_deep_skipped_finding(skip)], meta
     try:
         deep_findings, deep_meta = deep_fn(src)
     except Exception:
         deep_findings, deep_meta = [], {"error": "deep audit parser failed"}
     guarded = deep_meta.pop("_guarded_ranges", [])
     deep_meta.pop("_nonreentrant_ranges", [])
-
-    def _in(line, ranges):
-        return bool(line) and any(lo <= line <= hi for lo, hi in ranges)
-
-    out = [x for x in findings
-           if not (x["id"] in suppress_ids and _in(x.get("line"), guarded))]
-    for df in deep_findings:
-        mapped = dedupe.get(df["id"], set())
-        lo = df.get("line") or 0
-        hi = df.pop("_end", None) or lo
-        if mapped:
-            out = [x for x in out if not (
-                x["id"] in mapped and x.get("line")
-                and lo <= x["line"] <= hi)]
-    meta = dict(meta)
+    out = _dedupe_deep(findings, deep_findings, dedupe, suppress_ids,
+                       guarded)
     meta["deep_audit"] = deep_meta
     return out + deep_findings, meta
-
 
 _RUST_DEDUPE = {
     "deep-rust-unguarded-mint": {"no-signer-check"},
@@ -311,13 +566,19 @@ def scan_solidity(src):
         return summarize("solidity", [finding(
             "empty", "Empty source", "info", "high", "", "Nothing to scan.",
             "Paste Solidity source or scan a verified contract address.")])
-
+    _secret, _unrec = _source_gate("solidity", src, "Solidity")
+    if _unrec:
+        return summarize("solidity",
+                         ([_secret] if _secret else []) + [_unrec])
+    _budget = _CpuBudget()
     src = strip_comments(src)
     _lines = lines_of(src)
     _offs = _line_offsets(src)
     _ident_counts = {}
     for _w in re.findall(r"[A-Za-z_]\w*", src):
         _ident_counts[_w] = _ident_counts.get(_w, 0) + 1
+    if _secret:
+        f.append(_secret)
     _capped = bool(re.search(r"cap|maxSupply|MAX_SUPPLY|totalSupply\(\)\s*\+", src))
     pragma = re.search(r"pragma\s+solidity\s+([^;]+);", src)
 
@@ -353,27 +614,69 @@ def scan_solidity(src):
                              "0.8+ already checks overflow; SafeMath is dead weight and hides intent.",
                              "// Remove SafeMath; keep unchecked{} only where overflow is proven impossible."))
 
-    # --- reentrancy: external call / value transfer without guard
-    for i, ln in find_lines(src, r"\.call\s*(\{[^}]*\})?\s*\(|\.send\s*\(|\.transfer\s*\("):
+    # --- reentrancy: external call / value transfer without guard.
+    # CEI-safe code (state written BEFORE the call, nothing written
+    # after it in the function) is downgraded, not high: cross-function
+    # reentrancy is still possible, but the classic drain is not.
+    _reent = None
+    for _n, (i, ln) in enumerate(find_lines(
+            src, r"\.call\s*(\{[^}]{0,200}\})?\s*\(|\.send\s*\(|"
+                 r"\.transfer\s*\(")):
+        if _budget.check(_n):
+            break
         # token.transfer(to, amount) is ERC20, not an ETH transfer (1 arg).
-        if re.search(r"\.transfer\s*\([^)]*,", ln):
+        if re.search(r"\.transfer\s*\([^)]{0,500},", ln):
             continue
         # Guard must be on THIS function (modifier in its header, possibly
         # multi-line) — ReentrancyGuard inherited by another contract in
         # the same file does not protect this call.
         header = "\n".join(_lines[max(0, i - 7):i])
-        if "nonReentrant" not in header:
-            f.append(finding("reentrancy-risk",
-                             "External call / value transfer without reentrancy guard",
-                             "high", "medium", ln,
-                             "If state is updated after this call, a malicious receiver can re-enter and drain funds.",
-                             "// Checks-Effects-Interactions + guard:\n"
-                             "function withdraw() external nonReentrant {\n"
-                             "    uint256 amt = balances[msg.sender];\n"
-                             "    balances[msg.sender] = 0;          // effect first\n"
-                             "    (bool ok, ) = msg.sender.call{value: amt}(\"\");\n"
-                             "    require(ok, \"transfer failed\");\n}", i))
+        if "nonReentrant" in header:
+            continue
+        # Function body around the call: from its header to the
+        # brace-matched end, split at the call line.
+        _fstart = i - 1
+        for _j in range(i - 1, max(-1, i - 61), -1):
+            if re.search(r"\bfunction\s+\w+\s*\(|\bconstructor\s*\(",
+                         _lines[_j]):
+                _fstart = _j
+                break
+        _body = _function_window(_lines, _fstart, 80)
+        _col = re.search(r"\.(?:call|send|transfer)\s*(?:\{|\()", ln)
+        _line_off = sum(len(x) + 1
+                        for x in _lines[_fstart:i - 1])
+        _call_at = _line_off + (_col.start() if _col else 0)
+        _before, _after = _body[:_call_at], _body[_call_at:]
+        # State write (indexed / state-var), not a local declaration.
+        _write = (r"\w+\[[^\]]{0,80}\]\s*[-+]?=(?!=)|"
+                  r"(?:_\w+|total\w*|locked|paused)\s*[-+]?=(?!=)")
+        _cei = bool(re.search(_write, _before)) and \
+            not re.search(r"balances?\[[^\]]{0,80}\]\s*[-+]?=(?!=)|"
+                          r"totalSupply\s*[-+]?=(?!=)", _after)
+        _cand = finding(
+            "reentrancy-risk",
+            "External call / value transfer without reentrancy guard"
+            + (" (CEI order looks safe)" if _cei else ""),
+            "medium" if _cei else "high", "medium", ln,
+            ("State is written before this call (CEI), so the classic "
+             "same-function drain looks blocked; cross-function "
+             "reentrancy through other entry points is still possible "
+             "without a guard." if _cei else
+             "If state is updated after this call, a malicious receiver "
+             "can re-enter and drain funds."),
+            "// Checks-Effects-Interactions + guard:\n"
+            "function withdraw() external nonReentrant {\n"
+            "    uint256 amt = balances[msg.sender];\n"
+            "    balances[msg.sender] = 0;          // effect first\n"
+            "    (bool ok, ) = msg.sender.call{value: amt}(\"\");\n"
+            "    require(ok, \"transfer failed\");\n}", i)
+        if _reent is None or (_reent["severity"] != "high"
+                              and _cand["severity"] == "high"):
+            _reent = _cand
+        if _reent["severity"] == "high":
             break
+    if _reent:
+        f.append(_reent)
 
     # --- unchecked low-level call return
     for i, ln in find_lines(src, r"^\s*[\w\.\[\]()]+\.(call|send)\s*(\{[^}]*\})?\s*\("):
@@ -410,7 +713,9 @@ def scan_solidity(src):
                          "// Remove selfdestruct. Use a pause + governed withdrawal instead.", i))
 
     # --- unlimited / unguarded mint
-    for i, ln in find_lines(src, r"function\s+mint\w*\s*\("):
+    for _n, (i, ln) in enumerate(find_lines(src, r"function\s+mint\w*\s*\(")):
+        if _budget.check(_n):
+            break
         if ln.rstrip().endswith(";"):
             continue  # interface declaration, not an implementation
         window = _function_window(_lines, i - 1)
@@ -430,10 +735,13 @@ def scan_solidity(src):
                              "// Add an immutable MAX_SUPPLY cap checked inside mint().", i))
 
     # --- sensitive setters without access control (header may span lines)
-    for m in re.finditer(
+    for _n, m in enumerate(re.finditer(
             r"function\s+(set\w+|update\w+|change\w+|withdraw\w*|pause|unpause|"
-            r"upgrade\w*)\s*\([^)]*\)\s*(external|public)([^{;]*)([{;])",
-            src, re.S):
+            r"upgrade\w*)\s*\([^)]{0,2000}\)\s*(external|public)"
+            r"([^{;]{0,500})([{;])",
+            src, re.S)):
+        if _budget.check(_n):
+            break
         i = _line_no(_offs, m.start())
         ln = " ".join(m.group(0).split())[:200]
         if m.group(4) == ";":
@@ -461,21 +769,37 @@ def scan_solidity(src):
                              "guard _authorizeUpgrade with onlyOwner; disable initializers in constructor:\n"
                              "constructor() { _disableInitializers(); }", i))
             break
-    if re.search(r"function\s+initialize\s*\(", src) and not re.search(r"initializer\b", src):
-        for i, ln in find_lines(src, r"function\s+initialize\s*\("):
-            if ln.rstrip().endswith(";"):
+    for i, ln in find_lines(src, r"function\s+initialize\s*\("):
+        if ln.rstrip().endswith(";"):
+            continue  # interface declaration
+        _win = _function_window(_lines, i - 1)
+        _header = "\n".join(_lines[i - 1:i + 3])
+        if re.search(r"\b(re)?initializer\b", _header):
+            continue
+        if _GUARD_RE.search(_header) or re.search(
+                r"require\s*\(\s*msg\.sender\s*==", _win):
+            continue  # onlyOwner / role-gated initialize
+        # Hand-rolled once-flag: require(!flag); flag = true;
+        _flag = re.search(
+            r"require\s*\(\s*!\s*(\w+)\s*(?:,|\))|"
+            r"if\s*\(\s*(\w+)\s*\)\s*(?:revert|throw)|"
+            r"require\s*\(\s*(\w+)\s*==\s*false", _win)
+        if _flag:
+            _name = next(g for g in _flag.groups() if g)
+            if re.search(r"\b" + re.escape(_name) + r"\s*=\s*true\b",
+                         _win):
                 continue
-            f.append(finding("unprotected-initialize", "initialize() without initializer modifier",
-                             "critical", "medium", ln,
-                             "Anyone may re-initialize and seize ownership of an upgradeable contract.",
-                             "function initialize(address owner_) external initializer {\n"
-                             "    require(owner_ != address(0), \"zero owner\");\n"
-                             "    __Ownable_init(owner_);\n}\n"
-                             "// + constructor() { _disableInitializers(); }", i))
+        f.append(finding("unprotected-initialize", "initialize() without initializer modifier",
+                         "critical", "medium", ln,
+                         "Anyone may re-initialize and seize ownership of an upgradeable contract.",
+                         "function initialize(address owner_) external initializer {\n"
+                         "    require(owner_ != address(0), \"zero owner\");\n"
+                         "    __Ownable_init(owner_);\n}\n"
+                         "// + constructor() { _disableInitializers(); }", i))
 
     # --- timestamp / randomness
     for i, ln in find_lines(src, r"block\.timestamp|now\b"):
-        if re.search(r"random|winner|lottery|seed|%|keccak256", "\n".join(lines_of(src)[max(0, i-2):i+1])):
+        if re.search(r"random|winner|lottery|seed|%|keccak256", "\n".join(_lines[max(0, i-2):i+1])):
             f.append(finding("timestamp-randomness", "block.timestamp in randomness/selection logic",
                              "high", "medium", ln,
                              "Validators can nudge timestamps; outcomes become manipulable.",
@@ -497,7 +821,10 @@ def scan_solidity(src):
         break
 
     # --- zero-address checks on address setters / constructor-ish assignments
-    for i, ln in find_lines(src, r"function\s+\w+\s*\([^)]*address\s+(_?\w+)"):
+    for _n, (i, ln) in enumerate(find_lines(
+            src, r"function\s+\w+\s*\([^)]{0,1000}address\s+(_?\w+)")):
+        if _budget.check(_n):
+            break
         param = re.search(r"address\s+(_?\w+)", ln)
         body = _function_window(_lines, i - 1)
         if param and re.search(r"(owner|admin|treasury|recipient|vault|fee|to)\b", ln, re.I):
@@ -525,27 +852,55 @@ def scan_solidity(src):
                          "// Document invariants, prefer Solidity, add tests for edge cases.", i))
         break
 
-    # --- unchecked ERC20 transfer return
-    for i, ln in find_lines(src, r"^\s*[\w\.]+\.(transfer|transferFrom)\s*\("):
-        if "=" not in ln and "require" not in ln and "safeTransfer" not in ln:
-            f.append(finding("unchecked-erc20", "Unchecked ERC20 transfer return",
-                             "medium", "medium", ln,
-                             "Some tokens return false instead of reverting (or return nothing).",
-                             "// OpenZeppelin SafeERC20 (reverts on false/no return):\n"
-                             "using SafeERC20 for IERC20;\n"
-                             "IERC20(token).safeTransfer(to, amount);", i))
-            break
+    # --- unchecked ERC20 transfer return (incl. minified one-liners:
+    # the call need not start the line, only its statement)
+    for _m in re.finditer(
+            r"(?<![\w.])(?!(?:require|assert|if)\b)"
+            r"(?:\w+\([^)]{0,200}\)|\w+(?:\.\w+)?)"
+            r"\.(transfer|transferFrom)\s*\(",
+            src):
+        _seg_start = max(src.rfind(";", 0, _m.start()),
+                         src.rfind("{", 0, _m.start()),
+                         src.rfind("}", 0, _m.start())) + 1
+        _seg = src[_seg_start:_m.start()]
+        if re.search(r"\b(require|assert|if|return|safeTransfer)\b|=",
+                     _seg):
+            continue  # return value is checked / assigned
+        _args = src[_m.end():_m.end() + 500]
+        _close = _args.find(")")
+        if _close < 0:
+            continue
+        _commas = _args[:_close].count(",")
+        # ERC20 transfer(to, amt) / transferFrom(from, to, amt);
+        # payable(x).transfer(amt) is ETH (1 arg, no comma).
+        if (_m.group(1) == "transfer" and _commas < 1) or \
+                (_m.group(1) == "transferFrom" and _commas < 2):
+            continue
+        i = _line_no(_offs, _m.start())
+        f.append(finding("unchecked-erc20", "Unchecked ERC20 transfer return",
+                         "medium", "medium", _lines[i - 1],
+                         "Some tokens return false instead of reverting (or return nothing).",
+                         "// OpenZeppelin SafeERC20 (reverts on false/no return):\n"
+                         "using SafeERC20 for IERC20;\n"
+                         "IERC20(token).safeTransfer(to, amount);", i))
+        break
 
     # --- misalignment: unused imports / vars, inconsistent visibility
-    for m in re.finditer(r'import\s+(?:\{([^}]+)\}|"[^"]+"|\S+)\s*(?:from\s+"[^"]+")?;', src):
-        names = []
-        if m.group(1):
-            names = [n.strip().split(" as ")[-1] for n in m.group(1).split(",")]
+    # Manual brace scan (linear): a regex over a huge import list was
+    # quadratic, and bounding it silently dropped the check entirely.
+    for _n, m in enumerate(re.finditer(r"import\s*\{", src)):
+        if _budget.check(_n):
+            break
+        _end = src.find("}", m.end())
+        if _end < 0:
+            break
+        names = [n.strip().split(" as ")[-1]
+                 for n in src[m.end():_end].split(",")[:200]]
         for name in names:
             if name and _ident_counts.get(name, 0) <= 1:
                 line = _line_no(_offs, m.start())
                 f.append(finding("unused-import", f"Misalignment: unused import '{name}'",
-                                 "info", "high", m.group(0),
+                                 "info", "high", src[m.start():m.start() + 120],
                                  "Dead imports signal leftover code; reviewers can't tell what is live.",
                                  f"// Remove '{name}' from the import.", line))
     for i, ln in find_lines(src, r"^\s*(uint256|uint|address|bool|bytes32)\s+(private|internal|public)?\s*(_\w+|\w+)\s*;"):
@@ -556,7 +911,7 @@ def scan_solidity(src):
                              "info", "medium", ln,
                              "Unused state wastes deployment gas and suggests unfinished logic.",
                              "// Remove it, or wire it into the logic it was meant for.", i))
-    funcs = find_lines(src, r"function\s+\w+\s*\([^)]*\)\s*(external|public|internal|private)?")
+    funcs = find_lines(src, r"function\s+\w+\s*\([^)]{0,2000}\)\s*(external|public|internal|private)?")
     missing_vis = [(i, ln) for i, ln in funcs
                    if not re.search(r"\b(external|public|internal|private)\b", ln)
                    and "constructor" not in ln and not ln.rstrip().endswith(";")]
@@ -589,7 +944,7 @@ def scan_solidity(src):
                              "require(signer != address(0) && signer == expected, \"bad signature\");", i))
         break
     # --- abi.encodePacked hash collisions
-    for i, ln in find_lines(src, r"keccak256\s*\(\s*abi\.encodePacked\s*\(([^)]*)\)"):
+    for i, ln in find_lines(src, r"keccak256\s*\(\s*abi\.encodePacked\s*\(([^)]{0,500})\)"):
         if ln.count(",") >= 2:
             f.append(finding("encodepacked-collision",
                              "keccak256(abi.encodePacked(...)) with multiple arguments",
@@ -617,7 +972,7 @@ def scan_solidity(src):
                              "// Document who controls it (multisig/timelock) or remove it; "
                              "holders should verify it cannot target arbitrary wallets.", i))
         break
-    for i, ln in find_lines(src, r"function\s+(rescue|recover|sweep|withdrawTokens|withdrawERC20)\w*\s*\([^)]*\)\s*(external|public)"):
+    for i, ln in find_lines(src, r"function\s+(rescue|recover|sweep|withdrawTokens|withdrawERC20)\w*\s*\([^)]{0,1000}\)\s*(external|public)"):
         window = _function_window(_lines, i - 1)
         if _GUARD_RE.search(window) \
                 and re.search(r"transfer\s*\(\s*(msg\.sender|owner)", window):
@@ -631,9 +986,54 @@ def scan_solidity(src):
         break
         # --- Chainlink staleness, ERC4626/permit surface, interface reentrancy
     for i, ln in find_lines(src, r"latestRoundData\s*\("):
-        window = _function_window(_lines, max(0, i - 8))
-        if not re.search(r"(updatedAt|answeredInRound)\s*(<=|>=|<|>|==|!=)|"
-                         r"block\.timestamp\s*-\s*updatedAt", window):
+        if re.search(r"function\s+latestRoundData\s*\(", ln):
+            continue  # interface declaration, not a call
+        window = "\n".join(_lines[max(0, i - 4):i + 16])
+        # Tuple variable names are free: (,int256 p,,uint256 ts,) =
+        # feed.latestRoundData() — the 4th slot is updatedAt whatever
+        # it is called; a helper _checkStale(ts) also counts.
+        _vars = []
+        _tuple = re.search(r"\(([^()]{0,300})\)\s*=[^;]{0,120}"
+                           r"latestRoundData\s*\(", window) or \
+            re.search(r"latestRoundData\s*\(\s*\)\s*returns\s*"
+                      r"\(([^()]{0,300})\)", window)
+        if _tuple:
+            _parts = _tuple.group(1).split(",")
+            for _idx in (0, 3, 4):
+                if _idx < len(_parts):
+                    _nm = re.findall(r"[A-Za-z_]\w*", _parts[_idx])
+                    if _nm:
+                        _vars.append(_nm[-1])
+        _stale_ok = bool(re.search(
+            r"(updatedAt|answeredInRound)\s*(<=|>=|<|>|==|!=)|"
+            r"block\.timestamp\s*-\s*updatedAt", window))
+        for _v in _vars:
+            if _stale_ok:
+                break
+            if re.search(r"block\.timestamp\s*-\s*" + _v + r"\b|"
+                         r"\b" + _v + r"\s*(?:<=|>=|<|>|==|!=)|"
+                         r"\b" + _v + r"\s*\+\s*\w+\s*(?:<|>)", window):
+                _stale_ok = True
+                break
+            for _call in re.finditer(
+                    r"\b(\w+)\s*\(\s*" + _v + r"\b", window):
+                _helper = _call.group(1)
+                if _helper in ("require", "assert", "if", "return"):
+                    continue
+                _def = re.search(
+                    r"function\s+" + _helper +
+                    r"\s*\(([^)]{0,200})\)[^{;]{0,200}\{", src)
+                if not _def:
+                    continue
+                _params = re.findall(r"[A-Za-z_]\w*", _def.group(1))
+                _body = src[_def.end():_def.end() + 1200]
+                if _params and re.search(
+                        r"block\.timestamp[^;]{0,80}\b" + _params[-1] +
+                        r"\b|\b" + _params[-1] +
+                        r"\b[^;]{0,80}block\.timestamp", _body):
+                    _stale_ok = True
+                    break
+        if not _stale_ok:
             f.append(finding("chainlink-staleness",
                              "Chainlink latestRoundData without staleness check",
                              "high", "medium", ln,
@@ -641,9 +1041,12 @@ def scan_solidity(src):
                              "(uint80 roundId, int256 price,, uint256 updatedAt, uint80 answeredInRound) = feed.latestRoundData();\n"
                              "require(price > 0 && updatedAt != 0 && answeredInRound >= roundId && updatedAt <= block.timestamp && block.timestamp - updatedAt <= heartbeat, \"stale\");", i))
         break
-    for i, ln in find_lines(src, r"function\s+(deposit|mint|withdraw|redeem)\s*\([^)]*\)[^;{]*\{"):
-        if re.search(r"ERC4626|totalAssets|convertToShares|convertToAssets", src) and \
-                not re.search(r"virtual|_decimalsOffset|deadShares|MINIMUM_LIQUIDITY", src):
+    _is_4626 = bool(re.search(
+        r"ERC4626|totalAssets|convertToShares|convertToAssets", src)) and \
+        not re.search(r"virtual|_decimalsOffset|deadShares|MINIMUM_LIQUIDITY",
+                      src)
+    for i, ln in find_lines(src, r"function\s+(deposit|mint|withdraw|redeem)\s*\([^)]{0,1000}\)[^;{]{0,300}\{"):
+        if _is_4626:
             f.append(finding("erc4626-inflation",
                              "ERC4626 vault without visible inflation-attack mitigation",
                              "medium", "low", ln,
@@ -661,12 +1064,16 @@ def scan_solidity(src):
         break
     # Reentrancy through an interface-typed external call (no .call token):
     # state write after an external interface call in same function.
-    for m in re.finditer(r"function\s+(\w+)\s*\([^)]*\)\s*(?:external|public)[^{;]*\{", src):
+    for _n, m in enumerate(re.finditer(
+            r"function\s+(\w+)\s*\([^)]{0,2000}\)\s*(?:external|public)"
+            r"[^{;]{0,500}\{", src)):
+        if _budget.check(_n):
+            break
         i = _line_no(_offs, m.start())
         window = _function_window(_lines, i - 1, 60)
         if "nonReentrant" in window or "view" in m.group(0):
             continue
-        ext = re.search(r"\bI[A-Z]\w*\s*\([^)]*\)\s*\.\s*\w+\s*\(|\b\w+\.(transferFrom|safeTransferFrom|onERC721Received|flashLoan)\s*\(", window)
+        ext = re.search(r"\bI[A-Z]\w*\s*\([^)]{0,300}\)\s*\.\s*\w+\s*\(|\b\w+\.(transferFrom|safeTransferFrom|onERC721Received|flashLoan)\s*\(", window)
         if ext and re.search(r"balances?\[[^\]]+\]\s*[-+]?=", window[ext.end():]):
             f.append(finding("reentrancy-interface",
                              "External interface call before state update (reentrancy surface)",
@@ -677,10 +1084,15 @@ def scan_solidity(src):
     # --- Deep Audit stage 1: structural per-function / cross-function
     # checks, deduped against the regex findings above so one bug is
     # not counted twice (the structural finding wins: higher confidence).
-    try:
-        deep_findings, deep_meta = _deep_audit.deep_audit(src)
-    except Exception:
-        deep_findings, deep_meta = [], {"error": "deep audit parser failed"}
+    _skip = _deep_skip_reason(src)
+    if _skip:
+        deep_findings, deep_meta = [], {"skipped": _skip}
+        f.append(_deep_skipped_finding(_skip))
+    else:
+        try:
+            deep_findings, deep_meta = _deep_audit.deep_audit(src)
+        except Exception:
+            deep_findings, deep_meta = [], {"error": "deep audit parser failed"}
     _DEEP_DEDUPE = {
         "deep-unguarded-mint": {"unguarded-mint", "uncapped-mint"},
         "deep-uncapped-mint": {"uncapped-mint"},
@@ -710,27 +1122,31 @@ def scan_solidity(src):
     # that claim the opposite (e.g. USDC configureMinter onlyOwner).
     _gr = deep_meta.pop("_guarded_ranges", [])
     _nr = deep_meta.pop("_nonreentrant_ranges", [])
-    def _in_ranges(line, ranges):
-        return bool(line) and any(lo <= line <= hi for lo, hi in ranges)
+    _gr_idx, _nr_idx = _merged_ranges(_gr), _merged_ranges(_nr)
     f = [x for x in f if not (
         (x["id"] in ("unguarded-setter", "unguarded-mint",
                      "unprotected-initialize")
-         and _in_ranges(x.get("line"), _gr))
+         and _in_ranges(x.get("line"), _gr_idx))
         or (x["id"] in ("reentrancy-risk", "reentrancy-interface")
-            and _in_ranges(x.get("line"), _nr)))]
-    for df in deep_findings:
-        mapped = _DEEP_DEDUPE.get(df["id"], set())
-        if mapped:
-            lo, hi = df.get("line") or 0, df.pop("_end", None) or lo
-            f = [x for x in f if not (x["id"] in mapped and x.get("line")
-                                      and lo <= x["line"] <= hi)]
-        else:
-            df.pop("_end", None)
+            and _in_ranges(x.get("line"), _nr_idx)))]
+    f = _dedupe_deep(f, deep_findings, _DEEP_DEDUPE, set(), [])
+    if _budget.truncated:
+        f.append(_budget.finding())
     all_findings = f + deep_findings
     try:
         # Cockroach agent: local defense simulation per finding.
         # Never a live attack, never a transaction (see module docs).
-        cockroach = _cockroach.probe_source(src, all_findings)
+        # It deep-parses internally, so it is skipped with the deep
+        # pass on oversized sources (explicit inconclusive, not null).
+        if _skip:
+            cockroach = _cockroach_inconclusive(
+                "source", None,
+                f"Source too large for structural simulation ({_skip}); "
+                "cockroach verdicts were not produced.",
+                "// Paste one contract at a time for cockroach simulation.")
+        else:
+            cockroach = _cockroach.probe_source(
+                src, all_findings[:MAX_FINDINGS])
     except Exception:
         cockroach = {"agent": "cockroach", "mode": "local-simulation",
                      "live_attack": False,
@@ -767,12 +1183,19 @@ def scan_rust(src):
             r"cosmwasm_std|cosmwasm_schema|cw20|cw_storage_plus|"
             r"DepsMut|MessageInfo|#\[entry_point\]", src):
         return scan_cosmwasm_source(src)
+    _secret, _unrec = _source_gate("rust", src, "Rust/Anchor")
+    if _unrec:
+        return summarize("rust",
+                         ([_secret] if _secret else []) + [_unrec])
+    if _secret:
+        f.append(_secret)
     _todo = todo_finding(src)
     src = strip_rust_test_modules(strip_comments(src))
+    _ls = lines_of(src)
 
     # missing signer check: AccountInfo / UncheckedAccount without Signer
     for i, ln in find_lines(src, r"UncheckedAccount|AccountInfo<'info>"):
-        window = "\n".join(lines_of(src)[max(0, i - 3):i + 2])
+        window = "\n".join(_ls[max(0, i - 3):i + 2])
         if "Signer" not in window and "CHECK" not in window:
             f.append(finding("unchecked-account",
                              "Unchecked account without documented CHECK / signer validation",
@@ -788,7 +1211,7 @@ def scan_rust(src):
                          "Without Signer/is_signer, anyone can call privileged instructions.",
                          "pub authority: Signer<'info>,\n// native: if !account.is_signer { return Err(ProgramError::MissingRequiredSignature); }"))
     for i, ln in find_lines(src, r"is_signer"):
-        window = "\n".join(lines_of(src)[i - 1:i + 3])
+        window = "\n".join(_ls[i - 1:i + 3])
         if "if" not in ln and "require" not in window and "assert" not in window:
             f.append(finding("signer-not-enforced", "is_signer read but maybe not enforced",
                              "medium", "low", ln,
@@ -804,7 +1227,7 @@ def scan_rust(src):
                          "if account.owner != program_id { return Err(ProgramError::IncorrectProgramId); }"))
     if is_anchor:
         for i, ln in find_lines(src, r"pub\s+\w+:\s*Account<'info,\s*\w+>"):
-            window = "\n".join(lines_of(src)[max(0, i - 4):i])
+            window = "\n".join(_ls[max(0, i - 4):i])
             if "constraint" not in window and "has_one" not in window and "seeds" not in window:
                 f.append(finding("anchor-no-constraint",
                                  "Anchor account without constraint/has_one/seeds nearby",
@@ -815,7 +1238,7 @@ def scan_rust(src):
 
     # PDA issues
     for i, ln in find_lines(src, r"find_program_address|create_program_address"):
-        window = "\n".join(lines_of(src)[i - 1:i + 3])
+        window = "\n".join(_ls[i - 1:i + 3])
         if "bump" not in window and "find_program_address" in ln:
             f.append(finding("pda-bump", "PDA derived without storing/using canonical bump",
                              "medium", "low", ln,
@@ -859,7 +1282,7 @@ def scan_rust(src):
         break
     # CPI without program id check
     for i, ln in find_lines(src, r"\binvoke(_signed)?\s*\("):
-        window = "\n".join(lines_of(src)[max(0, i - 4):i + 2])
+        window = "\n".join(_ls[max(0, i - 4):i + 2])
         if "program_id" not in window and "CpiContext" not in window:
             f.append(finding("cpi-unchecked", "CPI invoke without visible program-id check",
                              "high", "low", ln,
@@ -867,9 +1290,10 @@ def scan_rust(src):
                              "// Verify target program id first, or use Anchor CpiContext with a typed Program<'info, T>.", i))
             break
     # close / lamport drain without authority
+    _has_signer = "Signer" in src
     for i, ln in find_lines(src, r"close\s*=\s*\w+|lamports\(\)\.borrow_mut\(\)\s*="):
-        window = "\n".join(lines_of(src)[max(0, i - 4):i + 1])
-        if "has_one" not in window and "constraint" not in window and "Signer" not in src:
+        window = "\n".join(_ls[max(0, i - 4):i + 1])
+        if "has_one" not in window and "constraint" not in window and not _has_signer:
             f.append(finding("close-no-authority", "Account close / lamport move without authority constraint",
                              "high", "low", ln,
                              "Anyone might close the account and take its lamports.",
@@ -907,7 +1331,7 @@ def scan_rust(src):
                          "declare_id!(\"YourProgramId1111111111111111111111111111\");"))
     f, _meta = _with_deep(f, src, _deep_audit.deep_audit_rust,
                           _RUST_DEDUPE, _RUST_SUPPRESS,
-                          {"lines": len(lines_of(src)), "anchor": is_anchor})
+                          {"lines": len(_ls), "anchor": is_anchor})
     return summarize("rust", f, _meta)
 
 
@@ -1205,7 +1629,7 @@ def fetch_evm_source_status(chain, address):
 
 def scan_evm_address(chain, address):
     if chain not in CHAINS:
-        raise ValueError(f"Unsupported chain: {chain}")
+        raise ValueError(f"Unsupported chain: {_echo(chain)}")
     address = (address or "").strip()
     # X Layer tools also write addresses as XKO + 40 hex (same bytes).
     if chain == "xlayer" and re.fullmatch(r"[Xx][Kk][Oo][0-9a-fA-F]{40}", address):
@@ -1577,6 +2001,20 @@ def _scan_proxy_implementation(chain, address, result,
         _da = impl_result["meta"].get("deep_audit")
         if _da:
             _cur = result["meta"].get("deep_audit") or {}
+            # Capture the shell side before summing into it:
+            # functions_analyzed was shell+implementation while
+            # functions_total stayed shell-only, so total could read
+            # SMALLER than analyzed. Total/skipped must merge the
+            # same way; when either side's total is unknown (deep
+            # audit skipped/error/deadline on that side) the merged
+            # total is honestly unknown (None) and partial.
+            _shell_total = _cur.get("functions_total")
+            _shell_skipped = _cur.get("functions_skipped")
+            _shell_partial = bool(_cur.get("partial")
+                                  or _cur.get("skipped")
+                                  or _cur.get("error"))
+            _shell_coverage = _cur.get("coverage")
+            _shell_known = "functions_analyzed" in _cur
             for _k in ("contracts", "functions_analyzed",
                        "state_variables", "modifiers",
                        "guarded_functions", "external_calls",
@@ -1584,6 +2022,39 @@ def _scan_proxy_implementation(chain, address, result,
                        "access_matrix_total", "fund_flow_total"):
                 if isinstance(_da.get(_k), int):
                     _cur[_k] = _cur.get(_k, 0) + _da[_k]
+            if not _shell_known and not _shell_partial:
+                # No shell deep-audit at all (e.g. minimal clone):
+                # the implementation counts are the whole story.
+                _total = _da.get("functions_total")
+                _skipped = _da.get("functions_skipped")
+            elif isinstance(_shell_total, int) and \
+                    isinstance(_da.get("functions_total"), int):
+                _total = _shell_total + _da["functions_total"]
+                _skipped = ((_shell_skipped or 0)
+                            + (_da.get("functions_skipped") or 0))
+            else:
+                _total = _skipped = None
+            _analyzed = _cur.get("functions_analyzed")
+            if isinstance(_total, int) and isinstance(_analyzed, int):
+                _total = max(_total, _analyzed)
+                _skipped = _total - _analyzed
+            _cur["functions_total"] = _total
+            _cur["functions_skipped"] = _skipped
+            _partial = bool(_shell_partial or _da.get("partial")
+                            or (isinstance(_skipped, int) and _skipped))
+            _cur["partial"] = _partial
+            if not _partial:
+                _cur["coverage"] = "full"
+            elif isinstance(_skipped, int) and _skipped:
+                _cur["coverage"] = \
+                    f"partial ({_skipped} functions skipped)"
+            elif _da.get("partial") and _da.get("coverage"):
+                _cur["coverage"] = _da["coverage"]
+            elif _shell_coverage and "partial" in _shell_coverage:
+                _cur["coverage"] = _shell_coverage
+            else:
+                _cur["coverage"] = \
+                    "partial (deep audit incomplete on one side)"
             for _k in ("access_matrix", "fund_flow"):
                 _cur[_k] = ((_cur.get(_k) or []) +
                             (_da.get(_k) or []))[:30]
@@ -1881,6 +2352,12 @@ def scan_near_source(src):
         return summarize("near_source", [finding(
             "empty", "Empty source", "info", "high", "", "Nothing to scan.",
             "Paste Rust/near-sdk source or scan a NEAR account address.")])
+    _secret, _unrec = _source_gate("near_source", src, "Rust/near-sdk")
+    if _unrec:
+        return summarize("near_source",
+                         ([_secret] if _secret else []) + [_unrec])
+    if _secret:
+        f.append(_secret)
     _todo = todo_finding(src, "contract")
     src = strip_rust_test_modules(strip_comments(src))
     ls = lines_of(src)
@@ -2496,6 +2973,12 @@ def scan_move(src):
                  r"use\s+aptos_framework::", src) \
             and not re.search(r"sui::|TxContext|UID", src):
         return scan_aptos_move_source(src)
+    _secret, _unrec = _source_gate("move", src, "Sui Move")
+    if _unrec:
+        return summarize("move",
+                         ([_secret] if _secret else []) + [_unrec])
+    if _secret:
+        f.append(_secret)
     _todo = todo_finding(src, "Move")
     src = strip_comments(src)
     ls = lines_of(src)
@@ -2505,18 +2988,33 @@ def scan_move(src):
         return "\n".join(ls[max(0, i - 1 - before):i + after])
 
     fun_rx = re.compile(
-        r"(?:^|[;{])\s*(public(?:\s*\((?:entry|package|friend)\))?\s+)?(entry\s+)?"
-        r"fun\s+(\w+)\s*(?:<[^>]*>)?\s*\(([^)]*)\)", re.S | re.M)
-    for m in fun_rx.finditer(src):
+        r"(?:^|[;{])\s*(public(?:\s*\((entry|package|friend)\))?\s+)?"
+        r"(entry\s+)?"
+        r"fun\s+(\w+)\s*(?:<[^>]{0,300}>)?\s*\(([^)]{0,2000})\)",
+        re.S | re.M)
+    # Cap abilities precomputed once: searching the whole source for
+    # every function's cap struct was quadratic.
+    _cap_abilities = {}
+    for _dm in re.finditer(
+            r"struct\s+(\w*Cap)\b[^/{;]{0,200}has\s+([^{;]{1,200})",
+            src):
+        _cap_abilities[_dm.group(1)] = _dm.group(2)
+    _budget = _CpuBudget()
+    for _n, m in enumerate(fun_rx.finditer(src)):
+        if _budget.check(_n):
+            break
         i = _line_no(_offs, m.start())
         ln = " ".join(m.group(0).split())[:200]
-        public, entry, name, params = m.group(1), m.group(2), m.group(3), m.group(4)
-        is_public = bool(public) or bool(entry)
+        public, public_kind = m.group(1), m.group(2)
+        entry, name, params = m.group(3), m.group(4), m.group(5)
+        # public(package)/public(friend) are NOT externally callable.
+        is_public = public_kind not in ("package", "friend") and \
+            (bool(public) or bool(entry))
         _cap_types = re.findall(r"\b(\w*Cap)\b", params)
         has_cap = False
         for _ct in _cap_types:
-            _def = re.search(r"struct\s+" + _ct + r"\b[^/{]*has\s+([^{]+)", src)
-            if _def and re.search(r"\b(copy|drop)\b", _def.group(1)):
+            _abilities = _cap_abilities.get(_ct)
+            if _abilities and re.search(r"\b(copy|drop)\b", _abilities):
                 continue  # duplicable/droppable "cap" guards nothing
             has_cap = True
         body = _function_window(ls, i - 1)
@@ -2573,7 +3071,7 @@ def scan_move(src):
                              "// keep caps AddressOwned, ideally multisig", i))
             break
     # duplicable asset abilities
-    for i, ln in find_lines(src, r"struct\s+(\w*(?:Coin|Token|Asset|Share|Balance)\w*)\s+has\s+([^{]+)"):
+    for i, ln in find_lines(src, r"struct\s+(\w*(?:Coin|Token|Asset|Share|Balance)\w*)\s+has\s+([^{;]{1,200})"):
         if re.search(r"\bcopy\b", ln):
             f.append(finding("move-copyable-asset",
                              "Asset-like struct has `copy` ability (duplicable)",
@@ -2582,7 +3080,7 @@ def scan_move(src):
                              "must be linear (no copy, usually no drop).",
                              "// struct Token has key, store { id: UID, value: u64 }  // no copy/drop", i))
             break
-    for i, ln in find_lines(src, r"struct\s+\w*Cap\w*\s+has\s+([^{]+)"):
+    for i, ln in find_lines(src, r"struct\s+\w*Cap\w*\s+has\s+([^{;]{1,200})"):
         if re.search(r"\bstore\b", ln):
             f.append(finding("move-cap-has-store",
                              "Capability struct has `store` (freely transferable/wrappable)",
@@ -2654,6 +3152,8 @@ def scan_move(src):
                          "event::emit(Minted { amount, recipient });"))
     if _todo:
         f.append(_todo)
+    if _budget.truncated:
+        f.append(_budget.finding())
     f, _meta = _with_deep(f, src, _deep_audit.deep_audit_move,
                           _MOVE_DEDUPE, _MOVE_SUPPRESS,
                           {"lines": len(ls)})
@@ -2931,6 +3431,12 @@ def scan_zcash_source(src):
         return summarize("zcash_source", [finding(
             "empty", "Empty source", "info", "high", "", "Nothing to scan.",
             "Paste Rust/Zcash source or scan a transparent address.")])
+    _secret, _unrec = _source_gate("zcash_source", src, "Rust/Zcash")
+    if _unrec:
+        return summarize("zcash_source",
+                         ([_secret] if _secret else []) + [_unrec])
+    if _secret:
+        f.append(_secret)
     ls = lines_of(src)
 
     def window(i, before=2, after=6):
@@ -3500,6 +4006,16 @@ def scan_stellar_address(address):
 def scan_soroban_source(src):
     """Soroban (soroban-sdk Rust) source checks (paste mode)."""
     f = []
+    if not src or not src.strip():
+        return summarize("soroban_source", [finding(
+            "empty", "Empty source", "info", "high", "",
+            "Nothing to scan.", "Paste Soroban Rust source.")])
+    _secret, _unrec = _source_gate("soroban_source", src, "Soroban Rust")
+    if _unrec:
+        return summarize("soroban_source",
+                         ([_secret] if _secret else []) + [_unrec])
+    if _secret:
+        f.append(_secret)
     _todo = todo_finding(src, "Soroban contract")
     src = strip_rust_test_modules(strip_comments(src))
     ls = lines_of(src)
@@ -3842,7 +4358,7 @@ def scan_injective_address(address):
     while _pages < 5:
         _pages += 1
         _q = "?pagination.limit=100" + (
-            f"&pagination.key={urllib.parse.quote(_next_key)}" if _next_key else "")
+            f"&pagination.key={urllib.parse.quote(_next_key, safe="")}" if _next_key else "")
         try:
             hstatus, hdata = _injective_get(
                 f"/cosmwasm/wasm/v1/contract/{address}/history{_q}")
@@ -3959,6 +4475,16 @@ def scan_injective_address(address):
 def scan_cosmwasm_source(src):
     """CosmWasm (cosmwasm_std Rust) source checks (paste mode)."""
     f = []
+    if not src or not src.strip():
+        return summarize("cosmwasm_source", [finding(
+            "empty", "Empty source", "info", "high", "",
+            "Nothing to scan.", "Paste CosmWasm Rust source.")])
+    _secret, _unrec = _source_gate("cosmwasm_source", src, "CosmWasm Rust")
+    if _unrec:
+        return summarize("cosmwasm_source",
+                         ([_secret] if _secret else []) + [_unrec])
+    if _secret:
+        f.append(_secret)
     _todo = todo_finding(src, "CosmWasm contract")
     src = strip_rust_test_modules(strip_comments(src))
     ls = lines_of(src)
@@ -4109,7 +4635,7 @@ def ton_friendly_address(workchain, hash_hex, bounceable=True):
 def _ton_account(address):
     """toncenter getAddressInformation -> result dict. Raises on failure."""
     url = (TONCENTER + "/getAddressInformation?address="
-           + urllib.parse.quote(address))
+           + urllib.parse.quote(address, safe=""))
     data = http_json(url, timeout=20)
     if not isinstance(data, dict) or not data.get("ok") \
             or not isinstance(data.get("result"), dict):
@@ -4398,6 +4924,12 @@ def scan_ton_source(src):
         return summarize("ton_source", [finding(
             "empty", "Empty source", "info", "high", "", "Nothing to scan.",
             "Paste Tact or FunC source, or scan a TON contract address.")])
+    _secret, _unrec = _source_gate("ton_source", src, "Tact/FunC")
+    if _unrec:
+        return summarize("ton_source",
+                         ([_secret] if _secret else []) + [_unrec])
+    if _secret:
+        f.append(_secret)
     _todo = todo_finding(src, "contract")
     is_tact = bool(re.search(r"contract\s+\w+\s*(with|{)|import\s+\"@stdlib",
                              src))
@@ -4565,7 +5097,7 @@ def scan_aptos_address(address):
     modules, status, _cursor, _mod_partial = [], None, None, False
     for _page in range(5):
         _q = "/accounts/%s/modules?limit=100" % address + (
-            f"&start={urllib.parse.quote(_cursor)}" if _cursor else "")
+            f"&start={urllib.parse.quote(_cursor, safe="")}" if _cursor else "")
         try:
             status, _batch, _hdrs = _aptos_get_h(_q)
         except Exception:
@@ -4758,16 +5290,29 @@ def scan_aptos_address(address):
 def scan_aptos_move_source(src):
     """Aptos Move source checks (routed from scan_move on detection)."""
     f = []
+    _secret, _unrec = _source_gate("move", src, "Aptos Move")
+    if _unrec:
+        return summarize("move",
+                         ([_secret] if _secret else []) + [_unrec])
+    if _secret:
+        f.append(_secret)
     _todo = todo_finding(src, "module")
     body = strip_comments(src)
     ls = lines_of(body)
     fun_rx = re.compile(
-        r"(public(?:\s*\(friend\))?\s+)?(entry\s+)?fun\s+(\w+)\s*"
-        r"(?:<[^>]*>)?\s*\(([^)]*)\)", re.S)
-    for m in fun_rx.finditer(body):
-        i = body[:m.start()].count("\n") + 1
+        r"(public(?:\s*\((friend|package)\))?\s+)?(entry\s+)?"
+        r"fun\s+(\w+)\s*"
+        r"(?:<[^>]{0,300}>)?\s*\(([^)]{0,2000})\)", re.S)
+    _offs = _line_offsets(body)
+    _budget = _CpuBudget()
+    for _n, m in enumerate(fun_rx.finditer(body)):
+        if _budget.check(_n):
+            break
+        i = _line_no(_offs, m.start())
         ln = " ".join(m.group(0).split())[:200]
-        public, entry, name, params = m.groups()
+        public, public_kind, entry, name, params = m.groups()
+        if public_kind in ("friend", "package"):
+            continue  # not externally callable
         if not (public or entry):
             continue
         has_signer = bool(re.search(r"\bsigner\b", params))
@@ -4798,6 +5343,8 @@ def scan_aptos_move_source(src):
                 "assert!(signer::address_of(admin) == @admin, ENotAdmin);", i))
     if _todo:
         f.append(_todo)
+    if _budget.truncated:
+        f.append(_budget.finding())
     f, _meta = _with_deep(
         f, src, lambda s_: _deep_audit.deep_audit_move(s_, aptos=True),
         _MOVE_DEDUPE, _MOVE_SUPPRESS,
@@ -5085,6 +5632,9 @@ def scan_tron_address(address):
             "// Retry / check tronscan.org."))
     # Constant calls for the views the ABI actually declares.
     owner, paused, supply = None, None, None
+    _owner_getter = bool(view_fns & {"owner", "getOwner"})
+    _owner_zero_proven = False   # a getter returned the zero address
+    _owner_call_failed = False   # a getter failed / returned nothing
     _wanted = [(sel, key) for sel, key in
                (("owner()", "owner"), ("getOwner()", "owner"),
                 ("paused()", "paused"),
@@ -5105,6 +5655,8 @@ def scan_tron_address(address):
             word = _word_res
         except Exception:
             word = None
+            if key == "owner":
+                _owner_call_failed = True
             if key in ("owner", "paused"):
                 findings.append(finding(
                     "coverage-unverified",
@@ -5116,9 +5668,29 @@ def scan_tron_address(address):
                     "// Retry in a few minutes; check tronscan.org."))
             continue
         if word is None:
+            # Getter declared but the call returned no result: state
+            # is UNKNOWN (this used to fall through to "renounced").
+            if key in ("owner", "paused"):
+                if key == "owner":
+                    _owner_call_failed = True
+                findings.append(finding(
+                    "coverage-unverified",
+                    f"{sel} constant call returned no result",
+                    "medium", "high", address,
+                    "The ABI declares this getter but the read-only call "
+                    "returned nothing, so owner/pause state was NOT "
+                    "verified. Do not assume renounced/unpaused.",
+                    "// Retry in a few minutes; check tronscan.org."))
             continue
         if key == "owner":
-            owner = _tron_word_address(word)
+            if isinstance(word, str) and re.fullmatch(
+                    r"[0-9a-fA-F]{40,}", word.strip()):
+                if word.strip()[-40:].lower() == "0" * 40:
+                    _owner_zero_proven = True
+                else:
+                    owner = _tron_word_address(word)
+            else:
+                _owner_call_failed = True
         elif key == "paused":
             paused = bool(_tron_word_uint(word))
         elif key == "supply":
@@ -5131,6 +5703,25 @@ def scan_tron_address(address):
             dec = _tron_word_uint(word)
             if dec is not None and dec <= 36:
                 meta["token_decimals"] = dec
+    # Renounced ONLY on a proven zero-address word. Failure/empty/
+    # malformed with no proof either way is owner-unknown (partial).
+    _owner_renounced = bool(_owner_zero_proven and not owner)
+    _owner_unknown = bool(_owner_getter and not owner
+                          and not _owner_renounced)
+    meta["owner_state"] = ("set" if owner else
+                           "renounced" if _owner_renounced else
+                           "unknown" if _owner_unknown else "absent")
+    if _owner_unknown:
+        findings.append(finding(
+            "owner-unknown",
+            "Owner state unknown — owner() could not be verified",
+            "medium", "high", address,
+            "The ABI declares an owner getter but its value could not "
+            "be read, so ownership is NOT proven renounced. Privileged "
+            "functions below must be treated as possibly owner-"
+            "controlled until owner() answers.",
+            "// Retry the scan / check owner() on tronscan.org; do not "
+            "trust renounced claims without a zero-address proof."))
     if owner:
         meta["owner"] = owner
     if supply is not None:
@@ -5169,7 +5760,19 @@ def scan_tron_address(address):
                 "the function. Users trust that key completely.",
                 "// Owner = multisig/timelock, publish verified "
                 "source, cap mint/fee powers, renounce when mature."))
-        elif "owner" in view_fns or "getOwner" in view_fns:
+        elif _owner_unknown:
+            findings.append(finding(
+                f"tron-{label}",
+                f"Possibly owner-controlled {label} function(s) "
+                "(owner unknown)",
+                sev, "low", f"{', '.join(sorted(set(names))[:8])} "
+                "— owner() unverified",
+                "These functions exist and the owner state could not "
+                "be verified, so they may still be exercisable by an "
+                "owner key. This is NOT proof of renouncement.",
+                "// Verify owner() on tronscan.org; owner = multisig/"
+                "timelock or proven renouncement, publish source."))
+        elif _owner_renounced:
             findings.append(finding(
                 f"tron-{label}-renounced",
                 f"{label.capitalize()} function(s) exist, owner renounced",
@@ -5199,7 +5802,7 @@ def scan_tron_address(address):
             "function names were found in the ABI; owner-only logic "
             "may hide behind other names.",
             "// Owner should be multisig; publish verified source."))
-    if is_trc20 and not privileged and not owner:
+    if is_trc20 and not privileged and not owner and not _owner_unknown:
         findings.append(finding(
             "tron-trc20-plain", "Plain TRC20 surface, no owner found",
             "info", "medium",
@@ -5254,12 +5857,30 @@ _scan_cache_lock = threading.Lock()
 _scan_inflight = {}  # cache_key -> (Event, box) for deduped retries
 _CACHE_TTL = 120.0
 _PARTIAL_CACHE_TTL = 60.0
+# Live scan workers are capped; the slot is held by the WORKER until
+# it finishes (not by the HTTP caller, who may time out first), so
+# abandoned workers cannot pile up unbounded. Full -> ScanBusyError.
+_SCAN_SLOTS = threading.BoundedSemaphore(
+    _env_int("HABIT_MAX_CONCURRENT_SCANS", 8, 1, 64))
 
 
 def _validate_payload(payload):
     if not isinstance(payload, dict):
         raise ValueError("Request body must be a JSON object.")
     kind = payload.get("kind")
+    if not isinstance(kind, str) or \
+            kind not in _SOURCE_KINDS | _ADDRESS_KINDS:
+        raise ValueError("Unknown scan kind.")
+    # chain is validated for EVERY kind (allowlist + length), even
+    # kinds that ignore it: an unvalidated chain used to flow into
+    # cache keys and error echoes for non-EVM kinds.
+    if "chain" in payload and payload.get("chain") is not None:
+        chain = payload["chain"]
+        if not isinstance(chain, str):
+            raise ValueError("chain must be a string.")
+        if len(chain) > 32 or (chain and chain not in CHAINS):
+            raise ValueError(f"Unsupported chain: {_echo(chain)}. "
+                             f"Supported: {', '.join(CHAINS)}")
     if kind in _SOURCE_KINDS:
         src = payload.get("source")
         if src is not None and not isinstance(src, str):
@@ -5267,19 +5888,16 @@ def _validate_payload(payload):
         if src and len(src) > MAX_SOURCE_CHARS:
             raise ValueError(f"source too large (max {MAX_SOURCE_CHARS} chars).")
     elif kind in _ADDRESS_KINDS:
-        chain = payload.get("chain", "ethereum")
-        if chain is not None and not isinstance(chain, str):
-            raise ValueError("chain must be a string.")
-        if kind == "evm" and chain not in CHAINS:
-            raise ValueError(f"Unsupported chain: {chain}. "
-                             f"Supported: {', '.join(CHAINS)}")
+        if kind == "evm" and payload.get("chain", "ethereum") not in CHAINS:
+            raise ValueError(
+                f"Unsupported chain: {_echo(payload.get('chain'))}. "
+                f"Supported: {', '.join(CHAINS)}")
         addr = payload.get("address")
         if addr is not None and not isinstance(addr, str):
             raise ValueError("address must be a string.")
         if addr and len(addr) > 512:
             raise ValueError("address too long.")
     return kind
-
 
 _CASE_SENSITIVE_KINDS = {"solana", "zcash", "ton", "stellar", "tron"}
 
@@ -5319,7 +5937,11 @@ def handle_scan(payload):
         addr = (payload.get("address") or "").strip()
         if kind not in _CASE_SENSITIVE_KINDS:
             addr = addr.lower()
-        cache_key = (kind, payload.get("chain", ""), addr)
+        # chain only distinguishes EVM scans; including it for other
+        # kinds fragmented the cache (and let junk chains in).
+        cache_key = (kind,
+                     payload.get("chain", "ethereum")
+                     if kind == "evm" else "", addr)
         with _scan_cache_lock:
             hit = _scan_cache.get(cache_key)
             if hit and time.monotonic() - hit[0] < hit[2]:
@@ -5337,6 +5959,7 @@ def handle_scan(payload):
     box = {}
     done_event = threading.Event()
     owner = True
+    _slot_held = False
     if cache_key:
         with _scan_cache_lock:
             # Re-check cache under the same lock that registers
@@ -5350,7 +5973,15 @@ def handle_scan(payload):
                 done_event, box = existing
                 owner = False
             else:
+                if not _SCAN_SLOTS.acquire(blocking=False):
+                    raise ScanBusyError(
+                        "Scanner busy, retry in a few seconds.")
+                _slot_held = True
                 _scan_inflight[cache_key] = (done_event, box)
+    else:
+        if not _SCAN_SLOTS.acquire(blocking=False):
+            raise ScanBusyError("Scanner busy, retry in a few seconds.")
+        _slot_held = True
 
     def work():
         _deadline.at = deadline
@@ -5368,8 +5999,8 @@ def handle_scan(payload):
                 # staleness.
                 ttl = _PARTIAL_CACHE_TTL if _partial else _CACHE_TTL
                 with _scan_cache_lock:
-                    if len(_scan_cache) >= 256:
-                        _scan_cache.clear()
+                    while len(_scan_cache) >= 256:
+                        _scan_cache.pop(next(iter(_scan_cache)))
                     _scan_cache[cache_key] = (
                         time.monotonic(),
                         json.loads(json.dumps(result)), ttl)
@@ -5382,9 +6013,20 @@ def handle_scan(payload):
                     if _scan_inflight.get(cache_key, (None,))[1] is box:
                         del _scan_inflight[cache_key]
             done_event.set()
+            if _slot_held:
+                _SCAN_SLOTS.release()
 
     if owner:
-        threading.Thread(target=work, daemon=True).start()
+        try:
+            threading.Thread(target=work, daemon=True).start()
+        except BaseException:
+            if _slot_held:
+                _SCAN_SLOTS.release()
+            if cache_key:
+                with _scan_cache_lock:
+                    if _scan_inflight.get(cache_key, (None,))[1] is box:
+                        del _scan_inflight[cache_key]
+            raise
     # A retry for the same address waits on the SAME worker instead
     # of fanning out to every upstream a second time.
     finished = done_event.wait(timeout=SCAN_DEADLINE_SECONDS + 1.0)
@@ -5448,9 +6090,7 @@ def _handle_scan_uncached(payload, kind):
     raise ValueError("Unknown scan kind.")
 
 
-_RATE_PER_MIN = int(os.environ.get("HABIT_RATE_PER_MIN", "30"))
-_SCAN_SLOTS = threading.BoundedSemaphore(
-    int(os.environ.get("HABIT_MAX_CONCURRENT_SCANS", "8")))
+_RATE_PER_MIN = _env_int("HABIT_RATE_PER_MIN", 30, 1, 100000)
 _rate_hits = {}
 _rate_lock = threading.Lock()
 
@@ -5459,14 +6099,16 @@ def _rate_limited(ip):
     now = time.monotonic()
     with _rate_lock:
         hits = [t for t in _rate_hits.get(ip, []) if now - t < 60]
-        if len(hits) >= _RATE_PER_MIN:
-            _rate_hits[ip] = hits
-            return True
-        hits.append(now)
+        limited = len(hits) >= _RATE_PER_MIN
+        if not limited:
+            hits.append(now)
+        # Move to newest end, then evict OLDEST buckets only:
+        # clear-all reset every client's limit under IP churn.
+        _rate_hits.pop(ip, None)
         _rate_hits[ip] = hits
-        if len(_rate_hits) > 4096:  # bound memory under IP churn
-            _rate_hits.clear()
-        return False
+        while len(_rate_hits) > 4096:  # bound memory under IP churn
+            _rate_hits.pop(next(iter(_rate_hits)))
+        return limited
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -5476,6 +6118,38 @@ class Handler(BaseHTTPRequestHandler):
 
     def log_message(self, *a):
         pass
+
+    def send_error(self, code, message=None, explain=None):
+        # Framework errors (bad request line, unknown method, oversized
+        # headers) get the same JSON + security headers as app errors,
+        # never the default HTML page. Unknown method is 405 here.
+        if code == 501:
+            code = 405
+        try:
+            self._send(code, json.dumps(
+                {"error": _echo(message or "error", 200)}),
+                extra_headers={"Allow": "GET, POST, HEAD"}
+                if code == 405 else None)
+        except Exception:
+            pass
+
+    def _method_not_allowed(self):
+        self._send(405, json.dumps({"error": "method not allowed"}),
+                   extra_headers={"Allow": "GET, POST, HEAD"})
+
+    do_OPTIONS = _method_not_allowed
+    do_PUT = _method_not_allowed
+    do_DELETE = _method_not_allowed
+    do_PATCH = _method_not_allowed
+
+    def _framing_error(self):
+        """Duplicate Content-Length / any Transfer-Encoding: request
+        smuggling shapes. We only speak Content-Length framing."""
+        if len(self.headers.get_all("Content-Length") or []) > 1:
+            return "Duplicate Content-Length."
+        if self.headers.get_all("Transfer-Encoding"):
+            return "Transfer-Encoding not supported."
+        return None
 
     def _client_ip(self):
         # Behind Cloudflare+Render. CF-Connecting-IP is set by Cloudflare
@@ -5568,17 +6242,47 @@ class Handler(BaseHTTPRequestHandler):
         slow-drip body cannot hold the thread (2s socket timeout)."""
         self._send(code, body, extra_headers=extra_headers)
         remaining = min(max(length, 0), MAX_BODY_BYTES + 65536)
+        _end = time.monotonic() + 2.0
         try:
-            self.connection.settimeout(2)
             while remaining > 0:
-                chunk = self.rfile.read(min(65536, remaining))
+                _left = _end - time.monotonic()
+                if _left <= 0:
+                    break
+                self.connection.settimeout(_left)
+                chunk = self.rfile.read1(min(65536, remaining)) \
+                    if hasattr(self.rfile, "read1") else \
+                    self.rfile.read(min(65536, remaining))
                 if not chunk:
                     break
                 remaining -= len(chunk)
         except OSError:
             pass
 
+    def _read_body(self, length):
+        """Read exactly length bytes under a TOTAL deadline: a
+        slow-drip body must not hold a thread (or a scan slot, which
+        is only taken later by the scan worker) indefinitely.
+        Raises TimeoutError / ConnectionError."""
+        chunks, remaining = [], length
+        _end = time.monotonic() + BODY_READ_TIMEOUT_SECONDS
+        while remaining > 0:
+            _left = _end - time.monotonic()
+            if _left <= 0:
+                raise TimeoutError("request body read deadline")
+            self.connection.settimeout(_left)
+            chunk = self.rfile.read1(min(65536, remaining)) \
+                if hasattr(self.rfile, "read1") else \
+                self.rfile.read(min(65536, remaining))
+            if not chunk:
+                raise ConnectionError("request body truncated")
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b"".join(chunks)
+
     def do_POST(self):
+        _frame = self._framing_error()
+        if _frame:
+            return self._send(400, json.dumps({"error": _frame}))
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:
@@ -5586,12 +6290,6 @@ class Handler(BaseHTTPRequestHandler):
         if self._path not in ("/api/scan", "/mcp"):
             return self._reject(404, json.dumps({"error": "not found"}),
                                 length)
-        # Each scan fans out to public APIs: bound per-IP rate + concurrency
-        # so this free service cannot be used as an amplification/DoS relay.
-        if _rate_limited(self._client_ip()):
-            return self._reject(429, json.dumps(
-                {"error": "Rate limit: too many scans, retry in a minute."}),
-                length, extra_headers={"Retry-After": "60"})
         # Cross-site POST guard for BOTH endpoints: browser Origin must
         # match Host (non-browser clients send none), and the body must
         # be declared JSON (blocks simple-request form posts that would
@@ -5613,41 +6311,63 @@ class Handler(BaseHTTPRequestHandler):
             return self._reject(413, json.dumps(
                 {"error": f"Body too large (max {MAX_BODY_BYTES} bytes)."}),
                 length)
-        if not _SCAN_SLOTS.acquire(blocking=False):
-            return self._reject(503, json.dumps(
-                {"error": "Scanner busy, retry in a few seconds."}), length)
+        # Body first, scan slot later: slow bodies hold no slot.
         try:
-            payload = json.loads(self.rfile.read(length) or b"{}")
+            raw = self._read_body(length)
+        except TimeoutError:
+            return self._send(408, json.dumps(
+                {"error": "Request body too slow."}))
+        except (ConnectionError, OSError):
+            return self._send(400, json.dumps(
+                {"error": "Request body truncated."}))
+        try:
+            payload = json.loads(raw or b"{}")
         except Exception:
-            _SCAN_SLOTS.release()
             if self._path == "/mcp":
                 return self._send(400, json.dumps({"jsonrpc": "2.0", "id": None,
                     "error": {"code": -32700, "message": "Parse error: invalid JSON."}}))
             return self._send(400, json.dumps({"error": "Invalid JSON body."}))
+        # Rate-limit only work that actually scans. The body is already
+        # read under its deadline and parsed, so peek at the MCP method
+        # safely: handshake/list/ping/notification traffic (including a
+        # notification tools/call, which is never executed) is cheap and
+        # must not burn the visitor's scan quota or a concurrency slot
+        # (slots are only taken inside handle_scan). A tools/call with
+        # an id, and every /api/scan, still counts: each scan fans out
+        # to public APIs, so bound the per-IP rate against using this
+        # free service as an amplification/DoS relay.
+        _chargeable = self._path != "/mcp" or (
+            isinstance(payload, dict)
+            and payload.get("method") == "tools/call"
+            and "id" in payload)
+        if _chargeable and _rate_limited(self._client_ip()):
+            return self._send(429, json.dumps(
+                {"error": "Rate limit: too many scans, retry in a minute."}),
+                extra_headers={"Retry-After": "60"})
+        if self._path == "/mcp":
+            # Lazy import: mcp_server imports this module for the scanner.
+            import mcp_server
+            response = mcp_server.handle_mcp(payload)
+            if response is None:  # notification: accepted, no body
+                self.send_response(202)
+                self.send_header("Content-Length", "0")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                return self.end_headers()
+            return self._send(200, json.dumps(response))
         try:
-            if self._path == "/mcp":
-                # Lazy import: mcp_server imports this module for the scanner.
-                import mcp_server
-                response = mcp_server.handle_mcp(payload)
-                if response is None:  # notification: accepted, no body
-                    self.send_response(202)
-                    self.send_header("Content-Length", "0")
-                    self.send_header("X-Content-Type-Options", "nosniff")
-                    return self.end_headers()
-                return self._send(200, json.dumps(response))
-            try:
-                self._send(200, json.dumps(handle_scan(payload)))
-            except ValueError as e:
-                self._send(400, json.dumps({"error": str(e)}))
-            except Exception:  # upstream/network: honest, no internal detail
-                self._send(502, json.dumps(
-                    {"error": "Scan failed: upstream service unavailable."}))
-        finally:
-            _SCAN_SLOTS.release()
+            self._send(200, json.dumps(handle_scan(payload)))
+        except ScanBusyError as e:
+            self._send(503, json.dumps({"error": str(e)}),
+                       extra_headers={"Retry-After": "5"})
+        except ValueError as e:
+            self._send(400, json.dumps({"error": str(e)}))
+        except Exception:  # upstream/network: honest, no internal detail
+            self._send(502, json.dumps(
+                {"error": "Scan failed: upstream service unavailable."}))
 
 
 if __name__ == "__main__":
-    port = int(os.environ.get("PORT", "8788"))
+    port = _env_int("PORT", 8788, 1, 65535)
     server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
     server.daemon_threads = True
     print(f"HabitScanner on http://0.0.0.0:{port}")

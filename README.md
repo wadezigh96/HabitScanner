@@ -10,8 +10,8 @@ and a fix for each one.**
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/)
 [![Dependencies: none](https://img.shields.io/badge/dependencies-none%20(stdlib%20only)-brightgreen.svg)](#quick-start)
-[![Tests: 252](https://img.shields.io/badge/tests-252%20passing-brightgreen.svg)](#testing)
-[![Version 1.6.3](https://img.shields.io/badge/version-1.6.3-orange.svg)](CHANGELOG.md)
+[![Tests: 318](https://img.shields.io/badge/tests-318%20passing-brightgreen.svg)](#testing)
+[![Version 1.6.4](https://img.shields.io/badge/version-1.6.4-orange.svg)](CHANGELOG.md)
 
 **[Live demo](https://habitscanner.onrender.com)** ·
 **[MCP endpoint](https://habitscanner.onrender.com/mcp)** ·
@@ -22,7 +22,10 @@ and a fix for each one.**
 </div>
 
 HabitScanner is a free, keyless contract risk scanner for **10 address
-networks** plus **pasted source** (Solidity, Rust, Move, TON). Every
+kinds** (EVM across **9 chains**, plus Solana, NEAR, Sui, Zcash,
+Stellar, Injective, TON, Aptos and Tron) plus **pasted source**
+(Solidity, Rust incl. NEAR/Zcash flavors, Move, TON) — 16 scan kinds
+in total. Every
 finding carries a severity, a confidence, the evidence line, a plain
 explanation, and a concrete fix snippet. Results get a 0–100 score
 with a grade — and when a scan cannot actually check anything (wallet
@@ -30,7 +33,8 @@ pasted instead of a contract, upstream API down, shielded address),
 it says so and returns **no score** instead of a fake "safe" grade.
 
 > **Not an audit.** HabitScanner is a pattern + structural scanner.
-> Pasted/verified source also gets Deep Audit (stages 1–2): a
+> Pasted/verified source also gets Deep Audit (stages 1–2) and, for
+> Solidity, cockroach-agent simulation verdicts per finding: a
 > structural per-function and cross-function analysis for Solidity,
 > Rust, Move and TON (guards/capabilities/sender checks, state writes,
 > mint/withdraw paths, paired-setter asymmetry, access matrix and
@@ -78,16 +82,19 @@ third-party contract, or when reviewing code you inherited.
   confidence, the evidence behind it (the exact source line when
   source is scanned), and a plain explanation of why it matters.
 - **A fix for every finding.** Each finding carries a concrete
-  remediation snippet, ready to copy and adapt, so the report is a
-  to-do list instead of just a list of warnings.
+  remediation snippet, ready to copy and adapt — placeholders such
+  as `{ ... }` mark the parts you must fill in for your contract, so
+  no snippet is blindly paste-and-deploy. The report is a to-do
+  list instead of just a list of warnings.
 - **Risk at a glance.** A 0–100 score with a grade and a coverage
   label — and an honest **no score** when a scan cannot actually
   check anything, instead of a reassuring grade it cannot back up.
-- **Many networks, one tool.** 9 EVM chains (Ethereum, Base,
-  Arbitrum, Optimism, Polygon, Ink, X Layer, Injective EVM,
-  Robinhood Chain) plus Solana, NEAR, Sui, Zcash, Stellar,
-  Injective, TON, Aptos and Tron — 16 scan kinds in total,
-  including pasted Solidity, Rust, Move and TON source.
+- **Many networks, one tool.** 10 address kinds — EVM across
+  9 chains (Ethereum, Base, Arbitrum, Optimism, Polygon, Ink,
+  X Layer, Injective EVM, Robinhood Chain) plus Solana, NEAR, Sui,
+  Zcash, Stellar, Injective, TON, Aptos and Tron — and 6 pasted-
+  source kinds (Solidity, Rust, NEAR Rust, Zcash Rust, Move, TON):
+  16 scan kinds in total.
 - **Free, no sign-up, no API key.** Use the website, the CLI in
   your terminal or CI, or the MCP server (14 tools) from your AI
   agent.
@@ -148,9 +155,11 @@ is built the other way around:
 Comments, string literals, and interface declarations do not trigger
 findings; a reentrancy guard only covers the function it is attached
 to; `#[cfg(test)]` modules are excluded. **Never paste a private key,
-seed phrase, or viewing/spending key** — the scanner rejects key
-material, and pasted source is sent to the server only to be scanned
-(it is not stored; scan logs contain kind/score/ms only).
+seed phrase, or viewing/spending key** — the scanner rejects
+recognized key material, but that rejection is a safety net, not a
+guarantee that every secret format is detected. Pasted source is
+sent to the server only to be scanned (it is not stored; scan logs
+contain kind/score/ms only).
 
 ## How a scan works
 
@@ -213,7 +222,9 @@ Human output shows score/grade, coverage, findings by severity with a
 fix for each, and the not-an-audit disclaimer; `--json` prints the
 exact result object the web API returns. Exit codes: `0` scored,
 `2` bad input, `3` unscored (not found / wrong paste / upstream
-failure) — a low score is still `0`, the scan worked. Colors appear
+failure) — a low score is still `0`, the scan worked. Empty or
+whitespace-only address/source is bad input (`2`), matching the web
+UI and MCP tools; `--max-findings N` requires `N >= 1`. Colors appear
 only on a TTY (`--no-color` or `NO_COLOR` disables them).
 
 ### HTTP API
@@ -291,13 +302,16 @@ args = ["/path/to/HabitScanner/mcp_server.py"]
 
 Then ask e.g. *"Scan 0xA0b8…eB48 on ethereum with habitscanner and
 explain the fixes."* Tools declare an `outputSchema`, reject unknown
-arguments, and mark on-chain strings as untrusted data.
+arguments, and mark on-chain strings as untrusted data. JSON-RPC
+notifications (no `id`) are never executed or answered — including a
+notification `tools/call`, which does not run a scan.
 
 ## Scoring, briefly
 
 0–100, higher = fewer known risky patterns. Severity weights
 (critical 45 / high 30 / medium 14 / low 5 / info 0) are scaled by
-finding confidence; info findings never deduct. Grade caps: any
+finding confidence, and repeat findings of the same class deduct at
+0.34× after the first; info findings never deduct. Grade caps: any
 critical → at most D (≤54); any high, missing/unverified source, or
 partial coverage → at most C (≤74). Every result carries a separate
 `coverage` label (full / address-only / partial). Wrong-paste paths,
@@ -314,7 +328,7 @@ static/index.html       Mobile-first web UI (grouped tabs, deep links)
 assets/logo.svg         Logo
 docs/ARCHITECTURE.md    Request flow, upstreams, cache, rate limits
 docs/SCORING.md         Score, grade caps, coverage, no-score rules
-tests/                  252 unittest tests (mocked upstreams, no network)
+tests/                  318 unittest tests (mocked upstreams, no network)
 CHANGELOG.md            Release history
 .github/workflows/      CI test workflow (see Testing)
 ```
@@ -322,7 +336,7 @@ CHANGELOG.md            Release history
 ## Testing
 
 ```bash
-python3 -m unittest discover -s tests -v   # 252 tests, ~11 seconds
+python3 -m unittest discover -s tests -v   # 318 tests, ~19 seconds
 ```
 
 Tests mock every upstream — no network, no keys. A GitHub Actions
@@ -343,9 +357,12 @@ from `CF-Connecting-IP`, else `X-Forwarded-For` second-from-right —
 the first entry is spoofable), browser `Origin` must match the host,
 `Content-Type: application/json` required, 1 MB request body,
 400k-char source cap, 8 MB upstream cap, https-only upstreams with
-same-host redirects, 45s scan deadline, 2-minute cache for complete
-address scans (partial/unscored results are never cached), and
-security headers (CSP, nosniff, frame-deny, HSTS, COOP). Details:
+same-host redirects, a hard 45s scan deadline (a scan that overruns
+returns an honest unscored `scan-timeout` result instead of hanging),
+a 2-minute cache for complete address scans (partial results are
+cached 60s and stay labelled partial; unscored results are never
+cached), and security headers (CSP, nosniff, frame-deny, HSTS,
+COOP). Details:
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Honest limits

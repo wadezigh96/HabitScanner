@@ -77,12 +77,12 @@ label.meta{display:block;font-size:14px;font-weight:700;color:#fff;margin:0 0 6p
 input,select,textarea{width:100%;font:inherit;color:var(--ink);
  background:var(--surface);border:1px solid var(--line-2);border-radius:8px;
  padding:12px 14px;margin:0 0 16px;min-height:50px}
-input,textarea{font-family:var(--mono);font-size:15.5px}
+input,textarea{font-family:var(--mono);font-size:16px}
 select{font-size:16px}
 input::placeholder,textarea::placeholder{color:#5f7488}
 input:focus,select:focus,textarea:focus{outline:none;border-color:var(--accent);
  box-shadow:0 0 0 3px rgba(24,93,181,.35)}
-textarea{min-height:190px;font-size:14.5px;line-height:1.65}
+textarea{min-height:190px;line-height:1.65}
 #scan{display:flex;justify-content:space-between;align-items:center;width:100%;
  background:var(--action);color:var(--panel);border:0;border-radius:8px;
  font:inherit;font-size:16.5px;font-weight:700;padding:15px 20px;min-height:54px;
@@ -155,6 +155,8 @@ textarea{min-height:190px;font-size:14.5px;line-height:1.65}
 .fsub{font-size:14px;color:var(--muted);font-weight:600}
 .f h3{margin:0;color:var(--ink);font-size:21px;font-weight:700;line-height:1.35}
 .f p{margin:0;font-size:17px;line-height:1.55;max-width:72ch}
+.f p.cock{font-size:14.5px;font-weight:600;color:var(--muted)}
+.f p.cock b{color:var(--ink)}
 .evwrap{} .ev{border:1px solid var(--line);border-radius:6px}
 .evhead{color:var(--ink);font-size:13.5px;font-weight:800;
  letter-spacing:.05em;text-transform:uppercase;padding:0 0 6px}
@@ -219,7 +221,7 @@ footer .reg{display:inline-block;width:11px;height:11px;margin-right:8px;
 <div class="intro"><div>
 <h1>Scan a contract</h1>
 <p>Free. No API key. Address or source code — bugs, misaligned code, and a fix for each finding.</p>
-</div><div class="cov">10 networks · 16 scan kinds<br>14 MCP tools · v1.6.3 · keyless</div></div>
+</div><div class="cov">10 address kinds · 9 EVM chains · 16 scan kinds<br>14 MCP tools · v1.6.4 · keyless</div></div>
 <div class="grid">
 <section class="scanner" id="scanPanel" aria-label="Scanner">
 <div class="mode" role="group" aria-label="Input mode">
@@ -228,7 +230,7 @@ footer .reg{display:inline-block;width:11px;height:11px;margin-right:8px;
 </div>
 <div id="addrTabs">
 <div class="group">Network</div>
-<div class="tabs" role="tablist" aria-label="Address scanners">
+<div class="tabs" role="group" aria-label="Address scanners">
  <button data-k="evm" class="on" aria-pressed="true">EVM</button>
  <button data-k="solana" aria-pressed="false">Solana</button>
  <button data-k="near" aria-pressed="false">NEAR</button>
@@ -242,9 +244,11 @@ footer .reg{display:inline-block;width:11px;height:11px;margin-right:8px;
 </div></div>
 <div id="pasteTabs" hidden>
 <div class="group">Source language</div>
-<div class="tabs" role="tablist" aria-label="Source scanners">
+<div class="tabs" role="group" aria-label="Source scanners">
  <button data-k="solidity" aria-pressed="false">Solidity</button>
  <button data-k="rust" aria-pressed="false">Rust</button>
+ <button data-k="near_source" aria-pressed="false">NEAR Rust</button>
+ <button data-k="zcash_source" aria-pressed="false">Zcash Rust</button>
  <button data-k="move" aria-pressed="false">Move</button>
  <button data-k="ton_source" aria-pressed="false">TON Tact/FunC</button>
 </div></div>
@@ -259,10 +263,10 @@ footer .reg{display:inline-block;width:11px;height:11px;margin-right:8px;
   <option value="robinhood">Robinhood Chain</option>
  </select>
  <label for="address" class="meta">Contract address</label>
- <input id="address" placeholder="0x… contract address" autocomplete="off" spellcheck="false">
+ <input id="address" placeholder="0x… contract address" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
 </div>
 <label for="source" class="meta" id="sourceLabel" hidden>Source code (sent only for this scan, not stored)</label>
-<textarea id="source" placeholder="Paste source code here…" hidden></textarea>
+<textarea id="source" placeholder="Paste source code here…" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" hidden></textarea>
 <button id="scan">Scan contract</button>
 <div class="util"><button id="example" type="button">Try an example</button>
 <button id="copyLink" type="button">Copy result link</button></div>
@@ -270,15 +274,16 @@ footer .reg{display:inline-block;width:11px;height:11px;margin-right:8px;
 </section>
 <section class="report-col" aria-label="Inspection report">
 <div id="out" aria-live="polite"></div>
-<div id="filters" hidden>
+<div id="filters" hidden role="group" aria-label="Filter findings by severity">
  <span class="meta">Show</span>
- <button data-sev="all" class="on" type="button">All</button>
- <button data-sev="critical" type="button">Critical</button>
- <button data-sev="high" type="button">High</button>
- <button data-sev="medium" type="button">Medium</button>
- <button data-sev="low" type="button">Low</button>
- <button data-sev="info" type="button">Info</button>
+ <button data-sev="all" class="on" type="button" aria-pressed="true">All</button>
+ <button data-sev="critical" type="button" aria-pressed="false">Critical</button>
+ <button data-sev="high" type="button" aria-pressed="false">High</button>
+ <button data-sev="medium" type="button" aria-pressed="false">Medium</button>
+ <button data-sev="low" type="button" aria-pressed="false">Low</button>
+ <button data-sev="info" type="button" aria-pressed="false">Info</button>
 </div>
+<div id="findings"></div>
 </section>
 </div>
 <section class="notes"><h2>Inspection notes</h2>
@@ -288,12 +293,12 @@ footer .reg{display:inline-block;width:11px;height:11px;margin-right:8px;
 <p class="disc"><span class="nh">Support</span>HabitScanner is still in its early stage. If you would like to support its long-term development, donations are welcome here:<br><code id="donateAddr">0x0ccbe6f3e9f993175172a50c65b644308d8812c1</code><button id="copyDonate" type="button">Copy</button><br><a aria-label="Send feedback by email" href="mailto:xyzkames@gmail.com?subject=HabitScanner%20feedback">Send feedback ↗</a></p>
 </div></section>
 <footer><span><span class="reg"></span>HabitScanner · Contract Inspector</span>
-<span>v1.6.3 · 10 networks · keyless</span></footer>
+<span>v1.6.4 · 10 address kinds · 9 EVM chains · keyless</span></footer>
 </main><script>
 
 let kind='evm', lastResult=null, sevFilter='all';
 const $=id=>document.getElementById(id);
-const PASTE=['solidity','rust','move','ton_source'];
+const PASTE=['solidity','rust','near_source','zcash_source','move','ton_source'];
 const EXAMPLES={
  evm:['0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48','ethereum'],
  solana:['TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA'],
@@ -319,7 +324,7 @@ const EMPTY=`<div class="empty"><div class="mark" aria-hidden="true">⌖</div>
 <ul class="what">
 <li><b>Safety score</b> with grade and scan coverage.</li>
 <li><b>Findings</b> ranked by severity, each with evidence.</li>
-<li><b>A fix</b> for every finding, ready to copy.</li>
+<li><b>A fix</b> for every finding, ready to copy and adapt (fill in any { ... } placeholders).</li>
 </ul></div>`;
 function setMode(paste){
  document.querySelectorAll('.mode button').forEach(x=>{
@@ -339,10 +344,12 @@ function setKind(k,clear=true){
  $('address').placeholder=PLACEHOLDERS[kind]||PLACEHOLDERS.evm;
  $('source').placeholder=(kind==='move')?'Paste Move source (Sui or Aptos) here…'
    :(kind==='ton_source')?'Paste Tact or FunC source here…'
+   :(kind==='near_source')?'Paste NEAR Rust (near-sdk) source here…'
+   :(kind==='zcash_source')?'Paste Zcash Rust source here…'
    :(kind==='rust')?'Paste Rust source (Anchor, near-sdk, Soroban, CosmWasm or Zcash) here…'
    :'Paste Solidity source here…';
  $('example').style.display=EXAMPLES[kind]?'':'none';
- if(clear){$('out').innerHTML=EMPTY;$('filters').hidden=true;lastResult=null}
+ if(clear){showOut(EMPTY);resetFilter()}
 }
 document.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>setKind(b.dataset.k));
 document.querySelectorAll('.mode button').forEach(b=>b.onclick=()=>{
@@ -350,7 +357,43 @@ document.querySelectorAll('.mode button').forEach(b=>b.onclick=()=>{
  if(paste===PASTE.includes(kind))return;
  setKind(paste?'solidity':'evm')});
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-$('copyDonate').onclick=async()=>{try{await navigator.clipboard.writeText($('donateAddr').textContent);$('copyDonate').textContent='Copied ✓'}catch(e){$('copyDonate').textContent='Copy failed'}};
+// #filters lives permanently OUTSIDE #out (sibling, before #findings):
+// render() rewrites #out/#findings only, so the filter bar and its
+// handlers survive every render and every later scan.
+function resetFilter(){
+ sevFilter='all';
+ document.querySelectorAll('#filters button').forEach(x=>{
+  const on=x.dataset.sev==='all';x.classList.toggle('on',on);
+  x.setAttribute('aria-pressed',on?'true':'false')})}
+function showOut(html){
+ $('out').innerHTML=html;$('findings').innerHTML='';
+ $('filters').hidden=true;lastResult=null}
+function selectText(el){
+ if(!el)return false;
+ const r=document.createRange();r.selectNodeContents(el);
+ const s=getSelection();s.removeAllRanges();s.addRange(r);return true}
+async function copyText(text,btn,okLabel,selectEl){
+ const done=label=>{if(!btn)return;
+  if(!btn.dataset.label)btn.dataset.label=btn.textContent;
+  btn.textContent=label;
+  setTimeout(()=>btn.textContent=btn.dataset.label,2000)};
+ try{
+  if(!navigator.clipboard)throw new Error('no clipboard');
+  await navigator.clipboard.writeText(text);done(okLabel);return true;
+ }catch(e){/* fall through to selection fallback */}
+ try{
+  const ta=document.createElement('textarea');
+  ta.value=text;ta.readOnly=true;
+  ta.style.position='fixed';ta.style.opacity='0';
+  document.body.appendChild(ta);ta.select();
+  ta.setSelectionRange(0,text.length);
+  const copied=!!(document.execCommand&&document.execCommand('copy'));
+  ta.remove();
+  if(copied){done(okLabel);return true}
+ }catch(e){/* fall through */}
+ if(selectText(selectEl)){done('Selected — copy manually');return false}
+ done('Copy failed');return false}
+$('copyDonate').onclick=()=>copyText($('donateAddr').textContent,$('copyDonate'),'Copied ✓',$('donateAddr'));
 $('example').onclick=()=>{const ex=EXAMPLES[kind];if(!ex)return;
  $('address').value=ex[0];if(ex[1])$('chain').value=ex[1];$('scan').click()};
 function resultLink(){
@@ -359,16 +402,15 @@ function resultLink(){
  if(kind==='evm')u.searchParams.set('chain',$('chain').value);
  u.searchParams.set('address',$('address').value.trim());
  return u.toString()}
-$('copyLink').onclick=async()=>{
+$('copyLink').onclick=()=>{
  if(PASTE.includes(kind)||!$('address').value.trim()){
-  $('out').innerHTML='<p class="err">Result links work for address scans — enter an address first.</p>';return}
- try{await navigator.clipboard.writeText(resultLink());
-  $('copyLink').textContent='Link copied ✓';
-  setTimeout(()=>$('copyLink').textContent='Copy result link',2000)}
- catch(e){$('copyLink').textContent='Copy failed'}};
+  showOut('<p class="err">Result links work for address scans — enter an address first.</p>');return}
+ copyText(resultLink(),$('copyLink'),'Link copied ✓',null)};
 document.querySelectorAll('#filters button').forEach(b=>b.onclick=()=>{
  sevFilter=b.dataset.sev;
- document.querySelectorAll('#filters button').forEach(x=>x.classList.toggle('on',x===b));
+ document.querySelectorAll('#filters button').forEach(x=>{
+  x.classList.toggle('on',x===b);
+  x.setAttribute('aria-pressed',x===b?'true':'false')});
  if(lastResult)render(lastResult)});
 $('address').addEventListener('keydown',e=>{if(e.key==='Enter')$('scan').click()});
 const SEVC={critical:'#e0657f',high:'#e08a4c',medium:'#d9b23c',low:'#7fb0e0',info:'#9db2c6'};
@@ -376,11 +418,15 @@ function render(d){
  lastResult=d;
  const da=(d.meta||{}).deep_audit;
  const cr=(d.meta||{}).cockroach;
+ const cockById={};
+ ((cr&&cr.results)||[]).forEach(r=>{
+  if(r&&r.finding_id&&r.verdict&&!(r.finding_id in cockById))
+   cockById[r.finding_id]=r.verdict});
  const meta=Object.entries(d.meta||{})
   .filter(([k])=>k!=='untrusted_data_note'&&k!=='deep_audit'&&k!=='cockroach')
   .map(([k,v])=>`${esc(k)}: ${esc(Array.isArray(v)?v.join(', '):typeof v==='object'?JSON.stringify(v):v)}`).join('<br>')
   +(da&&da.functions_analyzed!=null?`<br>Deep audit (${esc(da.language||'source')}): ${esc(da.functions_analyzed)} functions analyzed · ${esc(da.contracts)} ${esc(da.units_label||'contract(s)')} · ${esc(da.guarded_functions)} guarded · ${esc(da.access_matrix_total||0)} sensitive public · ${esc(da.fund_flow_total||0)} fund-outflow`:'')
-  +(cr&&cr.summary?`<br>Cockroach agent (local simulation, no live attack): ${esc(cr.summary.confirmed||0)} confirmed · ${esc(cr.summary.blocked||0)} blocked · ${esc(cr.summary.inconclusive||0)} inconclusive${cr.scope_note?' — '+esc(cr.scope_note):''}`:'');
+  +(cr&&(cr.summary||cr.scope_note)?`<br>Cockroach agent (local simulation, no live attack): ${cr.summary?`${esc(cr.summary.confirmed||0)} confirmed · ${esc(cr.summary.blocked||0)} blocked · ${esc(cr.summary.inconclusive||0)} inconclusive`:''}${cr.scope_note?(cr.summary?' — ':'')+esc(cr.scope_note):''}`:'');
  const total=Object.values(d.counts).reduce((a,b)=>a+b,0);
  const verdict=d.score==null?'Not scanned — no score'
   :d.score>=75?'Fewer risky patterns found'
@@ -410,40 +456,46 @@ function render(d){
   <div class="distlabels">${labels}</div></div>`:''}
  </div>`;
  const shown=d.findings.filter(f=>sevFilter==='all'||f.severity===sevFilter);
- if(!d.findings.length)h+='<p class="scan-note" style="margin-top:14px">No known risky patterns found. Still not a guarantee of safety.</p>';
- else if(!shown.length)h+=`<p class="scan-note" style="margin-top:14px">No ${esc(sevFilter)} findings.</p>`;
- if(shown.length)h+='<div class="findings">';
+ let fh='';
+ if(!d.findings.length)fh+='<p class="scan-note" style="margin-top:14px">No known risky patterns found. Still not a guarantee of safety.</p>';
+ else if(!shown.length)fh+=`<p class="scan-note" style="margin-top:14px">No ${esc(sevFilter)} findings.</p>`;
+ if(shown.length)fh+='<div class="findings">';
  shown.forEach((f,i)=>{
-  h+=`<article class="f ${esc(f.severity)}">
+  fh+=`<article class="f ${esc(f.severity)}">
    <div class="fhead"><span class="badge">${esc(f.severity)}</span>
    <span class="fid">Finding ${String(i+1).padStart(2,'0')}</span>
    <span class="fsub">confidence ${esc(f.confidence)}${f.line?` · line ${f.line}`:''}</span></div>
    <h3>${esc(f.title)}</h3>
    <p>${esc(f.why)}</p>
+   ${cockById[f.id]?`<p class="cock">Cockroach verdict (local simulation): <b>${esc(cockById[f.id])}</b></p>`:''}
    ${f.evidence?`<div class="evwrap"><div class="evhead">EVIDENCE</div><p class="ev">${esc(f.evidence)}</p></div>`:''}
    <div class="fixhead"><span>Recommended fix</span>
    <button type="button" class="copyfix" data-fix="${i}">Copy fix</button></div>
    <pre>${esc(f.fix)}</pre></article>`;
  });
- if(shown.length)h+='</div>';
- $('out').innerHTML=h;$('filters').hidden=!d.findings.length;
- const v=$('out').querySelector('.verdict');if(v)v.after($('filters'));
- document.querySelectorAll('.copyfix').forEach(b=>b.onclick=async()=>{
+ if(shown.length)fh+='</div>';
+ $('out').innerHTML=h;$('findings').innerHTML=fh;
+ $('filters').hidden=!d.findings.length;
+ document.querySelectorAll('.copyfix').forEach(b=>b.onclick=()=>{
   const f=shown[Number(b.dataset.fix)];if(!f)return;
-  try{await navigator.clipboard.writeText(f.fix);b.textContent='Copied ✓';
-   setTimeout(()=>b.textContent='Copy fix',2000)}
-  catch(e){b.textContent='Copy failed'}});
+  const card=b.closest('.f');
+  copyText(f.fix,b,'Copied ✓',card?card.querySelector('pre'):null)});
 }
 $('scan').onclick=async()=>{
  const paste=PASTE.includes(kind);
  if(paste?!$('source').value.trim():!$('address').value.trim()){
-  $('out').innerHTML='<p class="err">Paste '+(paste?'source code':'an address')+' first.</p>';return}
+  showOut('<p class="err">Paste '+(paste?'source code':'an address')+' first.</p>');return}
+ resetFilter();  // a new scan always starts unfiltered
  const t0=Date.now();
- $('out').innerHTML='<p class="scan-note"><span class="spin"></span> Scanning… <span id="elapsed">0s</span> (server limit 45s; a sleeping free host can add wake-up time before the scan starts)</p>';
- $('scan').disabled=true;$('filters').hidden=true;document.body.classList.add('scanning');
+ showOut('<p class="scan-note"><span class="spin" aria-hidden="true"></span> Scanning… <span id="elapsed" aria-hidden="true">0s</span> (server limit 45s; a sleeping free host can add wake-up time before the scan starts)</p>');
+ $('scan').disabled=true;document.body.classList.add('scanning');
  const tick=setInterval(()=>{const e=$('elapsed');
   if(e)e.textContent=Math.round((Date.now()-t0)/1000)+'s'},500);
- const payload={kind,chain:$('chain').value,address:$('address').value.trim(),source:$('source').value};
+ // Only the fields for this mode: an address scan never sends stale
+ // pasted source, a source scan never sends a stale address/chain.
+ const payload=paste?{kind,source:$('source').value}
+  :kind==='evm'?{kind,chain:$('chain').value,address:$('address').value.trim()}
+  :{kind,address:$('address').value.trim()};
  const attempt=async()=>{
   const ctl=new AbortController();setTimeout(()=>ctl.abort(),90000);
   const r=await fetch('/api/scan',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload),signal:ctl.signal});
@@ -459,12 +511,12 @@ $('scan').onclick=async()=>{
    // The free host may have been asleep: the first request pays the
    // wake-up plus the scan. The server caches the finished result,
    // so one automatic retry usually returns it immediately.
-   $('out').innerHTML='<p class="scan-note"><span class="spin"></span> Server was waking up — retrying once…</p>';
+   $('out').innerHTML='<p class="scan-note"><span class="spin" aria-hidden="true"></span> Server was waking up — retrying once…</p>';
    d=await attempt()}
   if(!paste)history.replaceState(null,'',resultLink());
   render(d);
   $('out').scrollIntoView({behavior:'smooth',block:'start'});
- }catch(e){$('out').innerHTML=`<p class="err">${esc(e.name==='AbortError'?'Scan timed out twice — an upstream provider is very slow right now. Please retry in a minute.':e.message)}</p>`}
+ }catch(e){showOut(`<p class="err">${esc(e.name==='AbortError'?'Scan timed out twice — an upstream provider is very slow right now. Please retry in a minute.':e.message)}</p>`)}
  clearInterval(tick);$('scan').disabled=false;document.body.classList.remove('scanning');
 };
 // Warm the free host on page load so the wake-up overlaps the user
@@ -473,11 +525,18 @@ fetch('/api/health').catch(()=>{});
 // Deep link: ?kind=ton&address=EQ... (&chain=base for EVM) auto-scans.
 (function(){
  const q=new URLSearchParams(location.search);
- const k=q.get('kind'),a=q.get('address');
+ const k=q.get('kind'),a=q.get('address'),ch=q.get('chain');
+ const chains=[...$('chain').options].map(o=>o.value);
  if(k&&document.querySelector(`.tabs button[data-k="${CSS.escape(k)}"]`)){
-  setKind(k,false);$('out').innerHTML=EMPTY;
-  if(q.get('chain'))$('chain').value=q.get('chain');
+  setKind(k,false);showOut(EMPTY);resetFilter();
+  if(ch){
+   if(kind==='evm'&&chains.includes(ch))$('chain').value=ch;
+   else{showOut('<p class="err">That result link names an unsupported chain for this scan, so no scan was run. Pick a chain and scan again.</p>');return}}
   if(a&&!PASTE.includes(k)){$('address').value=a;$('scan').click()}
- }else{setKind('evm',false);$('out').innerHTML=EMPTY}
+  else if(a)showOut('<p class="err">That link names a pasted-source scan, which cannot carry source code in a link. Paste the source to scan it.</p>');
+ }else if(k){
+  setKind('evm',false);
+  showOut('<p class="err">That result link names an unknown scan kind, so no scan was run.</p>');
+ }else{setKind('evm',false);showOut(EMPTY);resetFilter()}
 })();
 </script></body></html>

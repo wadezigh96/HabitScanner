@@ -10,7 +10,9 @@ Examples:
 Exit codes: 0 = scan completed with a score, 2 = bad input,
 3 = unscored (nothing could actually be checked: not found, wrong
 paste, upstream API failure). A low score is still exit 0 — the scan
-worked; read the findings.
+worked; read the findings. Empty/whitespace-only address or source
+is bad input (exit 2), matching the web UI and MCP tools, which
+reject empty input instead of scanning nothing.
 
 Python standard library only. Pattern + structural scanner, NOT an audit.
 """
@@ -69,6 +71,8 @@ def _wrap(text, width, indent="    "):
 
 
 def format_human(result, color=False, width=None, max_findings=None):
+    if max_findings is not None and max_findings < 1:
+        raise ValueError("max_findings must be a positive integer (1 or more)")
     width = width or min(shutil.get_terminal_size((88, 24)).columns, 100)
     width = max(40, width)
     lines = []
@@ -162,16 +166,19 @@ def _cmd_kinds(_args):
 
 def _cmd_scan(args):
     kind = args.kind
+    # Empty/whitespace-only counts as not provided, on both sides:
+    # required-and-empty is exit 2, wrong-side-and-empty is ignored.
+    address = (args.address or "").strip() or None
     if kind in ADDRESS_KINDS:
         if args.file:
             print(f"error: --file is for source kinds; {kind} needs "
                   "--address.", file=sys.stderr)
             return 2
-        if not args.address:
+        if not address:
             print(f"error: --address is required for kind {kind}.",
                   file=sys.stderr)
             return 2
-        payload = {"kind": kind, "address": args.address}
+        payload = {"kind": kind, "address": address}
         if kind == "evm":
             payload["chain"] = args.chain
         elif args.chain != "ethereum":
@@ -179,7 +186,7 @@ def _cmd_scan(args):
                   file=sys.stderr)
             return 2
     else:
-        if args.address:
+        if address:
             print(f"error: --address is for address kinds; {kind} needs "
                   "--file.", file=sys.stderr)
             return 2
@@ -219,6 +226,19 @@ def _cmd_scan(args):
     return 0 if result.get("score") is not None else 3
 
 
+def _positive_int(value):
+    try:
+        number = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"--max-findings must be a positive integer, got {value!r}")
+    if number < 1:
+        raise argparse.ArgumentTypeError(
+            "--max-findings must be a positive integer (1 or more); "
+            "omit it to show all findings")
+    return number
+
+
 def build_parser():
     parser = argparse.ArgumentParser(
         prog="habitscanner",
@@ -244,8 +264,9 @@ def build_parser():
                       help="machine-readable JSON output")
     scan.add_argument("--no-color", action="store_true",
                       help="disable ANSI colors (also: NO_COLOR env)")
-    scan.add_argument("--max-findings", type=int, default=None, metavar="N",
-                      help="show at most N findings (human output)")
+    scan.add_argument("--max-findings", type=_positive_int, default=None,
+                      metavar="N",
+                      help="show at most N findings, N >= 1 (human output)")
     scan.add_argument("--verbose", action="store_true",
                       help="show the one-line scan log on stderr")
     scan.set_defaults(func=_cmd_scan)

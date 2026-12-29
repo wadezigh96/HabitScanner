@@ -2,7 +2,7 @@
 
 HabitScanner scores are designed to be hard to game and honest about
 what was actually checked. This document describes the rules as
-implemented in `app.py` (v1.1.0 calibration, current in v1.6.0).
+implemented in `app.py` (v1.1.0 calibration, current in v1.6.4).
 
 ## The score
 
@@ -18,6 +18,10 @@ implemented in `app.py` (v1.1.0 calibration, current in v1.6.0).
   | info | 0 |
 
   Confidence multipliers: high 1.0, medium 0.75, low 0.45.
+- **Repeat discount:** the first finding of a class (same finding id)
+  deducts in full; each repeat of that class deducts at **0.34×**, so
+  one pattern repeated in many functions cannot zero the score by
+  volume alone.
 - **Info findings never deduct.** "Immutable", "fixed supply", and
   "owner renounced" are reported as facts, not penalties.
 - Score and finding counts are computed from **all** findings before
@@ -42,8 +46,10 @@ score:
 - **full** — source (or complete on-chain metadata) was checked.
 - **address-only** — authority/metadata checked, source unavailable.
 - **partial** — at least one sub-check failed (upstream error,
-  rate limit, pagination cut). Partial results are **never cached**,
-  so a retry can do better.
+  rate limit, pagination cut). Partial (but scored) address results
+  are cached for **60 seconds** and stay labelled partial — a retry
+  inside that window may read the same partial result, after which
+  it re-scans and can do better. Unscored results are never cached.
 
 Failed sub-checks surface as explicit `coverage-unverified` findings.
 A provider outage is distinguished from "source not verified" — the
@@ -55,6 +61,8 @@ These return `score: null` instead of a grade, because grading them
 would be a lie:
 
 - Address not found, or the upstream API did not answer.
+- Scan deadline exceeded (`scan-timeout`): the hard 45s deadline
+  returned an unscored result rather than a partial guess.
 - Wrong paste: a wallet / plain account / generic object / plain Coin
   where a contract was expected.
 - Shielded Zcash (`zs…`) and unified (`u1…`) addresses — encrypted
@@ -74,7 +82,7 @@ would be a lie:
   74/C address-only result and a 74/C full-source result mean
   different things.
 
-## Deep Audit findings (v1.4.0 Solidity, v1.5.0 Rust/Move/TON, v1.6.0 corpus accuracy)
+## Deep Audit + cockroach findings (v1.4.0 Solidity, v1.5.0 Rust/Move/TON, v1.6.0 corpus accuracy)
 
 Source scans add structural findings (`deep-*` ids) from
 `deep_audit.py`. They score like any other finding, but a structural
@@ -85,4 +93,9 @@ usually carries higher confidence than the pattern it replaces, so
 some scores can move between versions — that is the same risk being
 counted with better evidence, not a new risk appearing. The
 access-matrix / fund-flow summaries in meta do not affect the
-score.
+score. Cockroach-agent verdicts (Solidity source, local simulation:
+confirmed / blocked / inconclusive per finding, with a scope note
+when verdicts cover a proxy implementation rather than the shell)
+are reported in meta and likewise add no extra deduction — they
+describe whether the modelled defense stops the modelled attack,
+not a second penalty for the same finding.

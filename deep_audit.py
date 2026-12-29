@@ -20,6 +20,50 @@ helper calls can hide or invent paths. This is NOT an audit.
 """
 import bisect
 import re
+import threading
+import time
+
+# CPU bounds: analysis is capped and cooperative. Past the cap (or a
+# caller-supplied deadline) the result is labelled partial instead of
+# silently claiming full coverage.
+MAX_FUNCTIONS_ANALYZED = 10000
+_DEFAULT_BUDGET_SECONDS = 30.0
+_deadline_local = threading.local()
+
+
+class _DeadlineExceeded(Exception):
+    pass
+
+
+def _set_deadline(deadline):
+    """deadline: monotonic timestamp, or None for the default budget.
+    Returns the previous value (restore with _restore_deadline)."""
+    prev = getattr(_deadline_local, "at", None)
+    _deadline_local.at = (deadline if deadline is not None
+                          else time.monotonic() + _DEFAULT_BUDGET_SECONDS)
+    return prev
+
+
+def _restore_deadline(prev):
+    _deadline_local.at = prev
+
+
+def _check_deadline():
+    at = getattr(_deadline_local, "at", None)
+    if at is not None and time.monotonic() > at:
+        raise _DeadlineExceeded()
+
+
+def _partial_finding(reason):
+    return _finding(
+        "coverage-unverified",
+        f"Deep audit partial: {reason}",
+        "info", "high", reason,
+        "Coverage check: deep structural analysis stopped before every "
+        "function was analysed, so absence of a finding here is not "
+        "proof the skipped code is safe.",
+        "// Split the source or scan the relevant contract/module "
+        "separately for full deep-audit coverage.")
 
 # ---------------------------------------------------------------- helpers
 
@@ -68,16 +112,42 @@ def strip_comments_strings(src):
     return "".join(out)
 
 
+_MATCH_CACHE = {}
+
+
 def _match(src, pos, open_ch, close_ch):
-    depth = 0
-    for i in range(pos, len(src)):
-        if src[i] == open_ch:
-            depth += 1
-        elif src[i] == close_ch:
-            depth -= 1
-            if depth == 0:
-                return i
-    return len(src) - 1
+    """Index of the bracket matching src[pos].
+
+    Small strings scan directly. Large sources get a one-pass pair
+    map per bracket type, cached on the (immutable) source object:
+    repeatedly rescanning to EOF for every nested/unclosed bracket
+    was quadratic on crafted sources (audit-4 CPU finding)."""
+    if pos < 0 or pos >= len(src):
+        return len(src) - 1
+    if len(src) < 4096 or src[pos] != open_ch:
+        depth = 0
+        for i in range(pos, len(src)):
+            if src[i] == open_ch:
+                depth += 1
+            elif src[i] == close_ch:
+                depth -= 1
+                if depth == 0:
+                    return i
+        return len(src) - 1
+    key = (id(src), open_ch, close_ch)
+    ent = _MATCH_CACHE.get(key)
+    if ent is None or ent[0] is not src:
+        pairs, stack = {}, []
+        for i, ch in enumerate(src):
+            if ch == open_ch:
+                stack.append(i)
+            elif ch == close_ch and stack:
+                pairs[stack.pop()] = i
+        if len(_MATCH_CACHE) >= 4:
+            _MATCH_CACHE.clear()
+        _MATCH_CACHE[key] = (src, pairs)
+        ent = _MATCH_CACHE[key]
+    return ent[1].get(pos, len(src) - 1)
 
 
 class _Lines:
@@ -95,34 +165,230 @@ class _Lines:
 
 # ------------------------------------------------------------------ model
 
-def _sender_check(body):
+def _conditional_spans(body):
+    """Spans of `body` that only execute conditionally: bodies of
+    if/else/for/while/catch blocks and single-statement branches.
+    A guard inside one of these does not close the paths around it
+    (audit-4: `if (f > 100) { _checkOwner(); } fee = f;`)."""
+    spans = []
+    stack = []          # (brace_pos, conditional)
+    boundary = 0        # start of current header/statement
+    i, n = 0, len(body)
+    while i < n:
+        ch = body[i]
+        if ch == "{":
+            header = body[boundary:i]
+            cond = bool(re.search(
+                r"\b(if|else|for|while|catch|do)\b", header))
+            stack.append((i, cond))
+            boundary = i + 1
+        elif ch == "}":
+            if stack:
+                start, cond = stack.pop()
+                if cond:
+                    spans.append((start + 1, i))
+            boundary = i + 1
+        elif ch == ";":
+            boundary = i + 1
+        i += 1
+    # single-statement branches: if (...) stmt; / else stmt; /
+    # for (...) stmt;  (block branches already covered above)
+    for m in re.finditer(r"\b(if|for|while)\s*\(", body):
+        pend = _match(body, m.end() - 1, "(", ")")
+        j = pend + 1
+        while j < n and body[j] in " \t\r\n":
+            j += 1
+        if j < n and body[j] != "{":
+            end = body.find(";", j)
+            if end != -1:
+                spans.append((j, end + 1))
+    for m in re.finditer(r"\belse\b(?!\s*if\b)", body):
+        j = m.end()
+        while j < n and body[j] in " \t\r\n":
+            j += 1
+        if j < n and body[j] != "{":
+            end = body.find(";", j)
+            if end != -1:
+                spans.append((j, end + 1))
+    return spans
+
+
+_SPAN_CACHE = {}
+
+
+def _in_spans(spans, pos):
+    if not spans:
+        return False
+    if len(spans) < 32:
+        return any(a <= pos < b for a, b in spans)
+    ent = _SPAN_CACHE.get(id(spans))
+    if ent is None or ent[0] is not spans:
+        ordered = sorted(spans)
+        starts = [a for a, _b in ordered]
+        prefix_max, cur = [], -1
+        for _a, b in ordered:
+            cur = max(cur, b)
+            prefix_max.append(cur)
+        if len(_SPAN_CACHE) >= 8:
+            _SPAN_CACHE.clear()
+        ent = (spans, starts, prefix_max)
+        _SPAN_CACHE[id(spans)] = ent
+    idx = bisect.bisect_right(ent[1], pos) - 1
+    return idx >= 0 and ent[2][idx] > pos
+
+
+def _stmt_bounds(body, pos):
+    start = max(body.rfind(";", 0, pos), body.rfind("{", 0, pos),
+                body.rfind("}", 0, pos)) + 1
+    ends = [e for e in (body.find(";", pos), body.find("{", pos))
+            if e != -1]
+    return start, (min(ends) if ends else len(body))
+
+
+def _occurrence_conditional(body, pos, spans=None):
+    """True when the check/call at pos may not execute, or executes
+    only under a caller-chosen condition (ternary / && / || prefix,
+    conditional block or single-statement branch)."""
+    if spans is None:
+        spans = _conditional_spans(body)
+    if _in_spans(spans, pos):
+        return True
+    start, _end = _stmt_bounds(body, pos)
+    prefix = body[start:pos]
+    # `cond && _check()` / `cond ? _check() : ...` — but a branch
+    # condition itself (`if (a && msg.sender == owner)`) is stricter,
+    # not weaker, for the code inside the branch.
+    if re.match(r"\s*(if|while|for)\s*\(", prefix):
+        return False
+    return bool(re.search(r"&&|\|\||\?", prefix))
+
+
+def _or_weakened(body, pos, privileged_rx):
+    """require(msg.sender == owner || open) — the || side that is not
+    itself a privileged-identity check lets anyone through."""
+    start, end = _stmt_bounds(body, pos)
+    stmt = body[start:end]
+    if "||" not in stmt and "?" not in stmt:
+        return False
+    if re.match(r"\s*(if|while)\s*\(", stmt) and "?" not in stmt:
+        # branch entry: weakened only if an || side is not privileged
+        cond = stmt[stmt.find("(") + 1:]
+        return any(not privileged_rx.search(side)
+                   for side in cond.split("||"))
+    if "?" in stmt.split("require")[0] or re.search(
+            r"require\s*\([^;]*\?", stmt):
+        return True
+    if "||" in stmt:
+        return any(not privileged_rx.search(side)
+                   for side in stmt.split("||"))
+    return False
+
+
+_PRIVILEGED_NAME = re.compile(
+    r"^(owner|admin|_owner|_admin|governor|guardian|operator|"
+    r"controller|authority|manager|pauser|minter|blacklister|"
+    r"masterMinter|coordinator|vrfCoordinator|treasury|multisig|"
+    r"timelock|proxyAdmin|implementation)$", re.I)
+
+
+def _local_aliases(body, params, state_vars):
+    """(sender_aliases, privileged_aliases) from simple assignments:
+    `address who = msg.sender;` makes who a sender alias (comparing
+    msg.sender to it is a tautology); `address a = owner;` makes a a
+    privileged alias. Caller-supplied parameters are neither."""
+    sender_alias, priv_alias, param_alias = set(), set(), set()
+    for m in re.finditer(
+            r"(?:address|var|let|auto)?\s*\b([A-Za-z_]\w*)\s*=\s*"
+            r"([^;]+);", body):
+        var, expr = m.group(1), m.group(2).strip()
+        if var in (params or ()):
+            continue
+        if expr in (params or ()):
+            param_alias.add(var)
+            continue
+        if re.fullmatch(r"msg\.sender|_msgSender\s*\(\s*\)", expr) \
+                or expr in sender_alias:
+            sender_alias.add(var)
+        elif re.fullmatch(r"[A-Za-z_]\w*(\s*\(\s*\))?", expr):
+            base = expr.replace(" ", "").rstrip("()")
+            if base in priv_alias or _PRIVILEGED_NAME.match(base) \
+                    or (state_vars and base in state_vars):
+                priv_alias.add(var)
+    return sender_alias, priv_alias, param_alias
+
+
+def _sender_check(body, params=(), state_vars=None,
+                  unconditional_only=False):
     """True only for a check that binds msg.sender to a privileged
     identity. Tautologies (msg.sender != address(0)), self-call checks
-    (msg.sender == address(this)) and tx.origin are NOT auth guards:
-    they are classic bypass shapes, handled by the bypass checks."""
-    if re.search(r"_checkOwner|_checkRole|checkOwner|"
-                 r"hasRole\s*\([^)]*msg\.sender|"
-                 r"require\s*\(\s*\w+\s*\[\s*msg\.sender\s*\]|"
-                 r"if\s*\(\s*!\s*\w+\s*\[\s*msg\.sender\s*\]\)"
-                 r"\s*(revert|throw)|"
-                 r"\b(isAdmin|isOwner|isOperator|isMinter|isPauser|"
-                 r"isGuardian)\s*\(\s*msg\.sender\s*\)", body):
+    (msg.sender == address(this)), tx.origin, and comparisons against
+    a caller-supplied parameter or a msg.sender alias are NOT auth
+    guards: they are classic bypass shapes. With
+    unconditional_only, a check that only runs conditionally
+    (inside if/for/ternary, or weakened by ||) does not count."""
+    body = body or ""
+    params = set(params or ())
+    sender_alias, priv_alias, param_alias = _local_aliases(
+        body, params, state_vars)
+    spans = _conditional_spans(body) if unconditional_only else []
+    priv_rx = re.compile(
+        r"msg\.sender\s*==|==\s*msg\.sender|_checkOwner|_checkRole|"
+        r"hasRole|roles?\s*\[|isAdmin|isOwner")
+
+    def ok(pos):
+        if not unconditional_only:
+            return True
+        return not _occurrence_conditional(body, pos, spans) \
+            and not _or_weakened(body, pos, priv_rx)
+
+    def bound(other):
+        other = (other or "").replace(" ", "")
+        if other in ("address(0)", "address(this)", "tx.origin",
+                      "msg.sender", "_msgSender()"):
+            return False
+        base = other[:-2] if other.endswith("()") else other
+        if base in params or base in sender_alias \
+                or base in param_alias:
+            return False
+        if base in priv_alias or _PRIVILEGED_NAME.match(base) \
+                or re.search(r"owner|admin|pauser|minter|guardian|"
+                             r"operator|controller|authority|"
+                             r"coordinator|treasury|multisig|timelock|"
+                             r"rescuer|blacklister|governor|manager|"
+                             r"keeper|recipient|beneficiary|vault|"
+                             r"gateway|bridge|validator|sequencer|"
+                             r"factory|router", base, re.I):
+            return True
+        if state_vars is not None:
+            # known state: only a state variable / getter call binds
+            return base in state_vars or other.endswith("()")
         return True
+
+    for m in re.finditer(
+            r"_checkOwner|_checkRole|checkOwner|"
+            r"hasRole\s*\([^)]*msg\.sender|"
+            r"require\s*\(\s*!?\s*\w+\s*(?:\[[^\]]+\]\s*)+"
+            r"\[\s*msg\.sender\s*\]|"
+            r"require\s*\(\s*!?\s*\w+\s*\[\s*msg\.sender\s*\]|"
+            r"if\s*\(\s*!\s*\w+\s*(?:\[[^\]]+\]\s*)*"
+            r"\[\s*msg\.sender\s*\]\s*\)\s*(?:\{\s*)?(revert|throw)|"
+            r"\b(isAdmin|isOwner|isOperator|isMinter|isPauser|"
+            r"isGuardian)\s*\(\s*msg\.sender\s*\)", body):
+        if ok(m.start()):
+            return True
     for m in re.finditer(
             r"(?:msg\.sender|_msgSender\s*\(\s*\))\s*==\s*"
             r"(address\s*\([^)]*\)|[A-Za-z_]\w*(?:\s*\(\s*\))?)|"
             r"([A-Za-z_]\w*(?:\s*\(\s*\))?)\s*==\s*"
             r"(?:msg\.sender|_msgSender\s*\(\s*\))", body):
-        other = (m.group(1) or m.group(2) or "").replace(" ", "")
-        if other not in ("address(0)", "address(this)", "tx.origin"):
+        if bound(m.group(1) or m.group(2)) and ok(m.start()):
             return True
     # if (msg.sender != admin) revert(); — inequality guard with revert
     for m in re.finditer(
             r"if\s*\(\s*(?:msg\.sender|_msgSender\s*\(\s*\))\s*!="
             r"\s*([A-Za-z_]\w*(?:\s*\(\s*\))?|address\s*\([^)]*\))"
             r"\s*\)\s*(?:\{\s*)?(revert|throw)", body):
-        other = m.group(1).replace(" ", "")
-        if other not in ("address(0)", "address(this)", "tx.origin"):
+        if bound(m.group(1)) and ok(m.start()):
             return True
     return False
 
@@ -185,7 +451,7 @@ class Function:
     __slots__ = ("name", "contract", "visibility", "mutability", "modifiers",
                  "params", "body", "start", "end", "line", "end_line",
                  "header", "guarded", "non_reentrant", "writes", "calls", "payable",
-                 "internal_calls", "reachable", "body_all")
+                 "internal_calls", "reachable", "body_all", "writes_all")
 
     def __init__(self, **kw):
         self.guarded = False
@@ -198,6 +464,7 @@ class Function:
         self.internal_calls = []
         self.reachable = []
         self.body_all = ""
+        self.writes_all = []    # direct + internal-helper writes
 
     @property
     def public(self):
@@ -371,26 +638,148 @@ def parse(src):
 
 # -------------------------------------------------------------- analysis
 
+def _split_top(text):
+    parts, depth, cur = [], 0, ""
+    for ch in text or "":
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        if ch == "," and depth == 0:
+            parts.append(cur)
+            cur = ""
+        else:
+            cur += ch
+    if cur.strip():
+        parts.append(cur)
+    return [p.strip() for p in parts if p.strip()]
+
+
+def _sol_param_names(params):
+    names = []
+    for seg in _split_top(params):
+        ids = re.findall(r"[A-Za-z_]\w*", seg)
+        ids = [i for i in ids if i not in (
+            "calldata", "memory", "storage", "payable")]
+        if len(ids) >= 2:
+            names.append(ids[-1])
+    return names
+
+
+def _mod_args(f, mname):
+    m = re.search(r"\b" + re.escape(mname) + r"\s*\(", f.header)
+    if not m:
+        return []
+    end = _match(f.header, m.end() - 1, "(", ")")
+    return _split_top(f.header[m.end():end])
+
+
+def _modifier_param_bindings(c, mname):
+    """[(index, param, kind)] — kind 'sender' when the modifier
+    compares msg.sender to its parameter (onlyOwner(who) with
+    require(msg.sender == who): safe only when called with a stored
+    privileged identity, a tautology when called with msg.sender),
+    kind 'privileged' when it compares its parameter to the stored
+    privileged identity (safe only when called with msg.sender)."""
+    body = c.modifiers.get(mname, "")
+    out = []
+    for idx, pname in enumerate(c.modifier_params.get(mname, [])):
+        p = re.escape(pname)
+        if re.search(r"msg\.sender\s*==\s*" + p + r"\b|\b" + p +
+                     r"\s*==\s*msg\.sender|"
+                     r"msg\.sender\s*!=\s*" + p + r"\b[^)]*\)\s*"
+                     r"(?:\{\s*)?(revert|throw)", body):
+            out.append((idx, pname, "sender"))
+        elif re.search(r"\b" + p + r"\s*==\s*([A-Za-z_]\w*)|"
+                       r"([A-Za-z_]\w*)\s*==\s*" + p + r"\b", body):
+            out.append((idx, pname, "privileged"))
+    return out
+
+
+def _modifier_always_guard(c, mname):
+    """Modifier body unconditionally binds msg.sender to a stored
+    identity / role, independent of its arguments."""
+    return _sender_check(c.modifiers.get(mname, ""),
+                         params=c.modifier_params.get(mname, []),
+                         state_vars=c.state_vars,
+                         unconditional_only=True)
+
+
+def _arg_is_privileged(c, f, arg):
+    arg = (arg or "").replace(" ", "")
+    if arg in ("msg.sender", "_msgSender()", "tx.origin",
+               "address(0)", "address(this)"):
+        return False
+    base = arg[:-2] if arg.endswith("()") else arg
+    if base in _sol_param_names(f.params):
+        return False
+    return bool(base in c.state_vars or _PRIVILEGED_NAME.match(base)
+                or re.search(r"owner|admin|pauser|minter|guardian|"
+                             r"operator|controller|authority|"
+                             r"coordinator|treasury|multisig|timelock",
+                             base, re.I)
+                or re.fullmatch(r"[A-Z][A-Z0-9_]+", base))
+
+
+def _modifier_call_guards(c, f, mname):
+    if _modifier_always_guard(c, mname):
+        return True
+    args = _mod_args(f, mname)
+    for idx, _pname, kind in _modifier_param_bindings(c, mname):
+        arg = args[idx] if idx < len(args) else ""
+        if kind == "sender" and _arg_is_privileged(c, f, arg):
+            return True
+        if kind == "privileged" and arg.replace(" ", "") in (
+                "msg.sender", "_msgSender()"):
+            return True
+    return False
+
+
+def _unconditional_calls(body):
+    """{callee name: {arg counts}} for calls that always execute."""
+    spans = _conditional_spans(body)
+    out = {}
+    for m in re.finditer(r"(?<![\w.])([A-Za-z_]\w*)\s*\(", body):
+        name = m.group(1)
+        if name in ("if", "for", "while", "require", "assert",
+                    "return", "revert", "emit", "keccak256"):
+            continue
+        if _occurrence_conditional(body, m.start(), spans):
+            continue
+        end = _match(body, m.end() - 1, "(", ")")
+        argc = len(_split_top(body[m.end():end]))
+        out.setdefault(name, set()).add(argc)
+    # qualified calls: Base._check(...)
+    for m in re.finditer(r"\.\s*([A-Za-z_]\w*)\s*\(", body):
+        if not _occurrence_conditional(body, m.start(), spans):
+            end = _match(body, m.end() - 1, "(", ")")
+            argc = len(_split_top(body[m.end():end]))
+            out.setdefault(m.group(1), set()).add(argc)
+    return out
+
+
 def _analyse_functions(contracts):
     all_funcs = []
     for c in contracts:
-        # modifier guard map: own modifiers + inherited-by-name convention
-        guard_mods = set()
-        for mname, mbody in c.modifiers.items():
-            # A modifier DEFINED in this source must prove its guard in
-            # its body: an empty onlyOwner(){_;} is no guard at all
-            # (corpus false negative, 28 Dec 2026). Name convention is
-            # trusted only for modifiers inherited from outside source.
-            if _SENDER_CHECK.search(mbody):
-                guard_mods.add(mname)
+        # A modifier DEFINED in this source must prove its guard in
+        # its body: an empty onlyOwner(){_;} is no guard at all, and
+        # a parameter-binding modifier (require(msg.sender == who))
+        # only guards when the call site passes a stored identity —
+        # onlyOwner(msg.sender) is a tautology (audit-4). Name
+        # convention is trusted only for inherited modifiers.
         func_names = {f.name for f in c.functions}
-        for f in c.functions:
+        for idx_f, f in enumerate(c.functions):
+            if idx_f % 512 == 511:
+                _check_deadline()
             all_funcs.append((c, f))
             f.guarded = (
-                any(m in guard_mods or (m not in c.modifiers
-                                        and _GUARD_MOD.search(m))
+                any(_modifier_call_guards(c, f, m)
+                    if m in c.modifiers
+                    else bool(_GUARD_MOD.search(m))
                     for m in f.modifiers)
-                or bool(_SENDER_CHECK.search(f.body)))
+                or _sender_check(
+                    f.body, params=_sol_param_names(f.params),
+                    state_vars=c.state_vars, unconditional_only=True))
             # Same rule: a locally defined empty nonReentrant(){_;}
             # proves nothing; require a lock pattern in its body.
             f.non_reentrant = any(
@@ -444,21 +833,55 @@ def _analyse_functions(contracts):
                                     or nm in _ALL_BY_NAME)
                                 and nm != f.name]
     # Multi-level internal call graph: resolve edges, propagate guards
-    # (a guard inside a helper, or on a callee, closes the caller path),
-    # and build a bounded transitive body for action detection.
+    # only through UNCONDITIONAL call sites (a guard helper called
+    # inside `if (cond) { ... }` does not close the other paths),
+    # propagate state writes through helpers (fee/role set inside an
+    # internal helper is still written by the public caller), and
+    # build a bounded transitive body for action detection.
     for c, f in all_funcs:
         f.reachable = _helpers(c, f)
+    uncond = {id(f): _unconditional_calls(f.body)
+              for _c, f in all_funcs}
+
+    def _via_uncond(f, g):
+        argcs = uncond[id(f)].get(g.name)
+        if not argcs:
+            return False
+        pcount = len(_split_top(g.params))
+        return pcount in argcs or pcount == 0
+
     changed = True
     while changed:
+        _check_deadline()
         changed = False
         for _c, f in all_funcs:
             for g in f.reachable:
+                if not _via_uncond(f, g):
+                    continue
                 if g.guarded and not f.guarded:
                     f.guarded = True; changed = True
                 if g.non_reentrant and not f.non_reentrant:
                     f.non_reentrant = True; changed = True
+    for _idx, (_c, f) in enumerate(all_funcs):
+        if _idx % 512 == 511:
+            _check_deadline()
+        seen, writes, frontier = {id(f)}, list(f.writes), \
+            list(f.reachable)
+        while frontier:
+            nxt = []
+            for g in frontier:
+                if id(g) in seen:
+                    continue
+                seen.add(id(g))
+                writes.extend(g.writes)
+                nxt.extend(g.reachable)
+            frontier = nxt
+        f.writes_all = writes
     max_depth = 2 if len(all_funcs) > 1500 else 6
-    for _c, f in all_funcs:
+    _body_cap = 8000 if len(all_funcs) > 1500 else 160000
+    for _idx, (_c, f) in enumerate(all_funcs):
+        if _idx % 512 == 511:
+            _check_deadline()
         seen, parts, frontier = {id(f)}, [f.body], list(f.reachable)
         depth = 0
         while frontier and depth < max_depth:
@@ -469,7 +892,7 @@ def _analyse_functions(contracts):
                 seen.add(id(g)); parts.append(g.body)
                 nxt.extend(g.reachable)
             frontier, depth = nxt, depth + 1
-        f.body_all = "\n".join(parts)[:160000]
+        f.body_all = "\n".join(parts)[:_body_cap]
     return all_funcs
 
 
@@ -498,17 +921,266 @@ def _body_plus_helpers(c, f):
     return f.body_all or f.body
 
 
-def deep_audit(src):
+
+def _init_flag_state(body):
+    """(checked, consumed) initializer-flag variables in body.
+    A flag that is checked but never set does not stop re-calls
+    (audit-4 cockroach: init flag tak di-set)."""
+    checked, consumed = set(), set()
+    for m in re.finditer(
+            r"require\s*\(\s*!\s*([A-Za-z_]\w*)|"
+            r"if\s*\(\s*([A-Za-z_]\w*)\s*\)\s*(?:\{\s*)?(revert|throw)|"
+            r"require\s*\(\s*([A-Za-z_]\w*)\s*==\s*(false|0)\b|"
+            r"require\s*\(\s*([A-Za-z_]\w*)\s*<\s*(\d+)", body):
+        var = m.group(1) or m.group(2) or m.group(4) or m.group(6)
+        if var and re.search(r"init|setup|configur|done|complete|"
+                             r"version|bootstrapped", var, re.I):
+            checked.add(var)
+    for var in checked:
+        if re.search(r"\b" + re.escape(var) +
+                     r"\s*(\+\+|=\s*(true|[1-9]\d*)\b|\+=)", body):
+            consumed.add(var)
+    # require(owner == address(0)) + owner assigned = once-only
+    for m in re.finditer(
+            r"require\s*\(\s*([A-Za-z_]\w*)\s*==\s*address\s*\(\s*0\s*\)",
+            body):
+        var = m.group(1)
+        if re.search(r"\b" + re.escape(var) + r"\s*=(?![=>])", body):
+            checked.add(var)
+            consumed.add(var)
+    if re.search(r"AlreadyInitialized|ALREADY_INIT", body):
+        checked.add("_already_init_error")
+        if re.search(r"_initialized\s*=\s*true|initialized\s*=\s*true",
+                     body):
+            consumed.add("_already_init_error")
+    return checked, consumed
+
+
+def _oracle_checked(c, f):
+    """True/False when a Chainlink read is reachable from f (directly
+    or via a direct helper) and staleness is/isn't validated, with
+    free variable names and helper validation recognised; None when
+    no oracle read is reachable."""
+    bodies = [f.body] + [g.body for g in f.reachable]
+    joined = "\n".join(bodies)
+    if "latestRoundData" not in joined:
+        return None
+    updated_vars = {"updatedAt"}
+    for m in re.finditer(
+            r"\(([^()]*)\)\s*=\s*[\w\.]+\.latestRoundData\s*\(", joined):
+        parts = [p.strip() for p in m.group(1).split(",")]
+        if len(parts) >= 4:
+            ids = re.findall(r"[A-Za-z_]\w*", parts[3])
+            if ids:
+                updated_vars.add(ids[-1])
+    for var in updated_vars:
+        v = re.escape(var)
+        if re.search(r"block\.timestamp\s*-\s*" + v +
+                     r"\s*(<=|<)|" + v +
+                     r"\s*\+\s*\w+\s*(>=|>)\s*block\.timestamp|"
+                     r"block\.timestamp\s*(<=|<)\s*" + v + r"\s*\+",
+                     joined):
+            return True
+        # helper validation: _checkStale(ts) whose body compares its
+        # parameter against block.timestamp
+        for g in f.reachable:
+            call = re.search(r"\b" + re.escape(g.name) +
+                             r"\s*\(([^)]*)\)", f.body)
+            if not call or not re.search(r"\b" + v + r"\b",
+                                         call.group(1)):
+                continue
+            gparams = _sol_param_names(g.params)
+            args = _split_top(call.group(1))
+            for idx, arg in enumerate(args):
+                if arg.strip() == var and idx < len(gparams):
+                    gp = re.escape(gparams[idx])
+                    if re.search(r"block\.timestamp\s*-\s*" + gp +
+                                 r"|" + gp +
+                                 r"\s*\+\s*\w+\s*(>=|>)\s*"
+                                 r"block\.timestamp", g.body):
+                        return True
+    # named staleness helper called at all, body does the age check
+    for g in f.reachable:
+        if re.search(r"stale|validate.*price|check.*price|fresh",
+                     g.name, re.I) and re.search(
+                r"block\.timestamp\s*-", g.body) and re.search(
+                r"\b" + re.escape(g.name) + r"\s*\(", f.body):
+            return True
+    return False
+
+
+def _signature_issues(c, f, body_all):
+    """[(id, title, severity, why, fix)] for signature binding gaps:
+    nonce read but never consumed, amount not in the signed hash,
+    permit without an enforced deadline."""
+    issues = []
+    has_recover = bool(re.search(
+        r"ecrecover\s*\(|ECDSA\.recover|tryRecover", body_all))
+    is_permit = bool(re.match(r"permit", f.name))
+    if not has_recover and not is_permit:
+        return issues
+    if re.search(r"super\.permit\s*\(", body_all):
+        return issues
+    # nonce consumed?
+    nonce_bases = set(re.findall(
+        r"\b(\w*nonces?\w*)\s*\[[^\]]+\]", body_all, re.I))
+    consumed = bool(re.search(
+        r"_useNonce|_useCheckedNonce|usedHashes\s*\[[^\]]+\]\s*=\s*true|"
+        r"claimed\s*\[[^\]]+\]\s*=\s*true", body_all))
+    for base in nonce_bases:
+        if re.search(re.escape(base) +
+                     r"\s*\[[^\]]+\]\s*(\+\+|\+=|=(?![=>]))", body_all):
+            consumed = True
+    if has_recover and nonce_bases and not consumed:
+        issues.append((
+            "deep-signature-nonce-not-consumed",
+            f"Deep audit: {f.name}() reads the nonce but never "
+            "consumes it — signature is replayable",
+            "high",
+            "Per-function check: the nonce is included in the signed "
+            "hash but is never incremented/marked used in this "
+            "function or its helpers, so the same signature verifies "
+            "again on every call.",
+            "uint256 nonce = nonces[msg.sender]++;\n"
+            "// consume before crediting; or mark usedHashes[hash] "
+            "= true after checking it was false."))
+    # amount bound into the hash?
+    amount_params = [p for p in _sol_param_names(f.params)
+                     if re.search(r"amount|value|amt|qty|quantity|"
+                                  r"tokens", p, re.I)]
+    hash_segments = []
+    for m in re.finditer(
+            r"(?:keccak256|abi\.encodePacked|abi\.encode|"
+            r"_hashTypedDataV4|hashTypedData)\s*\(", body_all):
+        end = _match(body_all, m.end() - 1, "(", ")")
+        hash_segments.append(body_all[m.end():end])
+    for amount in amount_params:
+        a = re.escape(amount)
+        used_for_value = bool(re.search(
+            r"(\+=|allowance\s*\[[^\]]+\]\s*\[[^\]]+\]\s*=|"
+            r"_mint\s*\(|transfer\s*\(|transferFrom\s*\(|"
+            r"safeTransfer\w*\s*\()"
+            r"[^;]*\b" + a + r"\b", body_all))
+        bound = any(re.search(r"\b" + a + r"\b", seg)
+                    for seg in hash_segments)
+        # amount handed to a local hashing helper before recovery
+        if not bound and has_recover:
+            rec_pos = re.search(r"ecrecover\s*\(|ECDSA\.recover",
+                                f.body)
+            head = f.body[:rec_pos.start()] if rec_pos else f.body
+            if re.search(r"\b\w+\s*\([^;]*\b" + a + r"\b", head) and \
+                    "keccak256" in body_all:
+                bound = True
+        if has_recover and hash_segments and used_for_value \
+                and not bound:
+            issues.append((
+                "deep-signature-amount-not-bound",
+                f"Deep audit: {f.name}() signature does not cover "
+                f"'{amount}' — a signature for any amount claims "
+                "an arbitrary amount",
+                "critical",
+                "Per-function check: the signed hash is built without "
+                f"the '{amount}' parameter, but that parameter decides "
+                "how much is credited/approved, so one valid "
+                "signature can be presented with any amount.",
+                f"bytes32 hash = keccak256(abi.encode(msg.sender, "
+                f"{amount}, nonces[msg.sender]++, deadline));\n"
+                "// bind every value-deciding parameter into the hash."))
+            break
+    # permit deadline enforced?
+    if is_permit:
+        deadline_params = [p for p in _sol_param_names(f.params)
+                           if "deadline" in p.lower()
+                           or "expiry" in p.lower()]
+        enforced = any(re.search(
+            r"block\.timestamp\s*(<=|<|>|>=)\s*" + re.escape(d) +
+            r"\b|\b" + re.escape(d) +
+            r"\s*(>=|>|<=|<)\s*block\.timestamp", body_all)
+            for d in deadline_params)
+        if not enforced:
+            issues.append((
+                "deep-permit-no-deadline",
+                f"Deep audit: {f.name}() permit signature has no "
+                "enforced deadline",
+                "medium",
+                "Per-function check: this permit verifies a signature "
+                "with no deadline parameter compared against "
+                "block.timestamp, so a signed permit stays valid "
+                "indefinitely until its nonce is consumed.",
+                "function permit(address owner, address spender, "
+                "uint256 value, uint256 deadline, uint8 v, "
+                "bytes32 r, bytes32 s) external {\n"
+                "    require(block.timestamp <= deadline, "
+                "\"expired\"); /* ... */ }"))
+    return issues
+
+
+def _run_deep(impl, src, deadline, language, *args, **kw):
+    prev = _set_deadline(deadline)
+    try:
+        return impl(src, *args, **kw)
+    except _DeadlineExceeded:
+        reason = "deep-audit deadline exceeded before analysis finished"
+        return [_partial_finding(reason)], {
+            "language": language, "units_label": "contract(s)",
+            "contracts": 0, "functions_analyzed": 0,
+            "functions_total": None, "functions_skipped": None,
+            "partial": True, "coverage": f"partial ({reason})",
+            "deep_findings": 1, "access_matrix": [],
+            "access_matrix_total": 0, "fund_flow": [],
+            "fund_flow_total": 0,
+            "parser": "lightweight structural (not a compiler AST)",
+            "_guarded_ranges": [], "_nonreentrant_ranges": []}
+    finally:
+        _restore_deadline(prev)
+
+
+def deep_audit(src, deadline=None):
+    """Returns (findings, meta). Optional deadline is a monotonic
+    timestamp; past it (or the default budget) the result is
+    labelled partial instead of running unbounded."""
+    return _run_deep(_deep_audit_impl, src, deadline, "solidity")
+
+
+def deep_audit_rust(src, deadline=None):
+    return _run_deep(_deep_audit_rust_impl, src, deadline, "rust")
+
+
+def deep_audit_move(src, aptos=False, deadline=None):
+    return _run_deep(_deep_audit_move_impl, src, deadline,
+                     "aptos-move" if aptos else "sui-move",
+                     aptos=aptos)
+
+
+def deep_audit_ton(src, deadline=None):
+    return _run_deep(_deep_audit_ton_impl, src, deadline, "ton")
+
+
+def _deep_audit_impl(src):
     """Returns (findings, meta). Findings use the scanner finding shape
     plus a private _end (function end line) used for dedupe."""
     stripped = strip_comments_strings(src or "")
     contracts, lines = parse(stripped)
+    _check_deadline()
+    _total_funcs = sum(len(c.functions) for c in contracts)
+    _skipped = 0
+    if _total_funcs > MAX_FUNCTIONS_ANALYZED:
+        _budget = MAX_FUNCTIONS_ANALYZED
+        for _c in contracts:
+            keep = max(0, min(len(_c.functions), _budget))
+            _skipped += len(_c.functions) - keep
+            _c.functions = _c.functions[:keep]
+            _budget -= keep
     _ALL_BY_NAME.clear()
     for _c in contracts:
         for _f in _c.functions:
             _ALL_BY_NAME.setdefault(_f.name, []).append(_f)
     pairs = _analyse_functions(contracts)
     findings = []
+    if _skipped:
+        findings.append(_partial_finding(
+            f"{_skipped} of {_total_funcs} functions skipped "
+            f"(cap {MAX_FUNCTIONS_ANALYZED})"))
     seen_keys = set()
 
     def add(key, *args, **kw):
@@ -522,7 +1194,7 @@ def deep_audit(src):
     for c, f in pairs:
         if not f.public or f.view:
             continue
-        for var, _pos, cat in f.writes:
+        for var, _pos, cat in f.writes_all:
             if cat:
                 writers.setdefault((c.name, var), []).append(f)
 
@@ -532,15 +1204,8 @@ def deep_audit(src):
     bypass_replace = set()
     _timelock_cache = {}
 
-    def _mod_args(f, mname):
-        m = re.search(r"\b" + re.escape(mname) + r"\s*\(([^)]*)\)",
-                      f.header)
-        if not m:
-            return []
-        return [a.strip() for a in m.group(1).split(",") if a.strip()]
-
     def _sensitive_action(c, f):
-        if any(cat for _v, _p, cat in f.writes) or re.match(
+        if any(cat for _v, _p, cat in f.writes_all) or re.match(
                 r"mint|burn|withdraw|sweep|rescue|recover|drain|"
                 r"upgrade|setImplementation|claim", f.name):
             return True
@@ -591,41 +1256,50 @@ def deep_audit(src):
         if id(f) in bypass_replace or not _sensitive_action(c, f):
             continue
         body_all = _body_plus_helpers(c, f)
-        # parameter guard: modifier checks a parameter against the
-        # privileged identity; safe only if msg.sender is passed.
+        # Parameter-binding guard, both directions:
+        #  require(who == owner)      + onlyOwner(owner)
+        #    -> passes for every caller;
+        #  require(msg.sender == who) + onlyOwner(msg.sender)
+        #    -> tautology, passes for every caller.
+        # Safe forms pass msg.sender to the first and a stored
+        # privileged identity to the second (handled in _analyse).
         param_bypass = None
         for mname in f.modifiers:
             if mname not in c.modifiers:
                 continue
-            mbody = c.modifiers[mname]
-            for idx, pname in enumerate(
-                    c.modifier_params.get(mname, [])):
-                if re.search(r"\b" + re.escape(pname) +
-                             r"\s*==\s*\w+|\w+\s*==\s*" +
-                             re.escape(pname) + r"\b", mbody):
-                    args = _mod_args(f, mname)
-                    arg = args[idx] if idx < len(args) else ""
-                    if arg.replace(" ", "") in (
-                            "msg.sender", "_msgSender()"):
-                        f.guarded = True
-                    elif arg:
-                        param_bypass = (mname, pname, arg)
+            for idx, pname, kind in _modifier_param_bindings(c, mname):
+                args = _mod_args(f, mname)
+                arg = args[idx] if idx < len(args) else ""
+                if not arg:
+                    continue
+                if kind == "privileged" and arg.replace(" ", "") not in (
+                        "msg.sender", "_msgSender()"):
+                    param_bypass = (mname, pname, arg, kind)
+                elif kind == "sender" and not _arg_is_privileged(
+                        c, f, arg):
+                    param_bypass = (mname, pname, arg, kind)
         if f.guarded:
             continue
         if param_bypass:
-            mname, pname, arg = param_bypass
+            mname, pname, arg, kind = param_bypass
             bypass_replace.add(id(f))
+            why = ("the modifier compares msg.sender to its parameter "
+                   f"'{pname}', but this call site passes '{arg}' — "
+                   "the caller is compared to themselves, so the "
+                   "check is a tautology that passes for everyone."
+                   if kind == "sender" else
+                   "the modifier compares its parameter to the "
+                   "privileged identity, but this call site passes "
+                   f"'{arg}' instead of msg.sender, so the check "
+                   "passes for every caller.")
             add(("bypass-param", c.name, f.name),
                 "deep-auth-bypass-param-guard",
                 f"Deep audit: {f.name}() guard checks parameter "
-                f"'{pname}', called with '{arg}' — not msg.sender",
+                f"'{pname}', called with '{arg}' — binds nobody",
                 "critical", "high", f.header,
-                "Bypass check: the modifier compares its parameter to "
-                "the privileged identity, but this call site passes "
-                f"'{arg}' instead of msg.sender, so the check passes "
-                "for every caller.",
-                f"// Pass the caller, or check msg.sender in the "
-                f"modifier:\nmodifier {mname}() {{\n"
+                "Bypass check: " + why,
+                f"// Check msg.sender against stored state:\n"
+                f"modifier {mname}() {{\n"
                 "    require(msg.sender == owner, \"not owner\"); _; }",
                 f.line, f.end_line)
             continue
@@ -657,7 +1331,7 @@ def deep_audit(src):
                 f.line, f.end_line)
             continue
         # role-membership bypass: writing roles/admins unguarded
-        role_vars = [var for var, _p, cat in f.writes
+        role_vars = [var for var, _p, cat in f.writes_all
                      if cat and cat[1] == "role/admin membership"]
         if role_vars and not f.guarded:
             bypass_replace.add(id(f))
@@ -683,7 +1357,7 @@ def deep_audit(src):
                 or any(re.match(r"queue|execute|schedule", g.name)
                        for g in c.functions))
         has_timelock = _timelock_cache[id(c)]
-        sens_vars = [var for var, _p, cat in f.writes if cat]
+        sens_vars = [var for var, _p, cat in f.writes_all if cat]
         if (has_timelock and sens_vars and not f.guarded
                 and not re.match(r"queue|execute|schedule|cancel",
                                  f.name)):
@@ -719,26 +1393,74 @@ def deep_audit(src):
         is_upgrade = bool(re.match(
             r"upgrade|setImplementation|_authorizeUpgrade", f.name))
 
-        # -- initialize() re-callable
+        # -- initialize() re-callable. An auth guard (onlyOwner) or a
+        # flag that is both checked AND set closes it; a flag checked
+        # but never set, an empty locally-defined initializer
+        # modifier, or a reinitializer(version>=2) migration that
+        # writes ownership with no auth guard does not.
         if is_init:
-            has_init_guard = any(m in ("initializer", "reinitializer")
-                                 for m in f.modifiers) or any(
-                m in ("initializer", "reinitializer")
-                for g in _helpers(c, f) for m in g.modifiers) or bool(re.search(
-                r"require\s*\(\s*!?\s*_?initialized|_initialized\s*==|"
-                r"initialized\s*\)\s*revert|AlreadyInitialized|"
-                r"ALREADY_INIT|require\s*\(\s*\w+\s*==\s*address\(0\)",
-                body_all))
-            if not has_init_guard and (f.writes or "_mint(" in body_all
-                                       or _SENDER_CHECK.search(f.body)
-                                       or True):
+            def _once_modifier(mname, owner_contract):
+                if mname not in ("initializer", "reinitializer"):
+                    return False
+                bodies = []
+                for cc in contracts:
+                    if mname in cc.modifiers:
+                        bodies.append(cc.modifiers[mname])
+                if not bodies:
+                    return True   # inherited (OpenZeppelin) modifier
+                return any(re.search(
+                    r"initialized|_initializing|version", b)
+                    and re.search(r"revert|require|AlreadyInitialized",
+                                  b) for b in bodies)
+            once_mods = [m for m in f.modifiers
+                         if _once_modifier(m, c)] + [
+                m for g in _helpers(c, f) for m in g.modifiers
+                if _once_modifier(m, c)]
+            checked_flags, consumed_flags = _init_flag_state(body_all)
+            flag_guard = bool(checked_flags & consumed_flags)
+            reinit_version = 0
+            for mname in f.modifiers:
+                if mname == "reinitializer":
+                    args = _mod_args(f, mname)
+                    if args and args[0].strip().isdigit():
+                        reinit_version = int(args[0].strip())
+            is_reinit = bool(re.match(
+                r"reinitialize|initializeV[2-9]|__\w+_init_v[2-9]",
+                f.name)) or reinit_version >= 2
+            owner_write = any(
+                cat and cat[1] in ("ownership/admin",
+                                   "proxy implementation/admin",
+                                   "role/admin membership")
+                for _v, _p, cat in f.writes_all) or "_mint(" in body_all
+            if f.guarded:
+                pass    # onlyOwner etc.: re-call is privileged-only
+            elif is_reinit and owner_write:
+                add(("init", c.name, f.name),
+                    "deep-unprotected-initialize",
+                    f"Deep audit: {f.name}() reinitializer migration "
+                    "writes ownership with no access guard",
+                    "critical", "high", ev,
+                    "Structural check: a reinitializer only proves the "
+                    "migration runs once — with no owner/role guard "
+                    "anyone can be the one to run it first after the "
+                    "upgrade and seize ownership/state.",
+                    "function initializeV2(address owner_) external "
+                    "onlyOwner reinitializer(2) { /* ... */ }\n"
+                    "// or run the migration atomically in "
+                    "upgradeToAndCall.",
+                    f.line, f.end_line)
+            elif not once_mods and not flag_guard:
+                detail = ("its initialized flag is checked but never "
+                          "set, so the check passes on every call"
+                          if checked_flags else
+                          "it has no initializer/reinitializer "
+                          "modifier and no initialized-flag check")
                 add(("init", c.name, f.name),
                     "deep-unprotected-initialize",
                     f"Deep audit: {f.name}() can be called again "
                     "(no initializer guard)", "critical", "high", ev,
-                    "Structural check: this public initializer has no "
-                    "initializer/reinitializer modifier and no initialized-"
-                    "flag check, so anyone can re-run it and seize "
+                    "Structural check: this public initializer: "
+                    + detail + ", so anyone can re-run it and seize "
                     "ownership/state of the proxy.",
                     "function initialize(address owner_) external "
                     "initializer {\n"
@@ -747,6 +1469,32 @@ def deep_audit(src):
                     "// + constructor() { _disableInitializers(); }",
                     f.line, f.end_line)
             continue
+
+        # -- VRF fulfill callback open to anyone: only the coordinator
+        # may deliver randomness; an internal override behind
+        # VRFConsumerBase.rawFulfillRandomWords is fine.
+        if re.match(r"(raw)?[Ff]ulfill(RandomWords|Randomness|"
+                    r"_randomness)?$", f.name) and f.public \
+                and not f.guarded \
+                and id(f) not in bypass_replace:
+            bypass_replace.add(id(f))
+            add(("vrf", c.name, f.name),
+                "deep-vrf-callback-unguarded",
+                f"Deep audit: {f.name}() VRF callback accepts "
+                "randomness from any caller",
+                "critical", "high", ev,
+                "Structural check: this public VRF fulfill callback "
+                "never checks msg.sender is the VRF coordinator, so "
+                "anyone can deliver chosen 'random' words and win "
+                "whatever the callback pays out.",
+                "function rawFulfillRandomWords(uint256 id, "
+                "uint256[] calldata words) external {\n"
+                "    require(msg.sender == coordinator, "
+                "\"only coordinator\");\n"
+                "    fulfillRandomWords(id, words); }\n"
+                "// or inherit VRFConsumerBase and keep "
+                "fulfillRandomWords internal.",
+                f.line, f.end_line)
 
         # -- upgrade authority
         if is_upgrade and id(f) not in bypass_replace:
@@ -837,14 +1585,18 @@ def deep_audit(src):
         if (not f.guarded and id(f) not in bypass_replace
                 and f.name not in ("constructor",)):
             done_vars = set()
-            for var, _pos, cat in f.writes:
+            for var, _pos, cat in f.writes_all:
                 if not cat or var in done_vars:
                     continue
                 # standard ERC20 bookkeeping is not an admin surface
                 if f.name in ("transfer", "transferFrom", "approve",
                               "increaseAllowance", "decreaseAllowance"):
                     continue
-                if is_mint and cat[1] == "supply":
+                if cat[1] == "supply" and (
+                        is_mint or is_burn or backed_mint
+                        or f.name in ("deposit", "depositTo", "receive",
+                                      "fallback", "withdraw",
+                                      "withdrawTo")):
                     continue
                 done_vars.add(var)
                 sev, label = cat
@@ -898,18 +1650,18 @@ def deep_audit(src):
                     "then call; add nonReentrant.",
                     f.line, f.end_line)
 
-        # -- oracle staleness in the function that reads it
-        if re.search(r"latestRoundData\s*\(", f.body) and not re.search(
-                r"(updatedAt|answeredInRound)\s*(<=|>=|<|>|==|!=)|"
-                r"(<=|>=|<|>)\s*[^;]*updatedAt|"
-                r"block\.timestamp\s*-\s*updatedAt", f.body):
+        # -- oracle staleness: read directly or via a direct helper;
+        # validation may live in a helper and the updated-at variable
+        # may have any name (audit-4 FP class).
+        if _oracle_checked(c, f) is False:
             add(("oracle", c.name, f.name),
                 "deep-oracle-staleness",
                 f"Deep audit: {f.name}() reads Chainlink price without "
                 "staleness check", "high", "high", ev,
                 "Per-function check: latestRoundData() is consumed here "
-                "with no updatedAt/heartbeat validation in the same "
-                "function.",
+                "(directly or via a helper) with no age validation of "
+                "the round's updated-at timestamp against "
+                "block.timestamp in this function or its helpers.",
                 "(uint80 roundId, int256 price,, uint256 updatedAt, "
                 "uint80 answeredInRound) = feed.latestRoundData();\n"
                 "require(price > 0 && updatedAt != 0 && "
@@ -918,8 +1670,15 @@ def deep_audit(src):
                 "heartbeat, \"stale\");",
                 f.line, f.end_line)
 
-        # -- signature replay: ecrecover/permit without nonce/deadline
-        if re.search(r"ecrecover\s*\(|ECDSA\.recover|tryRecover", f.body):
+        # -- signature binding: nonce consumed, amount in hash,
+        # permit deadline enforced (specific issues), plus the
+        # generic no-nonce/deadline replay check.
+        for _sid, _title, _sev, _why, _fix in _signature_issues(
+                c, f, body_all):
+            add((_sid, c.name, f.name), _sid, _title, _sev, "high",
+                ev, _why, _fix, f.line, f.end_line)
+        if re.search(r"ecrecover\s*\(|ECDSA\.recover|tryRecover",
+                     f.body):
             if not re.search(r"nonce|deadline|DOMAIN|domainSeparator|"
                              r"usedHashes|_useNonce", body_all, re.I):
                 add(("sig", c.name, f.name),
@@ -946,7 +1705,8 @@ def deep_audit(src):
             r"msg\.value|ecrecover|ECDSA|merkle|Merkle|proof|claimable|"
             r"allowlist|whitelist|_spendAllowance|transferFrom|"
             r"safeTransferFrom", body_all))
-        if (not f.guarded and not is_mint and credits and supply_write
+        if (not f.guarded and id(f) not in bypass_replace
+                and not is_mint and credits and supply_write
                 and param_names and not proof
                 and f.name not in ("transfer", "transferFrom", "approve",
                                    "deposit", "depositTo", "receive",
@@ -1000,7 +1760,7 @@ def deep_audit(src):
                 f.line, f.end_line)
 
         # -- fee/tax setter with no upper bound (honeypot surface)
-        for var, _pos, cat in f.writes:
+        for var, _pos, cat in f.writes_all:
             if cat and cat[1] == "fee/tax" and param_names and not re.search(
                     r"require\s*\([^;]*(<=|<)\s*(MAX|10000|1000|100\b)|"
                     r"if\s*\([^)]*(>|>=)[^)]*\)\s*revert", body_all):
@@ -1082,18 +1842,49 @@ def deep_audit(src):
         cred = set(re.findall(r"(\w+)\s*\[[^\]]+\]\s*\+=", body))
         return deb, cred
 
+    def _pause_checked_vars(c, f):
+        texts = [f.body_all or f.body] + [
+            c.modifiers[m] for m in f.modifiers if m in c.modifiers]
+        out = set()
+        for text in texts:
+            for m in re.finditer(
+                    r"require\s*\(\s*!\s*([A-Za-z_]\w*)|"
+                    r"if\s*\(\s*([A-Za-z_]\w*)\s*\)\s*"
+                    r"(?:\{\s*)?(revert|throw)|"
+                    r"require\s*\(\s*([A-Za-z_]\w*)\s*==\s*false",
+                    text):
+                var = m.group(1) or m.group(2) or m.group(4)
+                if var and re.search(r"paus|frozen|halted|stopped",
+                                     var, re.I):
+                    out.add(var)
+        return out
+
+    def _pause_setter_vars(c):
+        out = set()
+        for g in c.functions:
+            if re.match(r"pause|unpause|setPaused|togglePause|"
+                        r"emergencyStop|halt|freeze", g.name):
+                for var, _p, _cat in g.writes_all:
+                    if re.search(r"paus|frozen|halted|stopped",
+                                 var, re.I):
+                        out.add(var)
+        return out
+
     def _pause_checked(c, f):
+        checked_vars = _pause_checked_vars(c, f)
+        setter_vars = _pause_setter_vars(c)
+        if checked_vars and setter_vars:
+            # Checking a different variable than pause() sets is
+            # checking nothing (audit-4 pause var mismatch).
+            return bool(checked_vars & setter_vars)
+        if checked_vars:
+            return True
         if any(re.search(r"whenNotPaused|notPaused", m, re.I)
                for m in f.modifiers):
             return True
         body = f.body_all or f.body
-        if re.search(r"require\s*\(\s*!\s*\w*[Pp]aused|"
-                     r"if\s*\(\s*\w*[Pp]aused\s*\)\s*(revert|throw)|"
-                     r"_requireNotPaused|requireNotPaused", body):
-            return True
-        return any(m in c.modifiers and re.search(
-            r"!\s*\w*[Pp]aused|\w*[Pp]aused\s*\)\s*(revert|throw)",
-            c.modifiers[m]) for m in f.modifiers)
+        return bool(re.search(
+            r"_requireNotPaused|requireNotPaused", body))
 
     for c, f in pairs:
         if not f.public or c.kind == "interface":
@@ -1215,6 +2006,35 @@ def deep_audit(src):
             deb, cred = _balance_vars(f)
             if deb and (cred or f.calls):
                 movers.append((f, deb, cred))
+        # pause var mismatch: mover checks a pause variable that
+        # pause() never sets, so pausing changes nothing for it
+        _setter_vars = _pause_setter_vars(c)
+        if _setter_vars:
+            for f, _deb, _cred in movers:
+                if re.match(r"pause|unpause|set|update", f.name):
+                    continue
+                _checked = _pause_checked_vars(c, f)
+                if _checked and not (_checked & _setter_vars):
+                    add(("pause-mismatch", c.name, f.name),
+                        "deep-pause-var-mismatch",
+                        f"Deep audit: {f.name}() checks "
+                        f"'{sorted(_checked)[0]}' but pause() sets "
+                        f"'{sorted(_setter_vars)[0]}' — pause does "
+                        "not stop this path",
+                        "high", "high", f.header,
+                        "Bypass check: the pause check reads a "
+                        "different state variable than the one the "
+                        "pause function writes, so the checked "
+                        "variable stays false forever and funds move "
+                        "while the contract is supposedly paused.",
+                        "bool public paused;\n"
+                        "function pause() external onlyOwner "
+                        "{ paused = true; }\n"
+                        "function withdraw() external { "
+                        "require(!paused, \"paused\"); /* ... */ }\n"
+                        "// one pause variable, checked on every "
+                        "fund-moving path",
+                        f.line, f.end_line)
         paused_paths = [(f, deb) for f, deb, _cr in movers
                         if _pause_checked(c, f)]
         blacklist_paths = [
@@ -1304,7 +2124,7 @@ def deep_audit(src):
             actions.append("upgrade")
         if re.match(r"initialize|reinitialize", f.name):
             actions.append("initialize")
-        sens = sorted({cat[1] for _v, _p, cat in f.writes if cat})
+        sens = sorted({cat[1] for _v, _p, cat in f.writes_all if cat})
         if sens:
             actions.append("sensitive-write:" + ",".join(sens))
         via = sorted({k for k, _p, _t in f.calls})
@@ -1327,6 +2147,11 @@ def deep_audit(src):
         "units_label": "contract(s)",
         "contracts": len(contracts),
         "functions_analyzed": len(pairs),
+        "functions_total": _total_funcs,
+        "functions_skipped": _skipped,
+        "partial": bool(_skipped),
+        "coverage": (f"partial ({_skipped} functions skipped)"
+                     if _skipped else "full"),
         "state_variables": sum(len(c.state_vars) for c in contracts),
         "modifiers": sum(len(c.modifiers) for c in contracts),
         "guarded_functions": sum(1 for _c, f in pairs if f.guarded),
@@ -1405,29 +2230,45 @@ def _g_meta(language, units_label, units, fns, findings, extra=None):
     return meta
 
 
-def _g_link(fns, guard_rx):
-    """Resolve internal calls, propagate guards transitively, build a
-    bounded transitive body per function."""
+def _g_link(fns, guard_rx, guard_fn=None):
+    """Resolve internal calls, propagate guards transitively only
+    through unconditional call sites, build a bounded transitive
+    body per function. guard_fn(f) replaces the regex when given
+    (binding-aware guard evaluation per language)."""
     by_name = {}
     for f in fns:
         by_name.setdefault(f.name, []).append(f)
-    for f in fns:
+    for idx, f in enumerate(fns):
+        if idx % 512 == 511:
+            _check_deadline()
         called = set(re.findall(r"(?<![\w.])([A-Za-z_]\w*)\s*\(", f.body))
         called |= set(re.findall(r"\.\s*([A-Za-z_]\w*)\s*\(", f.body))
         called |= set(re.findall(r"::\s*([A-Za-z_]\w*)\s*\(", f.body))
         f.reachable = [g for nm in called if nm != f.name
                        for g in by_name.get(nm, [])]
-        if guard_rx.search(f.body):
+        if guard_fn is not None:
+            if guard_fn(f):
+                f.guarded = True
+        elif guard_rx.search(f.body):
             f.guarded = True
+    uncond = {id(f): _unconditional_calls(f.body) for f in fns}
     changed = True
     while changed:
+        _check_deadline()
         changed = False
         for f in fns:
-            if not f.guarded and any(g.guarded for g in f.reachable):
-                f.guarded = True
-                changed = True
+            if f.guarded:
+                continue
+            for g in f.reachable:
+                if g.guarded and g.name in uncond[id(f)]:
+                    f.guarded = True
+                    changed = True
+                    break
     max_depth = 2 if len(fns) > 1500 else 6
-    for f in fns:
+    _body_cap = 8000 if len(fns) > 1500 else 160000
+    for _idx, f in enumerate(fns):
+        if _idx % 512 == 511:
+            _check_deadline()
         seen, parts, frontier = {id(f)}, [f.body], list(f.reachable)
         depth = 0
         while frontier and depth < max_depth:
@@ -1439,8 +2280,26 @@ def _g_link(fns, guard_rx):
                 parts.append(g.body)
                 nxt.extend(g.reachable)
             frontier, depth = nxt, depth + 1
-        f.body_all = "\n".join(parts)[:160000]
+        f.body_all = "\n".join(parts)[:_body_cap]
     return fns
+
+
+def _cap_fns(fns):
+    """(kept, total, skipped) under MAX_FUNCTIONS_ANALYZED."""
+    total = len(fns)
+    if total <= MAX_FUNCTIONS_ANALYZED:
+        return fns, total, 0
+    return fns[:MAX_FUNCTIONS_ANALYZED], total, \
+        total - MAX_FUNCTIONS_ANALYZED
+
+
+def _partial_meta_extra(total, skipped):
+    if not skipped:
+        return {"functions_total": total, "functions_skipped": 0,
+                "partial": False, "coverage": "full"}
+    return {"functions_total": total, "functions_skipped": skipped,
+            "partial": True,
+            "coverage": f"partial ({skipped} functions skipped)"}
 
 
 _SENS_FIELD = re.compile(
@@ -1455,6 +2314,18 @@ def _sens_writes(body):
             r"=(?![=>]))", body):
         if _SENS_FIELD.search(m.group(1)):
             out.append(m.group(1))
+    # Soroban/CosmWasm storage writes keyed by a sensitive key:
+    # .set(&DataKey::Fee, &fee), .set(&ADMIN, &admin)
+    for m in re.finditer(
+            r"\.set\s*\(\s*&?\s*(?:\w+::)?([A-Za-z_]\w*)\s*,", body):
+        if _SENS_FIELD.search(m.group(1)):
+            out.append(m.group(1).lower())
+    # .set(&symbol_short!("fee"), &fee) — the string key is blanked
+    # by comment/string stripping, but the stored value names it.
+    for m in re.finditer(
+            r"\.set\s*\([^;]*,\s*&?\s*([A-Za-z_]\w*)\s*\)", body):
+        if _SENS_FIELD.search(m.group(1)):
+            out.append(m.group(1).lower())
     return out
 
 
@@ -1473,6 +2344,132 @@ _RUST_GUARD = re.compile(
     r"access_control|has_one\s*=|constraint\s*=[^]]*(authority|admin|owner)")
 
 
+def _rust_param_names(params):
+    names = []
+    for seg in _split_top(params):
+        m = re.match(r"\s*(?:mut\s+)?([A-Za-z_]\w*)\s*:", seg)
+        if m and m.group(1) not in ("self",):
+            names.append(m.group(1))
+    return names
+
+
+def _rust_guarded(f, local_names=()):
+    """Binding-aware Rust guard: an authenticated identity
+    (info.sender, predecessor, a Signer key, or a parameter that
+    called require_auth) must be compared to a STORED identity
+    (config/state field, storage-loaded admin, admin constant).
+    `admin.require_auth()` on a bare parameter and
+    `info.sender != admin` against a parameter bind nobody: the
+    caller simply passes their own address (audit-4)."""
+    body = f.body or ""
+    params = set(_rust_param_names(f.params))
+    spans = _conditional_spans(body)
+
+    def ok(pos):
+        return not _occurrence_conditional(body, pos, spans)
+
+    # locals loaded from storage/config/state
+    stored_vars, config_vars, param_alias = set(), set(), set()
+    for m in re.finditer(
+            r"let\s+(?:mut\s+)?([A-Za-z_]\w*)\s*(?::[^=]+)?=\s*([^;]+);",
+            body):
+        var, expr = m.group(1), m.group(2)
+        if expr.strip() in params:
+            param_alias.add(var)
+        if re.search(r"storage|CONFIG|load\s*\(|try_load|state_exists",
+                     expr):
+            config_vars.add(var)
+            if re.search(r"admin|owner|authority", expr, re.I) \
+                    or re.search(r"admin|owner|authority", var, re.I):
+                stored_vars.add(var)
+        elif re.search(r"\.(admin|owner|authority|governor)\b", expr):
+            root = re.split(r"[\.\(:]", expr.strip())[0]
+            if root not in params or root in ("ctx", "deps", "env",
+                                              "info"):
+                stored_vars.add(var)
+    # require_auth receivers
+    authed = set()
+    for m in re.finditer(
+            r"([A-Za-z_][\w\.]*)\.require_auth\s*\(", body):
+        recv = m.group(1)
+        root = recv.split(".")[0]
+        if recv in stored_vars or (
+                re.search(r"\.(admin|owner|authority)$", recv)
+                and root in config_vars | {"self", "cfg", "config",
+                                           "state"}):
+            if ok(m.start()):
+                return True
+        if root in params or root in param_alias:
+            authed.add(root)
+            authed.add(recv)
+    # name macros / external helpers (local helpers propagate instead)
+    for m in re.finditer(
+            r"\b(only_owner|only_admin|ensure_admin|assert_admin|"
+            r"check_admin|require_admin|assert_owner|check_owner|"
+            r"access_control)\b", body):
+        if m.group(1) not in local_names and ok(m.start()):
+            return True
+    for m in re.finditer(r"\bis_admin\s*\(([^)]*)\)", body):
+        arg = m.group(1)
+        if re.search(r"info\.sender|predecessor", arg) or \
+                arg.strip().lstrip("&") in authed:
+            if ok(m.start()):
+                return True
+
+    def classify(expr):
+        expr = expr.strip().lstrip("&").strip()
+        root = re.split(r"[\.\(:]", expr)[0]
+        if expr in ("info.sender",) or "predecessor_account_id" in expr \
+                or expr.endswith(".key()") or expr in authed \
+                or root in authed and "." not in expr:
+            return "authed"
+        if expr in stored_vars:
+            return "stored"
+        if re.fullmatch(r"[A-Z][A-Z0-9_]*(ADMIN|OWNER|AUTHORITY)"
+                        r"[A-Z0-9_]*", expr):
+            return "stored"
+        if re.search(r"\.(admin|owner|authority|governor)$", expr):
+            if root in config_vars or root in (
+                    "self", "cfg", "config", "state", "ctx"):
+                return "stored"
+            if root in params:
+                return "param"
+            return "stored"
+        if root in params or root in param_alias:
+            return "param"
+        return "other"
+
+    # require_keys_eq!(signer.key(), state.authority)
+    for m in re.finditer(
+            r"(?:require_keys_eq!|assert_keys_eq!)\s*\(([^;]*?)\)\s*;",
+            body):
+        sides = _split_top(m.group(1))
+        kinds = {classify(s) for s in sides}
+        if "stored" in kinds and kinds & {"authed", "other"} \
+                and ok(m.start()):
+            return True
+    # comparisons authenticated vs stored
+    for m in re.finditer(
+            r"([A-Za-z_][\w\.]*(?:\([^)]*\))?)\s*(==|!=)\s*"
+            r"(&?[A-Za-z_][\w\.]*(?:\([^)]*\))?)", body):
+        left, op, right = m.group(1), m.group(2), m.group(3)
+        kinds = {classify(left), classify(right)}
+        if kinds != {"authed", "stored"} or not ok(m.start()):
+            continue
+        if op == "==":
+            return True
+        # != only guards as an early-exit branch
+        tail = body[m.start():m.start() + 220]
+        if re.match(r"\s*(?:if|else\s+if)\b",
+                    body[max(0, m.start() - 40):m.start() + 1]) or \
+                re.search(r"\bif\b[^;{]*$", body[max(
+                    0, m.start() - 80):m.start()]):
+            if re.search(r"return|panic!|Err\s*\(|throw|bail!",
+                         tail):
+                return True
+    return False
+
+
 def _rust_accounts_structs(src):
     """Anchor #[derive(Accounts)] structs: name -> guard/init facts."""
     structs = {}
@@ -1486,20 +2483,34 @@ def _rust_accounts_structs(src):
         is_accounts = "Accounts" in before or "Context" in src
         signer_fields = re.findall(
             r"(?:pub\s+)?(\w+)\s*:\s*Signer\b", body)
-        bound = False
+        bound_fields = set()
         for sf in signer_fields:
             if re.search(r"has_one\s*=\s*" + re.escape(sf) + r"\b", body) or \
                     re.search(r"constraint\s*=[^]]*\b" + re.escape(sf) +
                               r"\b[^]]*(authority|admin|owner)", body):
-                bound = True
+                bound_fields.add(sf)
+        fields, close_targets = {}, []
+        for fm in re.finditer(
+                r"(?:#\[account\(([^]]*)\)\]\s*)?"
+                r"(?:pub\s+)?(\w+)\s*:\s*([A-Za-z_][\w<>\' ,]*)",
+                body):
+            attr, fname, ftype = fm.group(1) or "", fm.group(2), \
+                fm.group(3).strip()
+            fields[fname] = {"type": ftype, "attr": attr}
+            cm = re.search(r"close\s*=\s*(\w+)", attr)
+            if cm:
+                close_targets.append((fname, cm.group(1), attr))
         structs[name] = {
             "is_accounts": is_accounts,
             "signer_fields": signer_fields,
-            "bound_signer": bound,
+            "bound_signer": bool(bound_fields),
+            "bound_fields": bound_fields,
+            "fields": fields,
+            "close_targets": close_targets,
             "init": bool(re.search(r"#\[account\([^]]*\binit\b(?![_])",
                                    body)),
             "init_if_needed": "init_if_needed" in body,
-            "close": bool(re.search(r"close\s*=", body)),
+            "close": bool(close_targets),
         }
     return structs
 
@@ -1537,11 +2548,12 @@ def _rust_functions(src, lines):
     return fns
 
 
-def deep_audit_rust(src):
+def _deep_audit_rust_impl(src):
     stripped = strip_comments_strings(src or "")
     lines = _Lines(stripped)
     structs = _rust_accounts_structs(stripped)
     fns = _rust_functions(stripped, lines)
+    fns, _total, _skipped = _cap_fns(fns)
     for f in fns:
         if _RUST_GUARD.search(f.attrs):
             f.guarded = True
@@ -1556,8 +2568,14 @@ def deep_audit_rust(src):
                 f.guarded = True
         else:
             f._accounts = None
-    _g_link(fns, _RUST_GUARD)
+    _local_names = {f.name for f in fns}
+    _g_link(fns, _RUST_GUARD,
+            guard_fn=lambda f: _rust_guarded(f, _local_names))
     findings, seen = [], set()
+    if _skipped:
+        findings.append(_partial_finding(
+            f"{_skipped} of {_total} functions skipped "
+            f"(cap {MAX_FUNCTIONS_ANALYZED})"))
 
     def add(key, *args, **kw):
         if key not in seen:
@@ -1618,13 +2636,70 @@ def deep_audit_rust(src):
         if f.writes:
             f.actions.add("sensitive-write:" + ",".join(sorted(set(
                 f.writes))[:4]))
+        # wrapping arithmetic on financial state wraps silently
+        for wm in re.finditer(
+                r"([\w\.]+)\.wrapping_(add|sub|mul)\s*\(([^)]*)\)",
+                body):
+            ctx_text = wm.group(1) + " " + wm.group(3)
+            if re.search(r"amount|balance|total|supply|fee|lamport|"
+                         r"share|reserve|vault|price", ctx_text, re.I) \
+                    or "." in wm.group(1):
+                add(("rust-wrapping", f.name),
+                    "deep-rust-wrapping-arithmetic",
+                    f"Deep audit: {f.name}() uses wrapping_"
+                    f"{wm.group(2)} on financial state — overflow "
+                    "wraps instead of reverting",
+                    "high", "medium", f.header,
+                    "Structural check: wrapping arithmetic on a "
+                    "balance/total/amount silently wraps past the "
+                    "integer bound, corrupting accounting instead of "
+                    "failing the instruction.",
+                    "state.total = state.total.checked_add(amount)"
+                    ".ok_or(ErrorCode::Overflow)?;",
+                    f.line, f.end_line)
+                break
         if f.guarded:
             continue
         ev = f.header
+        # Anchor close = <arbitrary recipient>: lamports go to an
+        # account the caller chooses, with no bound authority.
+        st = getattr(f, "_accounts", None)
+        if st and st.get("close_targets"):
+            for acct_field, target, attr in st["close_targets"]:
+                tinfo = st["fields"].get(target, {})
+                bound_target = target in st.get("bound_fields", set()) \
+                    or bool(re.search(
+                        r"has_one\s*=\s*" + re.escape(target) + r"\b",
+                        attr)) or (
+                        target in ("authority", "admin", "owner",
+                                   "treasury")
+                        and "Signer" in tinfo.get("type", ""))
+                if not bound_target:
+                    f.actions.add("fund-outflow")
+                    add(("rust-close", f.name, acct_field),
+                        "deep-rust-close-recipient",
+                        f"Deep audit: {f.name}() closes "
+                        f"'{acct_field}' to caller-chosen recipient "
+                        f"'{target}' with no bound authority",
+                        "high", "high", ev,
+                        "Structural check: the Anchor close constraint "
+                        f"sends the account's lamports to '{target}', "
+                        "an unchecked account the caller supplies, and "
+                        "no bound authority signer gates the "
+                        "instruction — anyone can close the account "
+                        "to themselves.",
+                        "#[account(mut, close = authority, "
+                        "has_one = authority)]\n"
+                        "pub vault: Account<'info, Vault>,\n"
+                        "pub authority: Signer<'info>,",
+                        f.line, f.end_line)
         if is_init:
             st = getattr(f, "_accounts", None)
             already = bool(re.search(
-                r"already|initialized|is_initialized|require!\s*\(\s*!",
+                r"already|initialized|is_initialized|require!\s*\(\s*!|"
+                r"\.has\s*\(|contains_key|state_exists|"
+                r"\.get\s*\([^)]*\)\s*\.is_some|"
+                r"try_load|load\s*\([^)]*\)\s*\.is_ok",
                 body, re.I))
             creates = bool(st and st["init"] and not st["init_if_needed"])
             if not creates and not already and (
@@ -1706,8 +2781,10 @@ def deep_audit_rust(src):
     meta = _g_meta("rust", "struct(s)/module(s)",
                    len(structs) or len(re.findall(r"\bmod\s+\w+", stripped)),
                    fns, findings,
-                   {"accounts_structs": sum(
-                       1 for s in structs.values() if s["is_accounts"])})
+                   dict(_partial_meta_extra(_total, _skipped),
+                        accounts_structs=sum(
+                            1 for s in structs.values()
+                            if s["is_accounts"])))
     return findings, meta
 
 
@@ -1720,7 +2797,65 @@ _MOVE_GUARD = re.compile(
     r"tx_context::sender\s*\([^)]*\)\s*==")
 
 
-def deep_audit_move(src, aptos=False):
+def _move_param_types(f):
+    out = {}
+    for seg in _split_top(f.params):
+        m = re.match(r"\s*([A-Za-z_]\w*)\s*:\s*(.+)$", seg, re.S)
+        if m:
+            out[m.group(1)] = m.group(2).strip()
+    return out
+
+
+def _move_guarded(f, local_names=()):
+    """Binding-aware Move guard: signer/sender compared to a stored
+    or constant address, or an Aptos capability resource proven to
+    exist at the signer's address. Comparison to a caller-supplied
+    address parameter binds nobody."""
+    body = f.body or ""
+    spans = _conditional_spans(body)
+    params = set(_move_param_types(f))
+
+    def ok(pos):
+        return not _occurrence_conditional(body, pos, spans)
+
+    # Aptos: cap resource at signer address (exists must be asserted;
+    # borrow_global aborts when absent)
+    for m in re.finditer(
+            r"assert!\s*\([^;]*exists\s*<\s*\w*Cap[^>]*>\s*\(\s*"
+            r"signer::address_of|"
+            r"borrow_global(?:_mut)?\s*<\s*\w*Cap[^>]*>\s*\(\s*"
+            r"signer::address_of|"
+            r"move_from\s*<\s*\w*Cap[^>]*>\s*\(\s*"
+            r"signer::address_of", body):
+        if ok(m.start()):
+            return True
+    for m in re.finditer(
+            r"\b(assert_admin|only_admin|assert_owner|check_admin)\b",
+            body):
+        if m.group(1) not in local_names and ok(m.start()):
+            return True
+    # signer/sender == stored-or-constant identity
+    for m in re.finditer(
+            r"(?:signer::address_of\s*\([^)]*\)|"
+            r"tx_context::sender\s*\([^)]*\)|"
+            r"sender\s*\([^)]*\))\s*==\s*"
+            r"(@[0-9a-zA-Z_]+|[A-Z][A-Z0-9_]+|"
+            r"[A-Za-z_]\w*\.(?:admin|owner|authority)|"
+            r"[A-Za-z_]\w*)", body):
+        other = m.group(1)
+        if other.startswith("@") or re.fullmatch(
+                r"[A-Z][A-Z0-9_]+", other) or "." in other:
+            if ok(m.start()):
+                return True
+        elif other not in params and re.search(
+                r"admin|owner|authority", other, re.I):
+            # module-level stored/constant identity by name
+            if ok(m.start()):
+                return True
+    return False
+
+
+def _deep_audit_move_impl(src, aptos=False):
     stripped = strip_comments_strings(src or "")
     lines = _Lines(stripped)
     # capability structs: *Cap without copy/drop abilities
@@ -1730,9 +2865,13 @@ def deep_audit_move(src, aptos=False):
             r"struct\s+([A-Za-z_]\w*)\s*(?:<[^>{]*>)?\s*(?:has\s+([^{;]+))?",
             stripped):
         name, abilities = m.group(1), m.group(2) or ""
-        if name.endswith("Cap") and not re.search(r"\b(copy|drop)\b",
-                                                 abilities):
-            cap_types.add(name)
+        if name.endswith("Cap"):
+            if re.search(r"\b(copy|drop)\b", abilities):
+                # copyable/droppable "cap" can be fabricated by
+                # anyone — not a capability (audit-4)
+                cap_types.discard(name)
+            else:
+                cap_types.add(name)
     fns = []
     rx = re.compile(
         r"(?P<vis>public(?:\s*\(\s*(?:entry|package|friend)\s*\))?\s+)?"
@@ -1760,12 +2899,41 @@ def deep_audit_move(src, aptos=False):
                  body=stripped[brace + 1:bend],
                  line=lines.no(m.start()), end_line=lines.no(bend),
                  header=" ".join(stripped[m.start():brace].split())[:200])
-        param_types = re.findall(r"\b([A-Z]\w*)\b", params)
+        fns.append(f)
+    fns, _total, _skipped = _cap_fns(fns)
+    _local_names = {f.name for f in fns}
+    # Public cap factory: anyone can obtain the cap, so taking it
+    # as a parameter proves nothing. A factory gated by another cap
+    # or a sender check is a legitimate sub-cap issuer.
+    factory_fns = set()
+    for f in fns:
+        if not f.public:
+            continue
+        param_types = re.findall(r"\b([A-Z]\w*)\b", f.params)
+        if any(t in cap_types for t in param_types):
+            continue
+        if _move_guarded(f, _local_names):
+            continue
+        for cap in list(cap_types):
+            constructs = re.search(
+                r"\b" + re.escape(cap) + r"\s*(\{|\()", f.body)
+            hands_out = cap in f.header.split(")", 1)[-1] or \
+                re.search(r"transfer::(public_)?transfer|"
+                          r"public_transfer|transfer\s*\(", f.body)
+            if constructs and hands_out:
+                cap_types.discard(cap)
+                factory_fns.add(id(f))
+    for f in fns:
+        param_types = re.findall(r"\b([A-Z]\w*)\b", f.params)
         if any(t in cap_types for t in param_types):
             f.guarded = True
-        fns.append(f)
-    _g_link(fns, _MOVE_GUARD)
+    _g_link(fns, _MOVE_GUARD,
+            guard_fn=lambda f: _move_guarded(f, _local_names))
     findings, seen = [], set()
+    if _skipped:
+        findings.append(_partial_finding(
+            f"{_skipped} of {_total} functions skipped "
+            f"(cap {MAX_FUNCTIONS_ANALYZED})"))
 
     def add(key, *args, **kw):
         if key not in seen:
@@ -1795,8 +2963,24 @@ def deep_audit_move(src, aptos=False):
         shared = bool(re.search(
             r"&\s*mut\s+\w*(Pool|Vault|Treasury(?!Cap)|Config|State|Registry)",
             f.params))
-        is_withdraw = bool(re.match(r"withdraw|sweep|drain|rescue",
-                                    f.name)) or (transfer_out and shared)
+        # own-coin withdraw: splitting a Coin/Balance the caller
+        # owns (passed by value / &mut owned object) is not pooled
+        # funds; extracting from a shared Pool/Vault field is.
+        _ptypes = _move_param_types(f)
+        _sources = re.findall(
+            r"(?:coin::split|coin::extract|balance::split|"
+            r"balance::take)\s*\(\s*&?\s*(?:mut\s+)?"
+            r"([A-Za-z_]\w*)", body)
+        _own_source = bool(_sources) and all(
+            re.search(r"Coin|Balance", _ptypes.get(src_name, ""))
+            for src_name in _sources)
+        if re.search(r"coin::withdraw\s*\(\s*[A-Za-z_]\w*\s*,",
+                     body) and not shared:
+            _own_source = True
+        is_withdraw = (bool(re.match(r"withdraw|sweep|drain|rescue",
+                                     f.name))
+                       or (transfer_out and shared)) \
+            and not _own_source
         if is_mint:
             f.actions.add("mint")
         if is_burn:
@@ -1814,6 +2998,26 @@ def deep_audit_move(src, aptos=False):
         if f.guarded:
             continue
         ev = f.header
+        if id(f) in factory_fns or (
+                re.match(r"setup|initialize|init_module|bootstrap",
+                         f.name)
+                and re.search(r"\w*Cap\s*(\{|\()|transfer::"
+                              r"(public_)?transfer[^;]*Cap", body)):
+            add(("move-setup", f.name), "deep-move-public-init",
+                f"Deep audit: {f.name}() is a public capability "
+                "factory/setup — anyone can obtain the admin cap",
+                "critical", "high", ev,
+                "Structural check: this public entry function "
+                "creates and hands out a capability (or transfers "
+                "it to the caller) with no existing cap or sender "
+                "check, so the capability gates nothing. Capability "
+                "creation belongs in private init, transferred once "
+                "to the publisher.",
+                "fun init(ctx: &mut TxContext) {\n"
+                "    transfer::transfer(AdminCap { id: "
+                "object::new(ctx) }, tx_context::sender(ctx)); }",
+                f.line, f.end_line)
+            continue
         if f.name == "init":
             add(("move-init", f.name), "deep-move-public-init",
                 "Deep audit: init() is public/entry and can be "
@@ -1879,7 +3083,8 @@ def deep_audit_move(src, aptos=False):
     units = len(re.findall(r"\bmodule\b", stripped))
     meta = _g_meta("aptos-move" if aptos else "sui-move", "module(s)",
                    units, fns, findings,
-                   {"capability_types": sorted(cap_types)[:20]})
+                   dict(_partial_meta_extra(_total, _skipped),
+                        capability_types=sorted(cap_types)[:20]))
     return findings, meta
 
 
@@ -1894,7 +3099,79 @@ _TON_GUARD = re.compile(
     r"assert_sender|only_owner|check_sender")
 
 
-def deep_audit_ton(src):
+def _ton_body_guarded(body, params="", local_names=()):
+    """Real-sender guard only: ctx.sender / context().sender /
+    sender() / FunC sender_address parsed from the message header.
+    A message FIELD named sender (msg.sender) is attacker-chosen
+    data, not the sender (audit-4)."""
+    body = body or ""
+    spans = _conditional_spans(body)
+
+    def ok(pos):
+        return not _occurrence_conditional(body, pos, spans)
+
+    real_alias, fake_alias = set(), set()
+    for m in re.finditer(
+            r"(?:let\s+)?\b([A-Za-z_]\w*)\s*(?::[^=]+)?=\s*([^;]+);",
+            body):
+        var, expr = m.group(1), m.group(2).strip()
+        if re.fullmatch(r"ctx\.sender|context\(\)\.sender|"
+                        r"sender\(\s*\)|sender_address", expr) \
+                or expr in real_alias:
+            real_alias.add(var)
+        elif re.search(r"\b(?!ctx\b)\w+\.sender\b", expr) \
+                or expr in fake_alias:
+            fake_alias.add(var)
+    # sender_address loaded from the message body is not the header
+    # sender; parsed from in_msg_full it is.
+    if re.search(r"sender_address\s*=\s*[^;]*load", body):
+        fake_alias.add("sender_address")
+    cleaned = re.sub(r"\b(?!ctx\b)[A-Za-z_]\w*\.sender\b",
+                     "FAKE_SENDER", body)
+    patterns = [
+        r"ctx\.sender\s*==|==\s*ctx\.sender",
+        r"context\(\)\.sender\s*==|==\s*context\(\)\.sender",
+        r"\bsender\s*\(\s*\)\s*==|==\s*sender\s*\(\s*\)",
+        r"sender_address\s*==|==\s*sender_address",
+        r"equal_slices\s*\([^)]*sender_address",
+        r"throw_unless\s*\([^;]*equal_slices\s*\([^)]*"
+        r"sender_address",
+        r"nativeThrowUnless\s*\([^)]*ctx\.sender",
+        r"require\s*\([^)]*ctx\.sender\s*==",
+    ]
+    if "sender_address" in fake_alias:
+        patterns = [p for p in patterns if "sender_address" not in p]
+    for pat in patterns:
+        for m in re.finditer(pat, cleaned):
+            if ok(m.start()):
+                return True
+    for var in real_alias:
+        if var in fake_alias:
+            continue
+        for m in re.finditer(
+                r"\b" + re.escape(var) + r"\s*==|==\s*" +
+                re.escape(var) + r"\b", cleaned):
+            if ok(m.start()):
+                return True
+    # bare `sender` identity parameter of an internal helper
+    param_names = set(re.findall(r"([A-Za-z_]\w*)\s*:", params or ""))
+    if "sender" in param_names and "sender" not in fake_alias:
+        for m in re.finditer(r"\bsender\s*==|==\s*sender\b",
+                             cleaned):
+            if ok(m.start()):
+                return True
+    for m in re.finditer(r"\b(assert_sender|only_owner|check_sender)\b",
+                         cleaned):
+        if m.group(1) not in local_names and ok(m.start()):
+            return True
+    return False
+
+
+def _ton_guarded(f, local_names=()):
+    return _ton_body_guarded(f.body, f.params, local_names)
+
+
+def _deep_audit_ton_impl(src):
     raw = src or ""
     is_tact = bool(re.search(r"contract\s+\w+\s*(with|{)|import\s+\"@stdlib",
                              raw))
@@ -1957,7 +3234,7 @@ def deep_audit_ton(src):
                     header="recv_internal(...)"))
             else:
                 prelude = body[:branches[0].start()]
-                prelude_guarded = bool(_TON_GUARD.search(prelude))
+                prelude_guarded = _ton_body_guarded(prelude)
                 for idx, b in enumerate(branches):
                     seg_end = (branches[idx + 1].start()
                                if idx + 1 < len(branches) else len(body))
@@ -1985,8 +3262,15 @@ def deep_audit_ton(src):
                 body=stripped[brace + 1:bend],
                 line=lines.no(m.start()), end_line=lines.no(bend),
                 header=" ".join(stripped[m.start():brace].split())[:200]))
-    _g_link(fns, _TON_GUARD)
+    fns, _total, _skipped = _cap_fns(fns)
+    _local_names = {f.name for f in fns}
+    _g_link(fns, _TON_GUARD,
+            guard_fn=lambda f: _ton_guarded(f, _local_names))
     findings, seen = [], set()
+    if _skipped:
+        findings.append(_partial_finding(
+            f"{_skipped} of {_total} functions skipped "
+            f"(cap {MAX_FUNCTIONS_ANALYZED})"))
 
     def add(key, *args, **kw):
         if key not in seen:
@@ -2093,5 +3377,6 @@ def deep_audit_ton(src):
                 break
     units = len(re.findall(r"\bcontract\s+\w+", stripped)) or 1
     meta = _g_meta("ton-tact" if is_tact else "ton-func", "contract(s)",
-                   units, fns, findings)
+                   units, fns, findings,
+                   _partial_meta_extra(_total, _skipped))
     return findings, meta

@@ -1,6 +1,38 @@
 # Changelog
 
 ## Unreleased
+- Audit fixes (v1.6.4, comprehensive audit — surface, server and
+  accuracy): the web severity-filter bar now
+  lives permanently outside the report container, so filtering and
+  second scans no longer destroy it; the scan payload sends only the
+  fields for the active mode (an address scan never sends stale
+  pasted source and vice versa); the severity filter resets on each
+  new scan; invalid deep-link kind/chain values are rejected with a
+  plain message instead of a silent fallback; NEAR Rust and Zcash
+  Rust paste tabs added; tab/filter `aria-pressed` states, timer
+  hidden from assistive tech, 16px inputs with autocapitalize/
+  autocorrect off, and copy buttons fall back to text selection when
+  the clipboard API is unavailable; cockroach scope note and
+  per-finding verdicts are shown when present. CLI `--max-findings`
+  now requires a positive integer (exit 2 otherwise) and empty/
+  whitespace address or source is bad input, matching web/MCP. MCP
+  notifications (no `id`) are never executed or answered — a
+  notification `tools/call` runs no scan — echoed method/tool/
+  argument names are capped at 64 chars, and stdio lines are capped.
+  Docs aligned with the code: partial results cached 60s (labelled
+  partial; unscored never cached), repeat-finding discount 0.34x,
+  hard 45s scan deadline, Deep Audit stages 1-2 plus cockroach,
+  10 address kinds / 9 EVM chains wording, recognized-key-material
+  rejection wording, and remediation placeholders (`{ ... }`) must
+  be filled in rather than pasted blindly. MCP handshake traffic
+  (`initialize`/`tools/list`/`ping`/notifications) no longer burns
+  the per-IP scan rate limit or a scan concurrency slot — only
+  `tools/call` with an id (and `/api/scan`) is charged. Proxy
+  deep-audit meta now merges shell + implementation consistently:
+  `functions_total`/`functions_skipped`/`partial`/`coverage` cover
+  both sides (total is `None`, never smaller than
+  `functions_analyzed`, when either side is unknown). Test suite:
+  318 tests, all passing (~19 seconds, mocked upstreams).
 - Cockroach on proxies (v1.6.3): proxy results now carry
   `meta.cockroach` from the implementation scan, labelled
   `target: implementation` with a scope note that verdicts are over
