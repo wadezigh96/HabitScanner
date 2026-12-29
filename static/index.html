@@ -219,7 +219,7 @@ footer .reg{display:inline-block;width:11px;height:11px;margin-right:8px;
 <div class="intro"><div>
 <h1>Scan a contract</h1>
 <p>Free. No API key. Address or source code — bugs, misaligned code, and a fix for each finding.</p>
-</div><div class="cov">10 networks · 16 scan kinds<br>14 MCP tools · v1.6.1 · keyless</div></div>
+</div><div class="cov">10 networks · 16 scan kinds<br>14 MCP tools · v1.6.2 · keyless</div></div>
 <div class="grid">
 <section class="scanner" id="scanPanel" aria-label="Scanner">
 <div class="mode" role="group" aria-label="Input mode">
@@ -288,7 +288,7 @@ footer .reg{display:inline-block;width:11px;height:11px;margin-right:8px;
 <p class="disc"><span class="nh">Support</span>HabitScanner is still in its early stage. If you would like to support its long-term development, donations are welcome here:<br><code id="donateAddr">0x0ccbe6f3e9f993175172a50c65b644308d8812c1</code><button id="copyDonate" type="button">Copy</button><br><a aria-label="Send feedback by email" href="mailto:xyzkames@gmail.com?subject=HabitScanner%20feedback">Send feedback ↗</a></p>
 </div></section>
 <footer><span><span class="reg"></span>HabitScanner · Contract Inspector</span>
-<span>v1.6.1 · 10 networks · keyless</span></footer>
+<span>v1.6.2 · 10 networks · keyless</span></footer>
 </main><script>
 
 let kind='evm', lastResult=null, sevFilter='all';
@@ -375,10 +375,12 @@ const SEVC={critical:'#e0657f',high:'#e08a4c',medium:'#d9b23c',low:'#7fb0e0',inf
 function render(d){
  lastResult=d;
  const da=(d.meta||{}).deep_audit;
+ const cr=(d.meta||{}).cockroach;
  const meta=Object.entries(d.meta||{})
-  .filter(([k])=>k!=='untrusted_data_note'&&k!=='deep_audit')
+  .filter(([k])=>k!=='untrusted_data_note'&&k!=='deep_audit'&&k!=='cockroach')
   .map(([k,v])=>`${esc(k)}: ${esc(Array.isArray(v)?v.join(', '):typeof v==='object'?JSON.stringify(v):v)}`).join('<br>')
-  +(da&&da.functions_analyzed!=null?`<br>Deep audit (${esc(da.language||'source')}): ${esc(da.functions_analyzed)} functions analyzed · ${esc(da.contracts)} ${esc(da.units_label||'contract(s)')} · ${esc(da.guarded_functions)} guarded · ${esc(da.access_matrix_total||0)} sensitive public · ${esc(da.fund_flow_total||0)} fund-outflow`:'');
+  +(da&&da.functions_analyzed!=null?`<br>Deep audit (${esc(da.language||'source')}): ${esc(da.functions_analyzed)} functions analyzed · ${esc(da.contracts)} ${esc(da.units_label||'contract(s)')} · ${esc(da.guarded_functions)} guarded · ${esc(da.access_matrix_total||0)} sensitive public · ${esc(da.fund_flow_total||0)} fund-outflow`:'')
+  +(cr&&cr.summary?`<br>Cockroach agent (local simulation, no live attack): ${esc(cr.summary.confirmed||0)} confirmed · ${esc(cr.summary.blocked||0)} blocked · ${esc(cr.summary.inconclusive||0)} inconclusive`:'');
  const total=Object.values(d.counts).reduce((a,b)=>a+b,0);
  const verdict=d.score==null?'Not scanned — no score'
   :d.score>=75?'Fewer risky patterns found'
@@ -437,7 +439,7 @@ $('scan').onclick=async()=>{
  if(paste?!$('source').value.trim():!$('address').value.trim()){
   $('out').innerHTML='<p class="err">Paste '+(paste?'source code':'an address')+' first.</p>';return}
  const t0=Date.now();
- $('out').innerHTML='<p class="scan-note"><span class="spin"></span> Scanning… <span id="elapsed">0s</span> (address scans can take up to a minute)</p>';
+ $('out').innerHTML='<p class="scan-note"><span class="spin"></span> Scanning… <span id="elapsed">0s</span> (server limit 45s; a sleeping free host can add wake-up time before the scan starts)</p>';
  $('scan').disabled=true;$('filters').hidden=true;document.body.classList.add('scanning');
  const tick=setInterval(()=>{const e=$('elapsed');
   if(e)e.textContent=Math.round((Date.now()-t0)/1000)+'s'},500);

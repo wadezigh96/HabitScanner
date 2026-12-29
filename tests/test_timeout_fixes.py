@@ -119,3 +119,82 @@ class PartialCache(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class HardDeadline(unittest.TestCase):
+    """v1.6.2: first live scan after deploy took 87s against a 45s
+    deadline. Socket timeouts bound each recv, not DNS/TLS/a
+    trickling body, and _parallel joined workers unbounded, so
+    sequential provider batches multiplied the overrun."""
+
+    def test_parallel_join_bounded_by_deadline(self):
+        app._deadline.at = time.monotonic() + 0.5
+        try:
+            t0 = time.monotonic()
+            r = app._parallel([lambda: time.sleep(3) or "done"])
+            elapsed = time.monotonic() - t0
+        finally:
+            app._deadline.at = None
+        self.assertLess(elapsed, 1.5)
+        self.assertIsInstance(r[0], TimeoutError)
+
+    def test_handle_scan_hard_cap_unscored_partial(self):
+        app._scan_cache.clear()
+        calls = []
+
+        def slow(addr):
+            calls.append(addr)
+            time.sleep(2)
+            return app.summarize("solana", [], {})
+
+        addr = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+        with mock.patch.object(app, "SCAN_DEADLINE_SECONDS", 0.5), \
+                mock.patch.object(app, "scan_solana_address", slow):
+            t0 = time.monotonic()
+            r = app.handle_scan({"kind": "solana", "address": addr})
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 1.8)  # deadline + grace, not 2s+
+            self.assertIsNone(r["score"])  # never a partial guess
+            self.assertIn("scan-timeout", ids(r))
+            self.assertIn("partial", r["meta"]["coverage"])
+            # The abandoned worker still caches its finished result,
+            # so the retry is instant instead of a second slow scan.
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                r2 = app.handle_scan({"kind": "solana", "address": addr})
+                if r2["score"] is not None:
+                    break
+                time.sleep(0.1)
+            self.assertEqual(r2["score"], 100)
+            self.assertEqual(len(calls), 1)
+        app._scan_cache.clear()
+
+    def test_read_bounded_total_budget_not_per_chunk(self):
+        class Trickle:
+            fp = None
+
+            def read1(self, n):
+                time.sleep(0.2)  # each chunk beats a per-recv timeout
+                return b"x" * 10
+
+        app._deadline.at = None
+        t0 = time.monotonic()
+        with self.assertRaises(TimeoutError):
+            app._read_bounded(Trickle(), timeout=0.45)
+        self.assertLess(time.monotonic() - t0, 1.2)
+
+    def test_no_retry_once_deadline_spent(self):
+        calls = []
+
+        def fail(req, timeout=None):
+            calls.append(1)
+            raise urllib.error.URLError("down")
+
+        app._deadline.at = time.monotonic() + 0.2
+        try:
+            with mock.patch.object(app._OPENER, "open", fail):
+                with self.assertRaises(urllib.error.URLError):
+                    app.http_json("https://example.com/x", retries=5)
+        finally:
+            app._deadline.at = None
+        self.assertEqual(len(calls), 1)

@@ -30,13 +30,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 ROOT = os.path.dirname(os.path.abspath(__file__))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
+import cockroach_agent as _cockroach
 import deep_audit as _deep_audit
 DISCLAIMER = ("Pattern + structural scanner only — not an audit. It flags "
               "known risky patterns; "
               "a clean result does NOT guarantee the contract is safe. "
               "Get a professional audit before holding real funds.")
 
-VERSION = "1.6.1"
+VERSION = "1.6.2"
 SEV_WEIGHT = {"critical": 45, "high": 30, "medium": 14, "low": 5, "info": 0}
 CONF_FACTOR = {"high": 1.0, "medium": 0.75, "low": 0.45}
 SCAN_DEADLINE_SECONDS = 45.0
@@ -49,11 +50,12 @@ UNSCORED_IDS = {"empty", "not-found", "no-code", "api-unavailable",
                 "zec-api-unavailable", "zec-shielded-uninspectable",
                 "not-program", "not-contract", "ton-plain-wallet", "ton-jetton-wallet",
                 "stellar-external-ref", "sui-unscanned-object", "sui-coin-object",
-                "authority-unverified",
+                "authority-unverified", "scan-timeout",
                 "wrong-network"}
 # Findings that mean coverage is partial: grade is capped at C (see
 # summarize) and the result is cached only briefly (see handle_scan).
 PARTIAL_IDS = {"authority-unverified", "coverage-unverified",
+               "scan-timeout",
                "proxy-impl-unverified", "aptos-no-package-registry"}
 SEV_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 
@@ -724,8 +726,20 @@ def scan_solidity(src):
                                       and lo <= x["line"] <= hi)]
         else:
             df.pop("_end", None)
-    return summarize("solidity", f + deep_findings,
-                     {"lines": len(_lines), "deep_audit": deep_meta})
+    all_findings = f + deep_findings
+    try:
+        # Cockroach agent: local defense simulation per finding.
+        # Never a live attack, never a transaction (see module docs).
+        cockroach = _cockroach.probe_source(src, all_findings)
+    except Exception:
+        cockroach = {"agent": "cockroach", "mode": "local-simulation",
+                     "live_attack": False,
+                     "summary": {"confirmed": 0, "blocked": 0,
+                                 "inconclusive": 0},
+                     "results": [], "error": "simulation failed"}
+    return summarize("solidity", all_findings,
+                     {"lines": len(_lines), "deep_audit": deep_meta,
+                      "cockroach": cockroach})
 
 
 # ------------------------------------------------------------------- Rust
@@ -933,6 +947,49 @@ def _remaining_timeout(timeout):
     return min(timeout, left)
 
 
+def _deadline_left():
+    dl = getattr(_deadline, "at", None)
+    return None if dl is None else dl - time.monotonic()
+
+
+def _read_bounded(resp, timeout):
+    """Read a response body under a TOTAL time budget.
+
+    A socket timeout alone bounds each recv, not the whole body: an
+    upstream trickling bytes (or a slow TLS/DNS phase) could hold a
+    scan far past its deadline one small chunk at a time — measured
+    87s against a 45s deadline. Read in chunks, re-arm the socket
+    timeout to the time actually left before each chunk, and abort
+    the moment the budget (per-call timeout AND scan deadline) ends.
+    """
+    budget = _remaining_timeout(timeout)
+    end = time.monotonic() + budget
+    chunks, total = [], 0
+    while True:
+        left = end - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("scan deadline exceeded")
+        # Best effort: shrink the underlying socket timeout to the
+        # remaining budget so a stalled chunk cannot overrun it.
+        sock = getattr(getattr(resp, "fp", None), "raw", None)
+        sock = getattr(sock, "_sock", None) or getattr(
+            getattr(resp, "fp", None), "_sock", None)
+        if sock is not None:
+            try:
+                sock.settimeout(left)
+            except OSError:
+                pass
+        read1 = getattr(resp, "read1", None)
+        chunk = read1(65536) if read1 else resp.read(65536)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+        if total > MAX_UPSTREAM_BYTES:
+            raise ValueError("upstream response too large")
+    return b"".join(chunks)
+
+
 def http_json(url, payload=None, timeout=15, retries=1):
     if not url.startswith("https://"):
         raise ValueError("upstream URL must be https")
@@ -944,9 +1001,7 @@ def http_json(url, payload=None, timeout=15, retries=1):
             "User-Agent": f"HabitScanner/{VERSION}"})
         try:
             with _OPENER.open(req, timeout=_remaining_timeout(timeout)) as r:
-                raw = r.read(MAX_UPSTREAM_BYTES + 1)
-                if len(raw) > MAX_UPSTREAM_BYTES:
-                    raise ValueError("upstream response too large")
+                raw = _read_bounded(r, timeout)
                 return json.loads(raw.decode("utf-8", "replace"))
         except urllib.error.HTTPError as e:
             last = e
@@ -957,7 +1012,10 @@ def http_json(url, payload=None, timeout=15, retries=1):
             if isinstance(e, TimeoutError) and "deadline" in str(e):
                 raise
         if attempt < retries:
-            time.sleep(0.25)
+            left = _deadline_left()
+            if left is not None and left <= 0.3:
+                raise last  # no retry once the deadline is spent
+            time.sleep(0.25 if left is None else min(0.25, left))
     raise last
 
 
@@ -970,6 +1028,9 @@ def http_json_fallback(urls, payload=None, timeout=15, retries=0):
     for url in urls:
         if not url:
             continue
+        left = _deadline_left()
+        if left is not None and left <= 0:
+            break  # deadline spent: more providers cannot help
         try:
             return http_json(url, payload, timeout=timeout,
                              retries=retries)
@@ -986,6 +1047,7 @@ def _parallel(fns):
     returned in place (callers already handle per-provider failure)."""
     deadline = getattr(_deadline, "at", None)
     results = [None] * len(fns)
+    done = [False] * len(fns)
 
     def run(i, fn):
         _deadline.at = deadline
@@ -994,14 +1056,29 @@ def _parallel(fns):
         except Exception as e:  # per-provider failure is data here
             results[i] = e
         finally:
+            done[i] = True
             _deadline.at = None
 
+    if deadline is not None and deadline - time.monotonic() <= 0:
+        return [TimeoutError("scan deadline exceeded")] * len(fns)
     threads = [threading.Thread(target=run, args=(i, fn), daemon=True)
                for i, fn in enumerate(fns)]
     for t in threads:
         t.start()
+    # Joining without a bound let one slow provider hold the whole
+    # scan past its deadline (measured: 3s join against a 0.5s
+    # deadline; sequential batches multiplied it to 87s live).
+    # Workers are daemon threads with deadline-bounded sockets, so
+    # abandoning a straggler is safe: report it as a deadline failure
+    # and let the caller label coverage partial.
     for t in threads:
-        t.join()
+        if deadline is None:
+            t.join()
+        else:
+            t.join(timeout=max(0.0, deadline - time.monotonic()) + 0.1)
+    for i in range(len(fns)):
+        if not done[i]:
+            results[i] = TimeoutError("scan deadline exceeded")
     return results
 
 
@@ -3493,9 +3570,7 @@ def _injective_get(path, timeout=20):
             "User-Agent": f"HabitScanner/{VERSION}"})
         try:
             with _OPENER.open(req, timeout=_remaining_timeout(timeout)) as r:
-                raw = r.read(MAX_UPSTREAM_BYTES + 1)
-                if len(raw) > MAX_UPSTREAM_BYTES:
-                    raise ValueError("upstream response too large")
+                raw = _read_bounded(r, timeout)
                 return r.status, json.loads(raw.decode("utf-8", "replace"))
         except urllib.error.HTTPError as e:
             try:
@@ -3507,6 +3582,8 @@ def _injective_get(path, timeout=20):
                 return e.code, body
             last = (e.code, body)  # 5xx: try fallback, keep as last resort
         except Exception as e:
+            if isinstance(e, TimeoutError) and "deadline" in str(e):
+                raise  # fallback cannot beat a spent deadline
             last = e
     if isinstance(last, tuple):
         return last
@@ -4351,9 +4428,7 @@ def _aptos_get_h(path, timeout=20):
         "User-Agent": f"HabitScanner/{VERSION}"})
     try:
         with _OPENER.open(req, timeout=_remaining_timeout(timeout)) as r:
-            raw = r.read(MAX_UPSTREAM_BYTES + 1)
-            if len(raw) > MAX_UPSTREAM_BYTES:
-                raise ValueError("upstream response too large")
+            raw = _read_bounded(r, timeout)
             return (r.status, json.loads(raw.decode("utf-8", "replace")),
                     {k.lower(): v for k, v in r.headers.items()})
     except urllib.error.HTTPError as e:
@@ -5066,6 +5141,7 @@ _SOURCE_KINDS = {"solidity", "rust", "near_source", "move",
                  "zcash_source", "ton_source"}
 _scan_cache = {}
 _scan_cache_lock = threading.Lock()
+_scan_inflight = {}  # cache_key -> (Event, box) for deduped retries
 _CACHE_TTL = 120.0
 _PARTIAL_CACHE_TTL = 60.0
 
@@ -5138,31 +5214,90 @@ def handle_scan(payload):
             hit = _scan_cache.get(cache_key)
             if hit and time.monotonic() - hit[0] < hit[2]:
                 return json.loads(json.dumps(hit[1]))  # copy
-    _deadline.at = time.monotonic() + SCAN_DEADLINE_SECONDS
+    # Hard deadline: the scan runs in a daemon worker and the caller
+    # waits at most SCAN_DEADLINE_SECONDS (+1s grace). Per-call socket
+    # timeouts alone could not enforce this — they bound each recv,
+    # not DNS/TLS/a trickling body, and sequential provider batches
+    # multiplied the overrun (measured live: 87s against a 45s
+    # deadline). If the worker overruns, return an honest unscored
+    # partial result instead of holding the response; the worker
+    # still caches its finished result so a retry reads it instantly.
     _t0 = time.monotonic()
-    try:
-        result = _handle_scan_uncached(payload, kind)
-    finally:
-        _deadline.at = None
+    deadline = _t0 + SCAN_DEADLINE_SECONDS
+    box = {}
+    done_event = threading.Event()
+    owner = True
+    if cache_key:
+        with _scan_cache_lock:
+            # Re-check cache under the same lock that registers
+            # in-flight scans, so a retry racing a just-finished
+            # worker cannot start a duplicate scan.
+            hit = _scan_cache.get(cache_key)
+            if hit and time.monotonic() - hit[0] < hit[2]:
+                return json.loads(json.dumps(hit[1]))
+            existing = _scan_inflight.get(cache_key)
+            if existing is not None:
+                done_event, box = existing
+                owner = False
+            else:
+                _scan_inflight[cache_key] = (done_event, box)
+
+    def work():
+        _deadline.at = deadline
+        try:
+            result = _handle_scan_uncached(payload, kind)
+            box["result"] = result
+            _partial = any(f["id"] in PARTIAL_IDS
+                           for f in result.get("findings", []))
+            if cache_key and result.get("score") is not None:
+                # Partial results are cached briefly, not never: a
+                # provider outage (e.g. Blockscout answering a
+                # Cloudflare challenge) otherwise makes EVERY scan of
+                # that address pay the full upstream latency again.
+                # The result still labels itself partial; 60s bounds
+                # staleness.
+                ttl = _PARTIAL_CACHE_TTL if _partial else _CACHE_TTL
+                with _scan_cache_lock:
+                    if len(_scan_cache) >= 256:
+                        _scan_cache.clear()
+                    _scan_cache[cache_key] = (
+                        time.monotonic(),
+                        json.loads(json.dumps(result)), ttl)
+        except BaseException as e:  # re-raised in the caller thread
+            box["error"] = e
+        finally:
+            _deadline.at = None
+            if cache_key:
+                with _scan_cache_lock:
+                    if _scan_inflight.get(cache_key, (None,))[1] is box:
+                        del _scan_inflight[cache_key]
+            done_event.set()
+
+    if owner:
+        threading.Thread(target=work, daemon=True).start()
+    # A retry for the same address waits on the SAME worker instead
+    # of fanning out to every upstream a second time.
+    finished = done_event.wait(timeout=SCAN_DEADLINE_SECONDS + 1.0)
+    if not finished:
+        result = summarize(kind, [finding(
+            "scan-timeout", "Scan timed out — upstream providers too slow",
+            "medium", "high", "",
+            "The scan did not finish within "
+            f"{int(SCAN_DEADLINE_SECONDS)} seconds, so no score is "
+            "shown rather than a partial guess. This is an upstream "
+            "latency problem, not a finding about the contract.",
+            "// Retry in a minute — a finished result is cached "
+            "briefly, so the retry is usually instant.")],
+            {"coverage": "partial (scan deadline exceeded)"})
+    elif "error" in box:
+        raise box["error"]
+    else:
+        result = json.loads(json.dumps(box["result"]))  # copy per caller
     # One log line per scan: kind/score/ms only, never source or address.
     print(f"scan kind={kind} score={result.get('score')} "
           f"grade={result.get('grade')} "
           f"ms={int((time.monotonic() - _t0) * 1000)}",
           file=sys.stderr, flush=True)  # stderr: MCP stdout is protocol
-    _partial = any(f["id"] in PARTIAL_IDS for f in result.get("findings", []))
-    if cache_key and result.get("score") is not None:
-        # Partial results are cached briefly, not never: a provider
-        # outage (e.g. Blockscout answering a Cloudflare challenge)
-        # otherwise makes EVERY scan of that address pay the full
-        # upstream latency again, and a user retrying after a timeout
-        # re-runs the whole scan instead of reading the finished one.
-        # The result still labels itself partial; 60s bounds staleness.
-        ttl = _PARTIAL_CACHE_TTL if _partial else _CACHE_TTL
-        with _scan_cache_lock:
-            if len(_scan_cache) >= 256:
-                _scan_cache.clear()
-            _scan_cache[cache_key] = (time.monotonic(),
-                                      json.loads(json.dumps(result)), ttl)
     return result
 
 

@@ -1,6 +1,32 @@
 # Changelog
 
 ## Unreleased
+- Cockroach agent: local defense-testing simulation for Solidity
+  source. Per finding it builds a precise attack plan (actor,
+  preconditions, steps, expected impact) and replays it against a
+  deterministic state model whose defense gates are re-derived from
+  the source structure, returning confirmed / blocked / inconclusive
+  with step evidence and the finding's remediation. Simulation only:
+  no transaction, no live attack on deployed contracts, not an
+  audit. Corpus-verified: vulnerable patterns confirm, safe patterns
+  block, unlocatable targets stay inconclusive.
+- Hard scan deadline (v1.6.2): the first live scan after the v1.6.1
+  deploy still took 87s against the 45s deadline. Cause, reproduced
+  locally: socket timeouts bound each recv, not DNS/TLS/a trickling
+  response body, and parallel provider batches were joined without
+  a bound, so sequential batches multiplied the overrun. Now the
+  scan runs in a worker under a hard deadline (45s + 1s grace) and
+  returns an honest unscored partial result instead of holding the
+  response; response bodies are read under a total time budget;
+  parallel joins are deadline-bounded; no retry starts once the
+  deadline is spent; a retry for the same address waits on the same
+  in-flight scan instead of fanning out again, and the finished
+  result is cached for the next retry. Mocked all-slow upstreams:
+  12.0s -> 2.2s at a 2s deadline. Real scans unchanged: reported
+  Base address 0/F (33 findings), USDC Ethereum 45/D, WETH
+  Robinhood 0/F. Free-host wake-up still happens before the scan
+  starts and cannot be removed on the free tier; the page now says
+  so next to the elapsed timer.
 - Scan timeout fix (v1.6.1): independent upstream calls now run in
   parallel instead of sequentially — Sourcify + Blockscout + eth_getCode
   and the three proxy-slot RPCs on EVM, the three NEAR queries (fastnear

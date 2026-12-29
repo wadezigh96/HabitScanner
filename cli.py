@@ -96,6 +96,14 @@ def format_human(result, color=False, width=None, max_findings=None):
             f"{da.get('access_matrix_total', len(_am))} sensitive public "
             f"({_unguarded} unguarded in shown matrix), "
             f"{da.get('fund_flow_total', 0)} fund-outflow")
+    cr = meta.get("cockroach") or {}
+    if cr.get("summary"):
+        _s = cr["summary"]
+        lines.append(
+            "Cockroach agent (local simulation, no live attack): "
+            f"{_s.get('confirmed', 0)} confirmed, "
+            f"{_s.get('blocked', 0)} blocked, "
+            f"{_s.get('inconclusive', 0)} inconclusive")
     counts = result.get("counts") or {}
     if counts:
         order = ["critical", "high", "medium", "low", "info"]
