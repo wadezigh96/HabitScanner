@@ -19,6 +19,7 @@ import ipaddress
 import json
 import os
 import re
+import socket
 import sys
 import threading
 import time
@@ -37,7 +38,7 @@ DISCLAIMER = ("Pattern + structural scanner only — not an audit. It flags "
               "a clean result does NOT guarantee the contract is safe. "
               "Get a professional audit before holding real funds.")
 
-VERSION = "1.7.1"
+VERSION = "1.7.2"
 SEV_WEIGHT = {"critical": 45, "high": 30, "medium": 14, "low": 5, "info": 0}
 CONF_FACTOR = {"high": 1.0, "medium": 0.75, "low": 0.45}
 SCAN_DEADLINE_SECONDS = 45.0
@@ -6617,9 +6618,22 @@ class Handler(BaseHTTPRequestHandler):
 
     def _send(self, code, body, ctype="application/json", extra_headers=None):
         raw = body if isinstance(body, bytes) else body.encode()
+        # One request per connection, closed explicitly: a handler
+        # thread must never linger in keep-alive (up to the 30s
+        # connection timeout) holding a thread slot, and the proxy
+        # must never reuse a half-dead connection for the next scan.
+        self.close_connection = True
+        try:
+            # _read_body leaves a short leftover timeout on the
+            # socket; a dead/slow client must not hold this thread
+            # while writing either.
+            self.connection.settimeout(10)
+        except OSError:
+            pass
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Connection", "close")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
@@ -6638,7 +6652,11 @@ class Handler(BaseHTTPRequestHandler):
                 "base-uri 'none'; form-action 'none'")
         self.end_headers()
         if self.command != "HEAD":
-            self.wfile.write(raw)
+            try:
+                self.wfile.write(raw)
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, TimeoutError):
+                pass  # client already gone; nothing to salvage
 
     @property
     def _path(self):
@@ -6788,8 +6806,10 @@ class Handler(BaseHTTPRequestHandler):
             import mcp_server
             response = mcp_server.handle_mcp(payload)
             if response is None:  # notification: accepted, no body
+                self.close_connection = True
                 self.send_response(202)
                 self.send_header("Content-Length", "0")
+                self.send_header("Connection", "close")
                 self.send_header("X-Content-Type-Options", "nosniff")
                 return self.end_headers()
             return self._send(200, json.dumps(response))
@@ -6805,9 +6825,90 @@ class Handler(BaseHTTPRequestHandler):
                 {"error": "Scan failed: upstream service unavailable."}))
 
 
+class HabitHTTPServer(ThreadingHTTPServer):
+    """HTTP server bounded at the connection layer (v1.7.2).
+
+    The stdlib defaults were the remaining queue: request_queue_size
+    is 5, so once a handful of connections were in flight (scan
+    handlers waiting on the 45s deadline, proxy/browser/health
+    connections), a NEW connection — e.g. a small pasted-source scan
+    whose own pool was idle — sat in the TCP accept backlog behind
+    SYN retransmits instead of reaching a handler (measured locally:
+    50 slow connections took 6.18s to open against the default
+    backlog, 0.01s against 128; live 29 Dec 2026 a small paste scan
+    timed out client-side at 100.5s while an address scan finished).
+    Handler threads were also unbounded, so hanging/slow connections
+    could pile up threads on the single small instance.
+
+    Fixes: a real accept backlog, a bounded handler-thread cap with
+    fast-fail 503 (never a silent backlog queue), daemon threads set
+    on the class (not after construction), and quiet handling of
+    clients that vanish mid-response. Health/scan handlers never
+    wait on scan slots to be accepted; under genuine connection
+    saturation the refusal is immediate and honest.
+    """
+
+    daemon_threads = True
+    block_on_close = False
+    allow_reuse_address = True
+    request_queue_size = _env_int("HABIT_HTTP_BACKLOG", 128, 5, 1024)
+
+    def __init__(self, server_address, handler_class):
+        self._conn_slots = threading.BoundedSemaphore(
+            _env_int("HABIT_MAX_HTTP_THREADS", 64, 4, 512))
+        super().__init__(server_address, handler_class)
+
+    def get_request(self):
+        request, client_address = super().get_request()
+        try:
+            request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+        return request, client_address
+
+    def process_request(self, request, client_address):
+        if not self._conn_slots.acquire(blocking=False):
+            # Saturated: refuse NOW with a minimal 503 instead of
+            # leaving the client in the accept backlog to time out.
+            try:
+                request.settimeout(2)
+                body = b'{"error": "Server busy, retry in a few seconds."}'
+                request.sendall(
+                    b"HTTP/1.0 503 Service Unavailable\r\n"
+                    b"Content-Type: application/json\r\n"
+                    b"Retry-After: 5\r\nConnection: close\r\n"
+                    b"Content-Length: " + str(len(body)).encode()
+                    + b"\r\n\r\n" + body)
+            except OSError:
+                pass
+            finally:
+                self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._conn_slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._conn_slots.release()
+
+    def handle_error(self, request, client_address):
+        # Clients vanishing mid-scan/mid-response are routine (the
+        # browser/proxy gave up first); a full traceback per corpse
+        # is log/CPU noise on a small instance, not signal.
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError,
+                            TimeoutError)):
+            return
+        super().handle_error(request, client_address)
+
+
 if __name__ == "__main__":
     port = _env_int("PORT", 8788, 1, 65535)
-    server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
-    server.daemon_threads = True
+    server = HabitHTTPServer(("0.0.0.0", port), Handler)
     print(f"HabitScanner on http://0.0.0.0:{port}")
     server.serve_forever()

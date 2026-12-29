@@ -1,6 +1,24 @@
 # Changelog
 
 ## Unreleased
+- HTTP connection-layer fix (v1.7.2): live evidence 29 Dec 2026
+  showed a small pasted-source scan timing out client-side at
+  100.5s with no response (its own pool idle) while an address
+  scan finished in 55.3s. The remaining queue was the stdlib
+  HTTP defaults: `request_queue_size=5` left new connections in
+  the TCP accept backlog behind SYN retransmits once a few
+  handlers were busy, and handler threads were unbounded for
+  hanging/slow connections. `HabitHTTPServer` now sets an accept
+  backlog of 128 (`HABIT_HTTP_BACKLOG`), bounds handler threads
+  (`HABIT_MAX_HTTP_THREADS`, 64) with fast-fail 503 instead of a
+  silent queue, sets daemon threads on the class, closes each
+  connection explicitly after one request with bounded flushed
+  writes, and handles vanished clients quietly. Local
+  reproduction: 50 slow connections opened in 6.18s against the
+  default backlog vs 0.01s after; health and paste scans answer
+  immediately during 30 hanging connections and during slow
+  address scans. Render free-tier cold start / single-instance
+  CPU limits remain outside this fix. Test suite: 404 tests.
 - Scan queue clog fix (v1.7.1): live evidence 29 Dec 2026 showed
   health answering in 1.2s while scans timed out client-side at
   100-150s and a small scan waited 35s in the queue — the

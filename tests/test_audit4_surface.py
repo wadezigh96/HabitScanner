@@ -94,7 +94,7 @@ class FrontendFilters(unittest.TestCase):
         self.assertIn("Cockroach verdict (local simulation)", HTML)
 
     def test_version_and_networks_wording(self):
-        self.assertIn("v1.7.1", HTML)
+        self.assertIn("v1.7.2", HTML)
         self.assertNotIn("v1.6.3", HTML)
         self.assertIn("10 address kinds · 9 EVM chains", HTML)
         self.assertNotIn("10 networks", HTML)
@@ -219,7 +219,7 @@ class DocsWording(unittest.TestCase):
     def test_scoring_discount_and_version(self):
         scoring = read(os.path.join("docs", "SCORING.md"))
         self.assertIn("0.34", scoring)
-        self.assertIn("v1.7.1", scoring)
+        self.assertIn("v1.7.2", scoring)
 
     def test_architecture_no_stale_test_count(self):
         arch = read(os.path.join("docs", "ARCHITECTURE.md"))

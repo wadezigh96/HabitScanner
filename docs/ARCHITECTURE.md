@@ -123,6 +123,14 @@ data — so abuse is bounded instead:
   local source scans never queue behind slow address scans.
   Genuine saturation refuses honestly with 503, never a silent
   queue; same-address retries dedupe onto the in-flight worker.
+- HTTP connection layer (`HabitHTTPServer`, v1.7.2): accept backlog
+  128 (`HABIT_HTTP_BACKLOG`; the stdlib default 5 left new
+  connections — including paste scans with an idle pool — waiting
+  in the TCP backlog), bounded handler threads
+  (`HABIT_MAX_HTTP_THREADS`, 64) with fast-fail 503 instead of a
+  silent queue, daemon threads, one request per connection
+  (`Connection: close`, bounded flushed writes), quiet
+  broken-pipe handling.
 - Caps: 1 MB request body, 400k-char source (pasted **and**
   verified), 8 MB upstream responses, bounded findings output,
   on-chain strings truncated before display.
