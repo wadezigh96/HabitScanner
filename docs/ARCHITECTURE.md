@@ -31,7 +31,8 @@ cli.py         CLI (scan/kinds/version); same handle_scan() path,
   stages 1–2 (Solidity, Rust, Move, TON); stdlib only, linear-time
   parsing.
 - `cockroach_agent.py` — local defense-testing simulation for
-  Solidity source: per-finding attack plans replayed against a
+  Solidity, Rust, Move and TON source: per-finding attack plans
+  replayed against a
   deterministic state model (confirmed / blocked / inconclusive).
   Simulation only; no transaction is sent.
 - `app.py` — web server, JSON API, all 16 scan kinds, scoring,

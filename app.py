@@ -37,7 +37,7 @@ DISCLAIMER = ("Pattern + structural scanner only — not an audit. It flags "
               "a clean result does NOT guarantee the contract is safe. "
               "Get a professional audit before holding real funds.")
 
-VERSION = "1.6.5"
+VERSION = "1.7.0"
 SEV_WEIGHT = {"critical": 45, "high": 30, "medium": 14, "low": 5, "info": 0}
 CONF_FACTOR = {"high": 1.0, "medium": 0.75, "low": 0.45}
 SCAN_DEADLINE_SECONDS = 45.0
@@ -60,7 +60,8 @@ UNSCORED_IDS = {"empty", "not-found", "no-code", "api-unavailable",
 # Findings that mean coverage is partial: grade is capped at C (see
 # summarize) and the result is cached only briefly (see handle_scan).
 PARTIAL_IDS = {"authority-unverified", "coverage-unverified",
-               "scan-timeout", "diamond-proxy", "owner-unknown",
+               "scan-timeout", "diamond-proxy", "diamond-facet-unverified",
+               "owner-unknown",
                "deep-audit-skipped",
                "proxy-impl-unverified", "aptos-no-package-registry"}
 SEV_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
@@ -525,6 +526,38 @@ def _with_deep(findings, src, deep_fn, dedupe, suppress_ids, meta):
     meta["deep_audit"] = deep_meta
     return out + deep_findings, meta
 
+
+def _with_cockroach(meta, src, findings, kind):
+    """Attach meta.cockroach for a source scan (any language).
+
+    Cockroach agent: local defense simulation per finding. Never a
+    live attack, never a transaction (see cockroach_agent docs). It
+    deep-parses internally, so it is skipped with the deep pass on
+    oversized sources (explicit inconclusive, not null), findings
+    handed to it are bounded, and any failure degrades to an error
+    placeholder instead of failing the scan. Address scans without
+    source do not call this: there is nothing to simulate."""
+    meta = dict(meta)
+    try:
+        skip = _deep_skip_reason(src)
+        if skip:
+            meta["cockroach"] = _cockroach_inconclusive(
+                "source", None,
+                f"Source too large for structural simulation ({skip}); "
+                "cockroach verdicts were not produced.",
+                "// Paste one contract at a time for cockroach simulation.")
+        else:
+            meta["cockroach"] = _cockroach.probe_source(
+                src, findings[:MAX_FINDINGS], language=kind)
+    except Exception:
+        meta["cockroach"] = {
+            "agent": "cockroach", "mode": "local-simulation",
+            "live_attack": False,
+            "summary": {"confirmed": 0, "blocked": 0,
+                        "inconclusive": 0},
+            "results": [], "error": "simulation failed"}
+    return meta
+
 _RUST_DEDUPE = {
     "deep-rust-unguarded-mint": {"no-signer-check"},
     "deep-rust-unguarded-withdraw": {"close-no-authority"},
@@ -798,13 +831,69 @@ def scan_solidity(src):
                          "// + constructor() { _disableInitializers(); }", i))
 
     # --- timestamp / randomness
-    for i, ln in find_lines(src, r"block\.timestamp|now\b"):
-        if re.search(r"random|winner|lottery|seed|%|keccak256", "\n".join(_lines[max(0, i-2):i+1])):
-            f.append(finding("timestamp-randomness", "block.timestamp in randomness/selection logic",
-                             "high", "medium", ln,
-                             "Validators can nudge timestamps; outcomes become manipulable.",
-                             "// Use Chainlink VRF for randomness; timestamps only for coarse deadlines.", i))
+    # Randomness only when the timestamp itself feeds a hash, a
+    # modulo/selection, or a random/winner/seed value — judged on
+    # the STATEMENT containing it. A deadline check
+    # (require(block.timestamp <= deadline)) next to a signature
+    # hash in the following statement is not randomness (corpus103
+    # FP: permit/redeem with deadline + keccak256 signature hash).
+    def _stmt_at(pos):
+        start = max(src.rfind(";", 0, pos), src.rfind("{", 0, pos),
+                    src.rfind("}", 0, pos)) + 1
+        end = src.find(";", pos)
+        if end == -1:
+            end = len(src)
+        return src[max(start, pos - 800):min(end, pos + 800)]
+
+    _ts = r"(?:block\.timestamp|\bnow\b)"
+    _ts_random_at = None
+    for _m in re.finditer(_ts, src):
+        _stmt = _stmt_at(_m.start())
+        if re.search(r"(?:keccak256|sha256|ripemd160)\s*\([^;]*" + _ts,
+                     _stmt) or \
+                re.search(_ts + r"[^;]{0,120}%|%[^;]{0,120}" + _ts,
+                          _stmt) or \
+                re.search(r"\b\w*(?:random|winner|lottery|seed)\w*"
+                          r"\s*=[^;]*" + _ts, _stmt, re.I) or \
+                re.search(r"function\s+\w*(?:random|winner|lottery)\w*"
+                          r"\s*\([^)]*\)[^{;]*\{[^}]*$",
+                          src[max(0, _m.start() - 400):_m.start()],
+                          re.I):
+            _ts_random_at = _m.start()
             break
+    if _ts_random_at is None:
+        # Alias: `uint t = block.timestamp; winner = t % n;`
+        # (deadline/expiry aliases are timing, not entropy).
+        for _m in re.finditer(
+                r"\b([A-Za-z_]\w*)\s*=\s*(?:uint\d*\s*\(\s*)?"
+                r"(?:block\.timestamp|now)\b\s*\)?\s*;", src):
+            _alias = _m.group(1)
+            if re.search(r"deadline|expir|eta|unlock|end|start",
+                         _alias, re.I):
+                continue
+            for _u in re.finditer(r"\b" + re.escape(_alias) + r"\b",
+                                  src[_m.end():]):
+                _stmt = _stmt_at(_m.end() + _u.start())
+                if re.search(r"\b" + re.escape(_alias) +
+                             r"\b[^;]{0,80}%|%[^;]{0,80}\b" +
+                             re.escape(_alias) + r"\b", _stmt) or \
+                        re.search(r"\b\w*(?:random|winner|lottery|seed)"
+                                  r"\w*\s*=[^;]*\b" +
+                                  re.escape(_alias) + r"\b",
+                                  _stmt, re.I):
+                    _ts_random_at = _m.end() + _u.start()
+                    break
+            if _ts_random_at is not None:
+                break
+    if _ts_random_at is not None:
+        i = _line_no(_offs, _ts_random_at)
+        f.append(finding(
+            "timestamp-randomness",
+            "block.timestamp in randomness/selection logic",
+            "high", "medium",
+            " ".join(_stmt_at(_ts_random_at).split())[:200],
+            "Validators can nudge timestamps; outcomes become manipulable.",
+            "// Use Chainlink VRF for randomness; timestamps only for coarse deadlines.", i))
     else:
         hits = find_lines(src, r"block\.timestamp")
         if hits:
@@ -1133,29 +1222,10 @@ def scan_solidity(src):
     if _budget.truncated:
         f.append(_budget.finding())
     all_findings = f + deep_findings
-    try:
-        # Cockroach agent: local defense simulation per finding.
-        # Never a live attack, never a transaction (see module docs).
-        # It deep-parses internally, so it is skipped with the deep
-        # pass on oversized sources (explicit inconclusive, not null).
-        if _skip:
-            cockroach = _cockroach_inconclusive(
-                "source", None,
-                f"Source too large for structural simulation ({_skip}); "
-                "cockroach verdicts were not produced.",
-                "// Paste one contract at a time for cockroach simulation.")
-        else:
-            cockroach = _cockroach.probe_source(
-                src, all_findings[:MAX_FINDINGS])
-    except Exception:
-        cockroach = {"agent": "cockroach", "mode": "local-simulation",
-                     "live_attack": False,
-                     "summary": {"confirmed": 0, "blocked": 0,
-                                 "inconclusive": 0},
-                     "results": [], "error": "simulation failed"}
     return summarize("solidity", all_findings,
-                     {"lines": len(_lines), "deep_audit": deep_meta,
-                      "cockroach": cockroach})
+                     _with_cockroach(
+                         {"lines": len(_lines), "deep_audit": deep_meta},
+                         src, all_findings, "solidity"))
 
 
 # ------------------------------------------------------------------- Rust
@@ -1332,7 +1402,7 @@ def scan_rust(src):
     f, _meta = _with_deep(f, src, _deep_audit.deep_audit_rust,
                           _RUST_DEDUPE, _RUST_SUPPRESS,
                           {"lines": len(_ls), "anchor": is_anchor})
-    return summarize("rust", f, _meta)
+    return summarize("rust", f, _with_cockroach(_meta, src, f, "rust"))
 
 
 # ----------------------------------------------------------------- network
@@ -1689,7 +1759,8 @@ def scan_evm_address(chain, address):
         result["kind"] = "evm"
         result["meta"].update(meta)
         _scan_proxy_implementation(chain, address, result,
-                                   prefetched_code=prefetched_code)
+                                   prefetched_code=prefetched_code,
+                                   shell_source=src)
         return result
     # Bytecode-only fallback via public RPC
     meta["source"] = "NOT verified — bytecode-only checks"
@@ -1788,7 +1859,8 @@ def _merge(result, extra):
                                 result["findings"] + extra, result["meta"]))
 
 
-def _label_cockroach(cockroach, target, target_address=None):
+def _label_cockroach(cockroach, target, target_address=None,
+                     scope_note=None):
     """Copy a cockroach result labelled with what was actually probed.
 
     For proxies the verdicts are over the implementation source, not
@@ -1801,10 +1873,16 @@ def _label_cockroach(cockroach, target, target_address=None):
     cr["target"] = target
     if target_address:
         cr["target_address"] = target_address
-    if target == "implementation":
+    if scope_note:
+        cr["scope_note"] = scope_note
+    elif target == "implementation" and not cr.get("scope_note"):
         cr["scope_note"] = (
             "Verdicts are over the implementation source "
             f"({target_address}), not the proxy shell.")
+    elif target == "diamond facet" and not cr.get("scope_note"):
+        cr["scope_note"] = (
+            "Verdicts are over the diamond facet source "
+            f"({target_address}), not the whole diamond.")
     results = []
     for r in cr.get("results") or []:
         r = dict(r)
@@ -1821,7 +1899,8 @@ def _label_cockroach(cockroach, target, target_address=None):
     return cr
 
 
-def _cockroach_inconclusive(target, target_address, reason, remediation):
+def _cockroach_inconclusive(target, target_address, reason, remediation,
+                            scope_note=None):
     """Honest placeholder when a proxy target cannot be probed at all
     (unverified implementation, unscanned diamond facets): an explicit
     inconclusive verdict, never a silent null."""
@@ -1840,7 +1919,7 @@ def _cockroach_inconclusive(target, target_address, reason, remediation):
             "verdict": "inconclusive", "expected_impact": "",
             "evidence": reason, "source_line": None,
             "remediation": remediation, "mode": "local-simulation"}]},
-        target, target_address)
+        target, target_address, scope_note=scope_note)
 
 
 def _merge_cockroach(result, extra):
@@ -1859,10 +1938,23 @@ def _merge_cockroach(result, extra):
         if r.get("verdict") in summary:
             summary[r["verdict"]] += 1
     merged["summary"] = summary
-    targets = {r.get("target") for r in merged["results"]}
-    merged["target"] = ("implementation" if targets == {"implementation"}
-                        else "proxy shell + implementation"
-                        if "implementation" in targets else cur["target"])
+    # Top-level target names every distinct per-result target, in
+    # first-appearance order ("proxy shell + implementation",
+    # "proxy shell + diamond facet", plain "diamond facet" for a
+    # multi-facet merge). A single target_address is only honest
+    # when every verdict shares it.
+    targets = []
+    for r in merged["results"]:
+        if r.get("target") and r["target"] not in targets:
+            targets.append(r["target"])
+    if targets:
+        merged["target"] = " + ".join(targets)
+    addrs = {r.get("target_address") for r in merged["results"]
+             if r.get("target_address")}
+    if len(targets) == 1 and len(addrs) == 1:
+        merged["target_address"] = next(iter(addrs))
+    elif len(addrs) > 1 or len(targets) > 1:
+        merged.pop("target_address", None)
     notes = [n for n in (cur.get("scope_note"), extra.get("scope_note"))
              if n]
     if notes:
@@ -1870,8 +1962,244 @@ def _merge_cockroach(result, extra):
     result["meta"]["cockroach"] = merged
 
 
+MAX_DIAMOND_FACETS_SCANNED = 10
+
+
+def _parse_diamond_facets(res):
+    """Parse an EIP-2535 facets() return: Facet[] where each Facet is
+    (address facetAddress, bytes4[] functionSelectors).
+
+    Returns (declared_count, [unique facet addresses], raw_valid) or
+    None when the return is not a plausible facets() encoding at
+    all. Every offset/length is bounds-checked against the actual
+    returndata before use; malformed entries are skipped (counted
+    via raw_valid < declared) instead of trusted. Selectors are
+    validated for bounds only — facet identity is the address."""
+    if not isinstance(res, str) or not re.fullmatch(r"0x[0-9a-f]+", res):
+        return None
+    try:
+        raw = bytes.fromhex(res[2:])
+    except ValueError:
+        return None
+    # 512 facets with generous selector lists fit far below this;
+    # anything bigger is not parsed (bounded work on hostile data).
+    if len(raw) < 64 or len(raw) > 1_000_000 or len(raw) % 32:
+        return None
+
+    def word(off):
+        if off < 0 or off % 32 or off + 32 > len(raw):
+            return None
+        return int.from_bytes(raw[off:off + 32], "big")
+
+    offset = word(0)
+    if offset != 32:
+        return None
+    n = word(offset)
+    if n is None or not 0 < n <= 512:
+        return None
+    head = offset + 32  # element offsets are relative to here
+    if head + n * 32 > len(raw):
+        return n, [], 0
+    addrs, raw_valid = [], 0
+    for i in range(n):
+        elem_off = word(head + i * 32)
+        if elem_off is None:
+            continue
+        tup = head + elem_off
+        addr_word = word(tup)
+        sel_off = word(tup + 32)
+        if addr_word is None or sel_off is None:
+            continue
+        # Address must be a clean nonzero address word (top 12
+        # bytes zero), selectors a bounded in-bounds array.
+        if addr_word >> 160 or not addr_word:
+            continue
+        sel_len = word(tup + sel_off)
+        if sel_len is None or sel_len > 10000:
+            continue
+        if tup + sel_off + 32 + sel_len * 32 > len(raw):
+            continue
+        raw_valid += 1
+        addr = "0x%040x" % addr_word
+        if addr not in addrs:
+            addrs.append(addr)
+    return n, addrs, raw_valid
+
+
+def _merge_deep_audit(result, other_meta, flag):
+    """Sum a scanned implementation/facet deep-audit into the shell
+    result's, honestly: total/skipped merge the same way as
+    analyzed, and an unknown total on either side stays unknown
+    (partial) instead of reading smaller than analyzed."""
+    _da = (other_meta or {}).get("deep_audit")
+    if not _da:
+        return
+    _cur = result["meta"].get("deep_audit") or {}
+    _shell_total = _cur.get("functions_total")
+    _shell_skipped = _cur.get("functions_skipped")
+    _shell_partial = bool(_cur.get("partial")
+                          or _cur.get("skipped")
+                          or _cur.get("error"))
+    _shell_coverage = _cur.get("coverage")
+    _shell_known = "functions_analyzed" in _cur
+    for _k in ("contracts", "functions_analyzed",
+               "state_variables", "modifiers",
+               "guarded_functions", "external_calls",
+               "deep_findings", "call_graph_edges",
+               "access_matrix_total", "fund_flow_total"):
+        if isinstance(_da.get(_k), int):
+            _cur[_k] = _cur.get(_k, 0) + _da[_k]
+    if not _shell_known and not _shell_partial:
+        # No shell deep-audit at all (e.g. minimal clone): the other
+        # side's counts are the whole story so far.
+        _total = _da.get("functions_total")
+        _skipped = _da.get("functions_skipped")
+    elif isinstance(_shell_total, int) and \
+            isinstance(_da.get("functions_total"), int):
+        _total = _shell_total + _da["functions_total"]
+        _skipped = ((_shell_skipped or 0)
+                    + (_da.get("functions_skipped") or 0))
+    else:
+        _total = _skipped = None
+    _analyzed = _cur.get("functions_analyzed")
+    if isinstance(_total, int) and isinstance(_analyzed, int):
+        _total = max(_total, _analyzed)
+        _skipped = _total - _analyzed
+    _cur["functions_total"] = _total
+    _cur["functions_skipped"] = _skipped
+    _partial = bool(_shell_partial or _da.get("partial")
+                    or (isinstance(_skipped, int) and _skipped))
+    _cur["partial"] = _partial
+    if not _partial:
+        _cur["coverage"] = "full"
+    elif isinstance(_skipped, int) and _skipped:
+        _cur["coverage"] = f"partial ({_skipped} functions skipped)"
+    elif _da.get("partial") and _da.get("coverage"):
+        _cur["coverage"] = _da["coverage"]
+    elif _shell_coverage and "partial" in _shell_coverage:
+        _cur["coverage"] = _shell_coverage
+    else:
+        _cur["coverage"] = "partial (deep audit incomplete on one side)"
+    for _k in ("access_matrix", "fund_flow"):
+        _cur[_k] = ((_cur.get(_k) or []) + (_da.get(_k) or []))[:30]
+    for _k in ("language", "units_label"):
+        _cur.setdefault(_k, _da.get(_k))
+    _cur["parser"] = _da.get("parser")
+    _cur[flag] = True
+    result["meta"]["deep_audit"] = _cur
+
+
+def _scan_diamond_facets(chain, address, result, facets_res):
+    """EIP-2535: scan verified facet sources (bounded) and merge
+    their findings/cockroach verdicts labelled per facet. Returns
+    (detected, extra_findings); cockroach verdicts are merged into
+    result meta directly. Unverified/truncated facets are explicit
+    inconclusive + partial coverage, never silently skipped."""
+    parsed = _parse_diamond_facets(facets_res)
+    if not parsed:
+        return False, []
+    n, addrs, raw_valid = parsed
+    result["meta"]["diamond_facets"] = n
+    extra = [finding(
+        "diamond-proxy", f"EIP-2535 diamond proxy ({n} facet(s))",
+        "medium", "medium", f"facets(): {n}",
+        "Diamond logic is split across facets and can be re-cut by "
+        "the diamond owner; scanning one address does not cover "
+        "every facet.",
+        "// Verify every facet source + diamondCut authority "
+        "(multisig/timelock).")]
+    if not addrs:
+        # Count readable but no facet address parseable (truncated
+        # or nonstandard encoding): claim no facet verdict at all.
+        _merge_cockroach(result, _cockroach_inconclusive(
+            "diamond facets", address,
+            f"Diamond proxy with {n} facet(s): facet addresses "
+            "could not be parsed from facets(), so facet sources "
+            "were not probed by the cockroach agent and no defense "
+            "verdict is claimed for facet logic.",
+            "// Verify every facet source, then paste it for a "
+            "cockroach simulation."))
+        return True, extra
+    scan_addrs = addrs[:MAX_DIAMOND_FACETS_SCANNED]
+    result["meta"]["diamond_facet_addresses"] = scan_addrs
+    truncated = len(addrs) > len(scan_addrs) or raw_valid < n
+    if truncated:
+        result["meta"]["diamond_facets_truncated"] = True
+    fetched = _parallel(
+        [lambda a=a: fetch_evm_source_status(chain, a)
+         for a in scan_addrs])
+    scanned, unverified = 0, []
+    sources = {}
+    for addr, res in zip(scan_addrs, fetched):
+        if isinstance(res, Exception) or not isinstance(res, tuple) \
+                or len(res) != 3:
+            src, origin, errors = None, None, ["source providers failed"]
+        else:
+            src, origin, errors = res
+        if src:
+            scanned += 1
+            sources[addr] = origin
+            facet_result = scan_solidity(src[:MAX_SOURCE_CHARS])
+            for f in facet_result["findings"]:
+                f["title"] = f"[diamond facet {addr}] " + f["title"]
+            extra.extend(facet_result["findings"])
+            _merge_deep_audit(result, facet_result["meta"],
+                              "includes_diamond_facets")
+            _merge_cockroach(result, _label_cockroach(
+                facet_result["meta"].get("cockroach"),
+                "diamond facet", addr))
+        else:
+            unverified.append(addr)
+            extra.append(finding(
+                "diamond-facet-unverified",
+                f"[diamond facet {addr}] facet source is NOT verified",
+                "high", "high", f"facet: {addr}",
+                "This facet's logic runs in the diamond's storage "
+                "but its source is not verified"
+                + (" (source providers failed to answer, so verified "
+                   "status is unknown: " + "; ".join(errors) + ")"
+                   if errors else "")
+                + "; it cannot be audited by users.",
+                "// Verify the facet source on Sourcify/Blockscout."))
+            _merge_cockroach(result, _cockroach_inconclusive(
+                "diamond facet", addr,
+                "Diamond facet source is not verified"
+                + (" (source providers failed to answer, so "
+                   "verified status is unknown)" if errors else "")
+                + f" ({addr}); the cockroach agent cannot simulate "
+                  "defenses it cannot read, so no verdict is claimed "
+                  "for this facet.",
+                "// Verify the facet source on Sourcify/Blockscout, "
+                "then rescan."))
+    result["meta"]["diamond_facets_scanned"] = scanned
+    if sources:
+        result["meta"]["diamond_facet_sources"] = sources
+    if unverified:
+        result["meta"]["diamond_facets_unverified"] = unverified
+    if truncated:
+        extra.append(finding(
+            "coverage-unverified",
+            "Diamond facet scan truncated / partially unparseable",
+            "medium", "high",
+            f"facets(): {n} declared, {raw_valid} parseable, "
+            f"{len(scan_addrs)} checked (cap "
+            f"{MAX_DIAMOND_FACETS_SCANNED})",
+            "Not every facet was scanned, so facet coverage is "
+            "partial; unscanned facet logic may hold the real risk.",
+            "// Scan the remaining facet addresses individually."))
+        _merge_cockroach(result, _cockroach_inconclusive(
+            "diamond facets", address,
+            f"Diamond declares {n} facet(s); only "
+            f"{len(scan_addrs)} facet address(es) were checked "
+            f"(cap {MAX_DIAMOND_FACETS_SCANNED}, {raw_valid} "
+            "parseable), so the remaining facet logic was not "
+            "probed and no verdict is claimed for it.",
+            "// Scan the remaining facet addresses individually."))
+    return True, extra
+
+
 def _scan_proxy_implementation(chain, address, result,
-                               prefetched_code=None):
+                               prefetched_code=None, shell_source=None):
     """If this is an EIP-1967 proxy, also scan the implementation contract
     and merge its findings — scanning only the proxy stub is meaningless."""
     # Admin slot, diamond facets() and implementation slot are
@@ -1900,29 +2228,11 @@ def _scan_proxy_implementation(chain, address, result,
                 "This admin can upgrade the implementation; a single EOA "
                 "admin is a rug/takeover surface.",
                 "// Admin should be a multisig + timelock (ProxyAdmin)."))
+    diamond = False
     if isinstance(facets_res, str):
-        res = facets_res
-        if re.fullmatch(r"0x[0-9a-f]+", res) and len(res) > 130:
-            n = int(res[66:130], 16) if len(res) >= 130 else 0
-            if 0 < n <= 512:
-                result["meta"]["diamond_facets"] = n
-                extra.append(finding(
-                    "diamond-proxy", f"EIP-2535 diamond proxy ({n} facet(s))",
-                    "medium", "medium", f"facets(): {n}",
-                    "Diamond logic is split across facets and can be "
-                    "re-cut by the diamond owner; scanning one address "
-                    "does not cover every facet.",
-                    "// Verify every facet source + diamondCut authority "
-                    "(multisig/timelock)."))
-                # Facet logic is not probed: say so in the cockroach
-                # verdict instead of leaving it absent/null.
-                _merge_cockroach(result, _cockroach_inconclusive(
-                    "diamond facets", address,
-                    f"Diamond proxy with {n} facet(s): facet sources "
-                    "were not probed by the cockroach agent, so no "
-                    "defense verdict is claimed for facet logic.",
-                    "// Verify every facet source, then paste it for a "
-                    "cockroach simulation."))
+        diamond, facet_extra = _scan_diamond_facets(
+            chain, address, result, facets_res)
+        extra.extend(facet_extra)
     _merge(result, extra)
     if isinstance(impl_res, Exception):
         _merge(result, [finding(
@@ -1962,11 +2272,13 @@ def _scan_proxy_implementation(chain, address, result,
                 "medium", "high", address,
                 "Beacon slot/implementation could not be read fully.",
                 "// Retry; check beacon on the explorer.")])
+    legacy = False
+    legacy_via = "legacy implementation()"
     if impl == "0x" + "0" * 40 or impl.lower() == address.lower():
         # EIP-1167 minimal proxy: fixed 45-byte clone bytecode.
         try:
             code = prefetched_code
-            if code is None:
+            if code in (None, "0x", ""):
                 rpc = _evm_rpc(chain, "eth_getCode", [address, "latest"])
                 code = (rpc.get("result") or "").lower()
             m = re.fullmatch(r"0x363d3d373d3d3d363d73([0-9a-f]{40})"
@@ -1981,8 +2293,112 @@ def _scan_proxy_implementation(chain, address, result,
                     "its findings below are the real surface.",
                     "// Audit the implementation; clones cannot be upgraded "
                     "individually.")])
-            else:
+            elif diamond:
+                # Facets already scanned/labelled above; a diamond
+                # is not also probed as a legacy implementation().
                 return
+            else:
+                # Legacy (pre-EIP-1967) proxy, e.g. USDC
+                # FiatTokenProxy: no 1967/beacon/minimal marker,
+                # but implementation() names the logic contract.
+                # A plain contract may expose implementation() for
+                # unrelated reasons, so the candidate is only
+                # trusted with independent proxy evidence:
+                # DELEGATECALL in the shell bytecode/source
+                # findings, or a set EIP-1967 admin slot.
+                shell_ids = {f["id"] for f in result["findings"]}
+                # Verified shell source naming the legacy proxy
+                # contracts is independent evidence too (live USDC:
+                # prefetched bytecode intermittently empty, shell
+                # source is FiatTokenProxy/AdminUpgradeabilityProxy).
+                source_evidence = bool(shell_source and re.search(
+                    r"AdminUpgradeabilityProxy|UpgradeabilityProxy|"
+                    r"FiatTokenProxy", shell_source)
+                    and "delegatecall" in shell_source)
+                proxy_evidence = bool(
+                    shell_ids & {"delegatecall", "bytecode-f4",
+                                 "deep-unguarded-delegatecall"}
+                    or result["meta"].get("proxy_admin")
+                    or source_evidence
+                    or (code and 0xf4 in _bytecode_opcodes(code)))
+                if not proxy_evidence and code:
+                    # Bytecode known and delegatecall-free, no
+                    # proxy finding/admin: not a legacy proxy,
+                    # whatever implementation() might return.
+                    return
+                rpc = _evm_rpc(chain, "eth_call",
+                               [{"to": address, "data": "0x5c60da1b"},
+                                "latest"])
+                res = (rpc.get("result") or "").lower()
+                if not re.fullmatch(r"0x0{24}[0-9a-f]{40}", res):
+                    # AdminUpgradeabilityProxy (USDC FiatTokenProxy):
+                    # implementation()/admin() are ifAdmin, so a
+                    # public eth_call delegatecalls and reverts. The
+                    # implementation lives in storage slot 0 and the
+                    # admin in slot 1. Trust that layout only with
+                    # the full shell fingerprint: DELEGATECALL plus
+                    # both getter selectors in the bytecode, and two
+                    # distinct clean addresses in slots 0/1.
+                    fingerprint = bool(
+                        code and 0xf4 in _bytecode_opcodes(code)
+                        and "5c60da1b" in code and "f851a440" in code)
+                    if not fingerprint and source_evidence and shell_source:
+                        fingerprint = bool(re.search(
+                            r"function\s+implementation\s*\(",
+                            shell_source) and re.search(
+                            r"function\s+admin\s*\(", shell_source))
+                    if not fingerprint:
+                        return
+                    words = []
+                    for slot_i in ("0x0", "0x1"):
+                        rpc = _evm_rpc(chain, "eth_getStorageAt",
+                                       [address, slot_i, "latest"])
+                        w = (rpc.get("result") or "").lower()
+                        if not re.fullmatch(r"0x0{24}[0-9a-f]{40}", w):
+                            return
+                        words.append("0x" + w[-40:])
+                    cand, legacy_admin = words
+                    if (cand == "0x" + "0" * 40
+                            or legacy_admin == "0x" + "0" * 40
+                            or cand == legacy_admin
+                            or cand.lower() == address.lower()):
+                        return
+                    result["meta"]["proxy_admin"] = legacy_admin
+                    legacy_via = ("legacy storage slot 0 "
+                                  "(AdminUpgradeabilityProxy)")
+                    res = "0x" + "0" * 24 + cand[2:]
+                cand = "0x" + res[-40:]
+                if cand == "0x" + "0" * 40 or \
+                        cand.lower() == address.lower():
+                    return
+                if not proxy_evidence and not code:
+                    # Bytecode unknown (prefetch failed): one
+                    # bounded fetch to check for DELEGATECALL
+                    # before deciding, never guess either way.
+                    try:
+                        rpc = _evm_rpc(chain, "eth_getCode",
+                                       [address, "latest"])
+                        code = (rpc.get("result") or "").lower()
+                        proxy_evidence = bool(
+                            code and 0xf4 in _bytecode_opcodes(code))
+                    except Exception:
+                        proxy_evidence = False
+                if not proxy_evidence:
+                    return
+                impl = cand
+                legacy = True
+                result["meta"]["proxy_implementation_via"] = legacy_via
+                _merge(result, [finding(
+                    "legacy-proxy",
+                    f"Legacy proxy ({legacy_via}, non-EIP-1967)",
+                    "medium", "high", f"implementation: {impl}",
+                    "EIP-1967/beacon/minimal markers are empty, but "
+                    "the legacy layout names a logic contract and "
+                    "the shell delegatecalls; the implementation "
+                    "findings below are the real surface and the "
+                    "upgrade authority must be checked.",
+                    "// Audit the implementation; upgrade/admin "
+                    "authority should be a multisig + timelock.")])
         except Exception:
             return
     if impl.lower() == address.lower():
@@ -1998,71 +2414,8 @@ def _scan_proxy_implementation(chain, address, result,
                            result["meta"])
         result.update(merged)
         result["meta"]["implementation_source"] = origin
-        _da = impl_result["meta"].get("deep_audit")
-        if _da:
-            _cur = result["meta"].get("deep_audit") or {}
-            # Capture the shell side before summing into it:
-            # functions_analyzed was shell+implementation while
-            # functions_total stayed shell-only, so total could read
-            # SMALLER than analyzed. Total/skipped must merge the
-            # same way; when either side's total is unknown (deep
-            # audit skipped/error/deadline on that side) the merged
-            # total is honestly unknown (None) and partial.
-            _shell_total = _cur.get("functions_total")
-            _shell_skipped = _cur.get("functions_skipped")
-            _shell_partial = bool(_cur.get("partial")
-                                  or _cur.get("skipped")
-                                  or _cur.get("error"))
-            _shell_coverage = _cur.get("coverage")
-            _shell_known = "functions_analyzed" in _cur
-            for _k in ("contracts", "functions_analyzed",
-                       "state_variables", "modifiers",
-                       "guarded_functions", "external_calls",
-                       "deep_findings", "call_graph_edges",
-                       "access_matrix_total", "fund_flow_total"):
-                if isinstance(_da.get(_k), int):
-                    _cur[_k] = _cur.get(_k, 0) + _da[_k]
-            if not _shell_known and not _shell_partial:
-                # No shell deep-audit at all (e.g. minimal clone):
-                # the implementation counts are the whole story.
-                _total = _da.get("functions_total")
-                _skipped = _da.get("functions_skipped")
-            elif isinstance(_shell_total, int) and \
-                    isinstance(_da.get("functions_total"), int):
-                _total = _shell_total + _da["functions_total"]
-                _skipped = ((_shell_skipped or 0)
-                            + (_da.get("functions_skipped") or 0))
-            else:
-                _total = _skipped = None
-            _analyzed = _cur.get("functions_analyzed")
-            if isinstance(_total, int) and isinstance(_analyzed, int):
-                _total = max(_total, _analyzed)
-                _skipped = _total - _analyzed
-            _cur["functions_total"] = _total
-            _cur["functions_skipped"] = _skipped
-            _partial = bool(_shell_partial or _da.get("partial")
-                            or (isinstance(_skipped, int) and _skipped))
-            _cur["partial"] = _partial
-            if not _partial:
-                _cur["coverage"] = "full"
-            elif isinstance(_skipped, int) and _skipped:
-                _cur["coverage"] = \
-                    f"partial ({_skipped} functions skipped)"
-            elif _da.get("partial") and _da.get("coverage"):
-                _cur["coverage"] = _da["coverage"]
-            elif _shell_coverage and "partial" in _shell_coverage:
-                _cur["coverage"] = _shell_coverage
-            else:
-                _cur["coverage"] = \
-                    "partial (deep audit incomplete on one side)"
-            for _k in ("access_matrix", "fund_flow"):
-                _cur[_k] = ((_cur.get(_k) or []) +
-                            (_da.get(_k) or []))[:30]
-            for _k in ("language", "units_label"):
-                _cur.setdefault(_k, _da.get(_k))
-            _cur["parser"] = _da.get("parser")
-            _cur["includes_implementation"] = True
-            result["meta"]["deep_audit"] = _cur
+        _merge_deep_audit(result, impl_result["meta"],
+                          "includes_implementation")
         # The cockroach verdicts belong to the implementation source
         # just scanned; carry them to the main result, labelled as
         # such (minimal/EIP-1967/beacon all land here). Without this
@@ -2070,7 +2423,11 @@ def _scan_proxy_implementation(chain, address, result,
         # though the implementation was probed.
         _merge_cockroach(result, _label_cockroach(
             impl_result["meta"].get("cockroach"),
-            "implementation", impl))
+            "implementation", impl,
+            scope_note=(
+                "Verdicts are over the implementation source "
+                f"({impl}) named by {legacy_via}, "
+                "not the proxy shell.") if legacy else None))
     else:
         if impl_errors:
             result["findings"].append(finding(
@@ -2098,7 +2455,12 @@ def _scan_proxy_implementation(chain, address, result,
             + f" ({impl}); the cockroach agent cannot simulate "
               "defenses it cannot read, so no verdict is claimed.",
             "// Verify the implementation source on "
-            "Sourcify/Blockscout, then rescan."))
+            "Sourcify/Blockscout, then rescan.",
+            scope_note=(
+                f"Implementation named by {legacy_via} "
+                f"({impl}) was not "
+                "probed; no verdict is claimed for it or the "
+                "proxy shell.") if legacy else None))
 
 
 # ------------------------------------------------------------------ Solana
@@ -2525,7 +2887,8 @@ def scan_near_source(src):
     f, _meta = _with_deep(f, src, _deep_audit.deep_audit_rust,
                           _RUST_DEDUPE, _RUST_SUPPRESS,
                           {"lines": len(ls), "near_sdk": True})
-    return summarize("near_source", f, _meta)
+    return summarize("near_source", f,
+                     _with_cockroach(_meta, src, f, "near_source"))
 
 
 def near_query(request_type, account_id):
@@ -3018,6 +3381,26 @@ def scan_move(src):
                 continue  # duplicable/droppable "cap" guards nothing
             has_cap = True
         body = _function_window(ls, i - 1)
+        # Own-coin withdraw: splitting a Coin/Balance the caller
+        # passes in (their own object) and transferring the split
+        # back to the sender touches no pooled/shared funds, so it
+        # needs no capability (corpus103 FP). Extracting from a
+        # shared Pool/Vault field is pooled funds and stays flagged.
+        _coin_params = {n for n, _t in re.findall(
+            r"(\w+)\s*:\s*&?(?:mut\s+)?(?:\w+::)*(Coin|Balance)\b",
+            params)}
+        _split_sources = re.findall(
+            r"(?:coin|balance)::(?:split|take|extract)\s*\(\s*"
+            r"&?(?:mut\s+)?([A-Za-z_]\w*)", body)
+        _shared_param = bool(re.search(
+            r"&\s*mut\s+\w*(?:Pool|Vault|State|Config|Registry|"
+            r"Treasury(?!Cap))", params))
+        own_coin = bool(
+            _split_sources
+            and all(s in _coin_params for s in _split_sources)
+            and not _shared_param
+            and "coin::mint" not in body
+            and re.search(r"tx_context::sender\s*\(", body))
         if name == "init" and is_public:
             f.append(finding("move-public-init", "init() is public/entry",
                              "high", "medium", ln,
@@ -3035,14 +3418,15 @@ def scan_move(src):
                              "    assert!(coin::total_supply(cap) + amount <= MAX_SUPPLY, ESupplyCap);\n"
                              "    transfer::public_transfer(coin::mint(cap, amount, ctx), recipient);\n}", i))
         elif re.search(r"^(set_|update_|withdraw|pause|unpause|upgrade|admin_|"
-                       r"authorize_upgrade|set_owner)", name) and is_public and not has_cap:
+                       r"authorize_upgrade|set_owner)", name) and is_public and not has_cap \
+                and not own_coin:
             f.append(finding("move-unguarded-admin",
                              "Admin-style function without a capability parameter",
                              "high", "low", ln,
                              "This privileged function appears callable by anyone; "
                              "Move authorization is by capability object, not by sender.",
                              f"public entry fun {name}(_: &AdminCap, /* ... */) {{ /* ... */ }}", i))
-        if is_public and not has_cap and re.search(
+        if is_public and not has_cap and not own_coin and re.search(
                 r"transfer::(public_)?transfer\s*\(", body) and re.search(
                 r"coin|balance|Coin|Balance", params + body):
             f.append(finding("move-public-entry-transfer",
@@ -3157,7 +3541,7 @@ def scan_move(src):
     f, _meta = _with_deep(f, src, _deep_audit.deep_audit_move,
                           _MOVE_DEDUPE, _MOVE_SUPPRESS,
                           {"lines": len(ls)})
-    return summarize("move", f, _meta)
+    return summarize("move", f, _with_cockroach(_meta, src, f, "move"))
 
 
 # ------------------------------------------------------------------ Zcash
@@ -4079,7 +4463,8 @@ def scan_soroban_source(src):
     f, _meta = _with_deep(f, src, _deep_audit.deep_audit_rust,
                           _RUST_DEDUPE, _RUST_SUPPRESS,
                           {"lines": len(ls), "soroban": True})
-    return summarize("soroban_source", f, _meta)
+    return summarize("soroban_source", f,
+                     _with_cockroach(_meta, src, f, "soroban_source"))
 
 
 # ---------------------------------------------------------- Injective/INJ
@@ -4553,7 +4938,8 @@ def scan_cosmwasm_source(src):
     f, _meta = _with_deep(f, src, _deep_audit.deep_audit_rust,
                           _RUST_DEDUPE, _RUST_SUPPRESS,
                           {"lines": len(ls), "cosmwasm": True})
-    return summarize("cosmwasm_source", f, _meta)
+    return summarize("cosmwasm_source", f,
+                     _with_cockroach(_meta, src, f, "cosmwasm_source"))
 
 
 
@@ -4935,8 +5321,11 @@ def scan_ton_source(src):
                              src))
     lang = "Tact" if is_tact else "FunC"
     # FunC comments are ;; and {- -}; strip_comments handles // /* */ (Tact).
+    # Only ";;" starts a comment: a single ";" terminates a statement,
+    # and stripping from it deleted the rest of the line (a one-line
+    # recv_internal lost every op branch after the first statement).
     body = strip_comments(src)
-    body = re.sub(r";[^\n]*", "", body)
+    body = re.sub(r";;[^\n]*", "", body)
     ls = lines_of(body)
     sender_check = bool(re.search(
         r"equal_slices\s*\([^)]*sender|sender_address\s*\(\)\s*==|"
@@ -5027,7 +5416,8 @@ def scan_ton_source(src):
     f, _meta = _with_deep(f, src, _deep_audit.deep_audit_ton,
                           _TON_DEDUPE, _TON_SUPPRESS,
                           {"lines": len(ls), "language": lang})
-    return summarize("ton_source", f, _meta)
+    return summarize("ton_source", f,
+                     _with_cockroach(_meta, src, f, "ton_source"))
 
 
 # ------------------------------------------------------------------- Aptos
@@ -5349,7 +5739,10 @@ def scan_aptos_move_source(src):
         f, src, lambda s_: _deep_audit.deep_audit_move(s_, aptos=True),
         _MOVE_DEDUPE, _MOVE_SUPPRESS,
         {"lines": len(ls), "aptos_move": True})
-    return summarize("move", f, _meta)
+    # Aptos is the scan_move sub-path; "aptos-move" selects the
+    # Aptos hint inside the cockroach Move model.
+    return summarize("move", f,
+                     _with_cockroach(_meta, src, f, "aptos-move"))
 
 
 # -------------------------------------------------------------------- Tron

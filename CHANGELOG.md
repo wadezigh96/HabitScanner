@@ -1,6 +1,28 @@
 # Changelog
 
 ## Unreleased
+- Cockroach everywhere + corpus103 (v1.7.0): the cockroach agent now
+  simulates Rust (Anchor/NEAR/Soroban/CosmWasm), Move (Sui/Aptos)
+  and TON (Tact/FunC) source, not only Solidity — cap/signer/admin
+  gates, initialize, mint/withdraw and pause paths, with
+  parameter-shadow guards and copyable/publicly-factored caps
+  confirmed as bypasses and unlocatable targets inconclusive.
+  Wired into every source scan kind (web/CLI/MCP meta). Diamond
+  facets are fetched, scanned and probed per facet (max 10,
+  labelled, unverified facets inconclusive, truncation labelled);
+  legacy non-EIP-1967 proxies (e.g. USDC FiatTokenProxy) are
+  labelled via `implementation()` only with independent
+  delegatecall evidence, so ordinary contracts are not mislabelled.
+  Corpus: the original audit-4 103-case corpus was not preserved, so
+  an equivalent labelled 103-case corpus (50 vulnerable / 53 safe,
+  all languages) was rebuilt and measured through the full scan
+  path: 48/50 vulnerable detected and 47/53 safe clean before this
+  batch, **50/50 and 53/53 after** fixing the proven FN/FP classes
+  (Aptos public AdminCap claim, FunC unguarded set_code branch,
+  deadline-vs-randomness, bound timelock execute, NEAR assert_eq
+  stored-owner guard, CosmWasm chain-admin migrate, Sui own-coin
+  split). Solidity cockroach on that corpus: 23/23 vulnerable
+  confirmed, 0/24 safe confirmed. Test suite: 395 tests.
 - Python 3.11 compatibility (v1.6.5): two f-strings used nested
   same-quote syntax (PEP 701, Python 3.12+) that made `app.py` a
   SyntaxError on Python 3.11, failing CI import; rewritten with

@@ -1212,6 +1212,74 @@ def _deep_audit_impl(src):
         body_all = _body_plus_helpers(c, f)
         return "_mint(" in body_all or "_burn(" in body_all
 
+    def _timelock_execute(c, f):
+        """True for a genuine timelock execute step, not a bypass:
+        no caller-chosen arguments, an eta that must be set and
+        reached (eta != 0 && block.timestamp >= eta) checked before
+        the write, and every sensitive value copied from a pending
+        state variable whose only public writers are guarded (the
+        queue). A direct setter taking the new value as a parameter,
+        or copying a pending value anyone can queue, is a bypass."""
+        if (f.params or "").strip():
+            return False
+        body = _body_plus_helpers(c, f)
+        if re.search(r"_mint\s*\(|_burn\s*\(|\.call\b|delegatecall|"
+                     r"selfdestruct|\.transfer\s*\(", body):
+            return False
+        eta_vars = [v for v in c.state_vars
+                    if re.search(r"eta|queued|unlock|executeAfter|"
+                                 r"readyAt", v, re.I)]
+        eta_at = None
+        for v in eta_vars:
+            ev = re.escape(v)
+            if re.search(r"\b" + ev + r"\b(?:\[[^\]]*\])?\s*"
+                         r"(?:!=\s*0|>\s*0)", body):
+                m = re.search(r"block\.timestamp\s*>=\s*" + ev + r"\b|"
+                              r"\b" + ev + r"\b(?:\[[^\]]*\])?\s*"
+                              r"<=\s*block\.timestamp", body)
+                if m:
+                    # eta itself must be set by guarded code only
+                    # (this function clearing it is fine).
+                    eta_writers = [
+                        g for g in c.functions
+                        if g.public and g is not f
+                        and g.name != "constructor"
+                        and any(w == v for w, _p, _cat in g.writes_all)]
+                    if eta_writers and all(g.guarded
+                                           for g in eta_writers):
+                        eta_at = m.start()
+                        break
+        if eta_at is None:
+            return False
+        targets = [var for var, _p, cat in f.writes_all
+                   if cat and var not in eta_vars]
+        if not targets:
+            return False
+        for var in targets:
+            m = re.search(r"\b" + re.escape(var) +
+                          r"\b(?:\[[^\]]*\])?\s*=\s*"
+                          r"([A-Za-z_]\w*)(?:\[[^\]]*\])?\s*;", body)
+            if not m or m.start() < eta_at:
+                return False
+            pending = m.group(1)
+            if pending == var or pending not in c.state_vars:
+                return False
+            # This function may only clear the pending value.
+            for am in re.finditer(
+                    r"\b" + re.escape(pending) +
+                    r"\b(?:\[[^\]]*\])?\s*=\s*([^;]+);", body):
+                if am.group(1).strip() != "0":
+                    return False
+            pending_writers = [
+                g for g in c.functions
+                if g.public and g is not f
+                and g.name != "constructor"
+                and any(w == pending for w, _p, _cat in g.writes_all)]
+            if not pending_writers or not all(
+                    g.guarded for g in pending_writers):
+                return False
+        return True
+
     # self-call targets: require(msg.sender == address(this))
     _self_rx = re.compile(
         r"msg\.sender\s*==\s*address\s*\(\s*this\s*\)|"
@@ -1358,6 +1426,12 @@ def _deep_audit_impl(src):
                        for g in c.functions))
         has_timelock = _timelock_cache[id(c)]
         sens_vars = [var for var, _p, cat in f.writes_all if cat]
+        if has_timelock and sens_vars and not f.guarded and \
+                _timelock_execute(c, f):
+            # Permissionless execute of a value bound by the guarded
+            # queue + eta: the timelock is the guard.
+            f.guarded = True
+            continue
         if (has_timelock and sens_vars and not f.guarded
                 and not re.match(r"queue|execute|schedule|cancel",
                                  f.name)):
@@ -2448,6 +2522,18 @@ def _rust_guarded(f, local_names=()):
         if "stored" in kinds and kinds & {"authed", "other"} \
                 and ok(m.start()):
             return True
+    # assert_eq!(env::predecessor_account_id(), self.owner, "only
+    # owner") — NEAR's canonical guard. The authenticated identity
+    # must equal a STORED identity: predecessor compared to a
+    # caller-supplied parameter (assert_eq!(predecessor, owner)
+    # where owner is a parameter) binds nobody and stays unguarded.
+    for m in re.finditer(r"\b(?:assert_eq!|ensure_eq!)\s*\(", body):
+        pend = _match(body, m.end() - 1, "(", ")")
+        sides = _split_top(body[m.end():pend])
+        if len(sides) >= 2 and \
+                {classify(sides[0]), classify(sides[1])} == \
+                {"authed", "stored"} and ok(m.start()):
+            return True
     # comparisons authenticated vs stored
     for m in re.finditer(
             r"([A-Za-z_][\w\.]*(?:\([^)]*\))?)\s*(==|!=)\s*"
@@ -2571,6 +2657,19 @@ def _deep_audit_rust_impl(src):
     _local_names = {f.name for f in fns}
     _g_link(fns, _RUST_GUARD,
             guard_fn=lambda f: _rust_guarded(f, _local_names))
+    # CosmWasm migrate is a chain-admin-only entry point: only the
+    # contract admin recorded on-chain can trigger it (and with no
+    # admin it is unreachable), so its sensitive writes are not an
+    # unguarded surface. Execute handlers get no such pass — they
+    # must check info.sender themselves. Marked after _g_link so a
+    # public execute handler calling migrate() cannot inherit it.
+    _is_cosmwasm = bool(re.search(
+        r"cosmwasm_std|cosmwasm_schema|DepsMut|MessageInfo|"
+        r"#\[entry_point\]", stripped))
+    if _is_cosmwasm:
+        for f in fns:
+            if f.name == "migrate" and "DepsMut" in f.params:
+                f.guarded = True
     findings, seen = [], set()
     if _skipped:
         findings.append(_partial_finding(
@@ -2587,7 +2686,9 @@ def _deep_audit_rust_impl(src):
         f.writes = _sens_writes(f.body_all)
     writers = {}
     for f in fns:
-        if f.public:
+        # Chain-admin migrate is not a paired-setter counterpart:
+        # an unguarded execute writer is a plain sensitive write.
+        if f.public and not (_is_cosmwasm and f.name == "migrate"):
             for var in sorted(set(f.writes)):  # deterministic order
                 writers.setdefault(var, []).append(f)
 
@@ -2855,6 +2956,34 @@ def _move_guarded(f, local_names=()):
     return False
 
 
+def _move_cap_hands_out(f, cap=None):
+    """True when f hands a capability to its caller: returns it,
+    transfers it to the sender / a caller-supplied recipient, or
+    (Aptos) move_to() publishes it under a signer/account
+    parameter. Transfer/move_to to a hardcoded module/admin
+    address hands it to nobody calling — not a factory."""
+    param_names = set(_move_param_types(f))
+    if cap and cap in f.header.split(")", 1)[-1]:
+        return True
+    if not cap and re.search(r"\)\s*:\s*\w*Cap\b", f.header):
+        return True
+    for m in re.finditer(r"\bmove_to\s*\(\s*&?\s*([A-Za-z_]\w*)\s*,",
+                         f.body):
+        if m.group(1) in param_names:
+            return True
+    for m in re.finditer(r"transfer::(public_)?transfer\s*\(|"
+                         r"public_transfer\s*\(", f.body):
+        pend = _match(f.body, m.end() - 1, "(", ")")
+        args = _split_top(f.body[m.end():pend])
+        recipient = args[-1] if len(args) >= 2 else ""
+        if re.search(r"tx_context::sender\s*\(|\bsender\b",
+                     recipient) or any(
+                re.search(r"\b" + re.escape(p) + r"\b", recipient)
+                for p in param_names):
+            return True
+    return False
+
+
 def _deep_audit_move_impl(src, aptos=False):
     stripped = strip_comments_strings(src or "")
     lines = _Lines(stripped)
@@ -2917,9 +3046,7 @@ def _deep_audit_move_impl(src, aptos=False):
         for cap in list(cap_types):
             constructs = re.search(
                 r"\b" + re.escape(cap) + r"\s*(\{|\()", f.body)
-            hands_out = cap in f.header.split(")", 1)[-1] or \
-                re.search(r"transfer::(public_)?transfer|"
-                          r"public_transfer|transfer\s*\(", f.body)
+            hands_out = _move_cap_hands_out(f, cap)
             if constructs and hands_out:
                 cap_types.discard(cap)
                 factory_fns.add(id(f))
@@ -3002,7 +3129,8 @@ def _deep_audit_move_impl(src, aptos=False):
                 re.match(r"setup|initialize|init_module|bootstrap",
                          f.name)
                 and re.search(r"\w*Cap\s*(\{|\()|transfer::"
-                              r"(public_)?transfer[^;]*Cap", body)):
+                              r"(public_)?transfer[^;]*Cap", body)
+                and _move_cap_hands_out(f)):
             add(("move-setup", f.name), "deep-move-public-init",
                 f"Deep audit: {f.name}() is a public capability "
                 "factory/setup — anyone can obtain the admin cap",
@@ -3177,7 +3305,11 @@ def _deep_audit_ton_impl(src):
                              raw))
     stripped = strip_comments_strings(raw)
     if not is_tact:
-        stripped = re.sub(r";[^\n]*", "", stripped)  # FunC ;; comments
+        # FunC ;; comments only: a single ";" terminates a statement,
+        # stripping from it deleted the rest of the line (one-line /
+        # minified recv_internal lost its later op branches, e.g. an
+        # unguarded op::upgrade set_code after a guarded branch).
+        stripped = re.sub(r";;[^\n]*", "", stripped)
     lines = _Lines(stripped)
     fns = []
     if is_tact:
@@ -3247,6 +3379,31 @@ def _deep_audit_ton_impl(src):
                         header=" ".join(seg[:120].split())[:200])
                     if prelude_guarded:
                         f.guarded = True
+                    else:
+                        # The op dispatch `if (op == ...) { ... }`
+                        # is not an optional guard: a sender check
+                        # inside the branch block runs on every
+                        # entry to this segment. Evaluate the block
+                        # contents (with the prelude, for sender
+                        # aliases); nested conditionals inside the
+                        # block still count as conditional. A
+                        # privileged fallthrough after the block is
+                        # reachable without the branch guard, so it
+                        # keeps the segment unguarded.
+                        brace = seg.find("{")
+                        if brace != -1 and re.fullmatch(
+                                r"if\s*\(\s*op\s*==\s*(?:op::)?"
+                                r"(?:[A-Za-z_]\w*|0x[0-9a-fA-F]+)\s*\)\s*",
+                                seg[:brace]):
+                            bend = _match(seg, brace, "{", "}")
+                            inner, rest = seg[brace + 1:bend], \
+                                seg[bend + 1:]
+                            if _ton_body_guarded(prelude + "\n" + inner) \
+                                    and not re.search(
+                                        r"set_code|set_data|"
+                                        r"send_raw_message|nativeSetCode",
+                                        rest):
+                                f.guarded = True
                     fns.append(f)
         # other FunC functions as helpers
         for m in re.finditer(

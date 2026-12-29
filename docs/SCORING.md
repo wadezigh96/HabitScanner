@@ -2,7 +2,7 @@
 
 HabitScanner scores are designed to be hard to game and honest about
 what was actually checked. This document describes the rules as
-implemented in `app.py` (v1.1.0 calibration, current in v1.6.5).
+implemented in `app.py` (v1.1.0 calibration, current in v1.7.0).
 
 ## The score
 
@@ -93,7 +93,8 @@ usually carries higher confidence than the pattern it replaces, so
 some scores can move between versions — that is the same risk being
 counted with better evidence, not a new risk appearing. The
 access-matrix / fund-flow summaries in meta do not affect the
-score. Cockroach-agent verdicts (Solidity source, local simulation:
+score. Cockroach-agent verdicts (Solidity, Rust, Move and TON source,
+local simulation:
 confirmed / blocked / inconclusive per finding, with a scope note
 when verdicts cover a proxy implementation rather than the shell)
 are reported in meta and likewise add no extra deduction — they

@@ -411,7 +411,7 @@ class EnvFallback(unittest.TestCase):
             self.assertEqual(app._env_int("X_TEST", 30, 1, 100), 30)
         with mock.patch.dict(os.environ, {"X_TEST": "99999"}):
             self.assertEqual(app._env_int("X_TEST", 30, 1, 100), 100)
-        self.assertEqual(app.VERSION, "1.6.5")
+        self.assertEqual(app.VERSION, "1.7.0")
 
 
 class HttpFraming(unittest.TestCase):

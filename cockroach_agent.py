@@ -99,6 +99,7 @@ _ID_FAMILY = [
     ("blacklist", "blacklist"), ("vrf-callback", "auth"),
     ("close-recipient", "withdraw"),
     ("wrapping-arithmetic", "credit"),
+    ("unchecked-arithmetic", "credit"),
     ("permit-no-deadline", "signature"),
     ("signature-nonce", "signature"),
     ("signature-amount", "signature"),
@@ -113,6 +114,17 @@ _ID_FAMILY = [
     ("unguarded-withdraw", "withdraw"), ("unguarded-burn", "burn"),
     ("auth-bypass", "auth"), ("role-bypass", "auth"),
     ("timelock-bypass", "auth"), ("paired", "auth"),
+    # non-Solidity scanner ids (app.py / deep_audit.py)
+    ("unprotected-init", "initialize"), ("init-if-needed", "initialize"),
+    ("missing-require-auth", "auth"), ("missing-sender-check", "auth"),
+    ("no-predecessor", "auth"), ("unchecked-predecessor", "auth"),
+    ("signer-not-enforced", "auth"), ("no-signer-check", "auth"),
+    ("missing-owner-check", "auth"),
+    ("cap-has-store", "auth"), ("shared-cap", "auth"),
+    ("copyable", "auth"), ("set-code", "upgrade"),
+    ("drain-mode", "withdraw"), ("migrate-entry", "upgrade"),
+    ("public-entry-transfer", "auth"), ("signer-auth", "auth"),
+    ("sender-auth", "auth"),
     ("sensitive-write", "auth"), ("unguarded-setter", "auth"),
     ("guard-after-call", "auth"), ("tx-origin", "auth"),
     ("unguarded-handler", "auth"), ("unguarded", "auth"),
@@ -451,6 +463,25 @@ def _gate_fee_bound(c, f):
     body = f.body_all or f.body
     if _has(body, r"require\s*\([^)]*(<=|<)\s*\d|MAX_FEE|_MAX|cap"):
         return True, "fee setter enforces an upper bound"
+    # Timelock execute shape: setFee() takes no value argument and
+    # copies a pending value that a guarded queue() bounded before
+    # storing it. The bound lives in queue(), not here — that is a
+    # defense, not a confiscatory-fee path (corpus103 timelock).
+    if not re.search(r"uint\d*\s+\w+", f.params or ""):
+        m = re.search(r"\bfee\s*=\s*(pending\w*)\b", body)
+        if m and c is not None:
+            pending = m.group(1)
+            for g in c.functions:
+                if g is f or not g.guarded:
+                    continue
+                gbody = g.body_all or g.body
+                if re.search(r"\b" + re.escape(pending) +
+                             r"\s*=", gbody) and _has(
+                        gbody, r"require\s*\([^)]*(<=|<)\s*\d|"
+                               r"MAX_FEE|_MAX"):
+                    return True, ("fee value is bound-checked in the "
+                                  "guarded queue() before being "
+                                  "stored as " + pending)
     return False, "fee setter has no upper bound"
 
 
@@ -570,10 +601,12 @@ def probe_source(source, findings=None, language="solidity",
     """
     findings = findings or []
     results, seen = [], set()
-    if language != "solidity" or not (source or "").strip():
-        # Non-Solidity: only finding-shaped scenarios, honestly labelled
-        # inconclusive unless the family is known — the structural
-        # model here is Solidity-shaped, so do not invent a verdict.
+    lang = _LANG_ALIASES.get((language or "").strip().lower())
+    if not (source or "").strip() or \
+            (language != "solidity" and lang is None):
+        # No source, or a language with no structural model here:
+        # finding-shaped scenarios only, honestly inconclusive —
+        # never invent a verdict.
         for fd in findings[:MAX_PROBES]:
             fam = _family(fd.get("id"))
             if not fam:
@@ -583,8 +616,8 @@ def probe_source(source, findings=None, language="solidity",
                 "finding_id": fd.get("id"), "family": fam,
                 "scenario": title, "target_function": None,
                 "actor": ACTOR, "preconditions": list(pre),
-                "plan": ["structural model is Solidity-shaped; "
-                         f"{language} defense gate not simulated"],
+                "plan": [f"no {language} defense gate could be "
+                         "located/simulated from the source given"],
                 "steps": [], "verdict": "inconclusive",
                 "expected_impact": impact,
                 "evidence": fd.get("evidence") or "",
@@ -595,6 +628,9 @@ def probe_source(source, findings=None, language="solidity",
 
     prev = _da._set_deadline(deadline)
     try:
+        if lang is not None:
+            hint = "aptos" if "aptos" in (language or "") else None
+            return _probe_generic(source, findings, lang, hint)
         return _probe_solidity(source, findings, results, seen)
     except _da._DeadlineExceeded:
         out = _pack(results, partial=True)
@@ -675,3 +711,941 @@ def _pack(results, partial=False):
         "summary": summary,
         "results": results,
     }
+
+
+# ------------------------------------------------- non-Solidity probing
+# Rust (Anchor / NEAR / Soroban / CosmWasm), Move (Sui / Aptos) and
+# TON (Tact / FunC). Same contract as the Solidity model: confirmed =
+# modelled defense absent/bypassable and the simulated transition
+# succeeds; blocked = defense present on this path; inconclusive =
+# target/action/defense could not be located, nothing claimed.
+# Guard evaluation is binding-aware (reusing deep_audit's parsers):
+# a guard compared against a caller-supplied parameter (Soroban
+# `admin.require_auth()`, CosmWasm `info.sender != admin`, NEAR
+# `predecessor == owner` param, Move `signer == admin` param, Tact
+# `ctx.sender == msg.owner`, Anchor constraint signer==signer) binds
+# nobody and is a confirmed bypass, while a guard bound to stored
+# state / a non-copyable capability with no public factory blocks.
+# Own-balance withdraw/burn is defended by accounting, never
+# confirmed. app.py currently only calls probe_source for Solidity;
+# language values accepted here are the deep-audit / scanner kinds
+# ("rust", "move", "ton" plus near_source / soroban_source /
+# cosmwasm_source / ton_source / sui-move / aptos-move aliases).
+
+_LANG_ALIASES = {
+    "rust": "rust", "anchor": "rust", "solana": "rust",
+    "near": "rust", "near_source": "rust", "soroban": "rust",
+    "soroban_source": "rust", "cosmwasm": "rust",
+    "cosmwasm_source": "rust", "injective": "rust",
+    "move": "move", "sui": "move", "sui-move": "move",
+    "aptos": "move", "aptos-move": "move",
+    "ton": "ton", "ton_source": "ton", "ton-tact": "ton",
+    "ton-func": "ton", "tact": "ton", "func": "ton",
+}
+
+_UNMODELLED = ("oracle", "signature", "allowance", "reentrancy",
+               "blacklist", "fee")
+
+
+class _Entry:
+    __slots__ = ("f", "dialect", "guarded", "guard_evidence",
+                 "shadow", "factory", "private_init", "cap_types")
+
+    def __init__(self, f, dialect):
+        self.f = f
+        self.dialect = dialect
+        self.guarded = bool(f.guarded)
+        self.guard_evidence = ""
+        self.shadow = None
+        self.factory = False
+        self.private_init = False
+        self.cap_types = []
+
+    @property
+    def name(self):
+        return self.f.name
+
+    @property
+    def body(self):
+        return self.f.body_all or self.f.body or ""
+
+
+def _param_names(params):
+    names = []
+    for seg in _da._split_top(params or ""):
+        m = re.match(r"\s*(?:mut\s+)?([A-Za-z_]\w*)\s*:", seg)
+        if m and m.group(1) not in ("self", "ctx", "env", "deps",
+                                    "info"):
+            names.append(m.group(1))
+    return names
+
+
+def _rust_dialect(src):
+    if re.search(r"anchor_lang|#\[program\]|derive\(Accounts\)|"
+                 r"Context\s*<", src):
+        return "anchor"
+    if re.search(r"near_sdk|#\[near_bindgen\]|predecessor_account_id",
+                 src):
+        return "near"
+    if re.search(r"soroban_sdk|#\[contractimpl\]|require_auth", src):
+        return "soroban"
+    if re.search(r"cosmwasm_std|MessageInfo|info\.sender|DepsMut",
+                 src):
+        return "cosmwasm"
+    return "rust"
+
+
+def _rust_guard_eval(f, structs, local_names, dialect):
+    """(guarded, evidence, shadow_reason) for one Rust function."""
+    body, body_all = f.body or "", f.body_all or f.body or ""
+    params = _param_names(f.params)
+    shadow = None
+    for p in params:
+        if re.search(r"\b" + re.escape(p) + r"\.require_auth\s*\(",
+                     body):
+            shadow = (f"require_auth() is called on the caller-"
+                      f"supplied parameter `{p}`, not on the stored "
+                      "admin: the attacker passes their own address "
+                      "and authorizes themselves")
+        if re.search(r"info\.sender\s*(==|!=)\s*&?\s*" +
+                     re.escape(p) + r"\b|\b" + re.escape(p) +
+                     r"\s*(==|!=)\s*&?\s*info\.sender", body):
+            shadow = (f"info.sender is compared to the caller-"
+                      f"supplied parameter `{p}`, not to the stored "
+                      "config admin")
+        if re.search(r"predecessor_account_id\(\)\s*(==|!=)\s*&?\s*" +
+                     re.escape(p) + r"\b", body):
+            shadow = (f"predecessor is compared to the caller-"
+                      f"supplied parameter `{p}`, not to the stored "
+                      "owner")
+    # Anchor accounts-struct binding quality
+    real_bound, shadow_constraint = False, False
+    st = getattr(f, "_accounts", None)
+    if st:
+        signers = set(st.get("signer_fields") or [])
+        for fname, finfo in (st.get("fields") or {}).items():
+            attr = finfo.get("attr") or ""
+            m = re.search(r"has_one\s*=\s*(\w+)", attr)
+            if m and m.group(1) in signers:
+                real_bound = True
+            cm = re.search(r"constraint\s*=\s*([^,]+(?:,[^)]*)?)",
+                           attr)
+            if cm:
+                expr = cm.group(1)
+                stored_ref = any(
+                    re.search(r"\b" + re.escape(fn2) +
+                              r"\.(authority|admin|owner)\b", expr)
+                    and "Account" in (fi2.get("type") or "")
+                    for fn2, fi2 in (st.get("fields") or {}).items())
+                signer_ref = any(
+                    re.search(r"\b" + re.escape(s) + r"\b", expr)
+                    for s in signers)
+                if stored_ref and signer_ref:
+                    real_bound = True
+                elif signer_ref and re.search(
+                        r"authority|admin|owner", expr):
+                    shadow_constraint = True
+        if signers and not real_bound and not shadow_constraint:
+            shadow = shadow or (
+                "a Signer account is present but never bound to the "
+                "stored authority (no has_one / constraint against "
+                "state): any signer satisfies it")
+    if shadow_constraint:
+        shadow = ("Anchor constraint compares signer accounts to "
+                  "each other, not to the stored authority in state: "
+                  "the attacker supplies both")
+    # supplementary real guards deep_audit's comparison scan misses
+    supplementary = None
+    if "#[private]" in (f.attrs or ""):
+        supplementary = "#[private]: only the contract itself can call"
+    if re.search(r"storage[^\n;]*\.get[^\n;]*"
+                 r"(ADMIN|Admin|admin)[^\n;]*\.require_auth\s*\(",
+                 body):
+        supplementary = ("require_auth() on the admin loaded from "
+                         "contract storage")
+    for m in re.finditer(
+            r"(?:assert_eq!|ensure_eq!|require_eq!)\s*\(([^;]+)\)",
+            body):
+        args = m.group(1)
+        authed = re.search(r"info\.sender|predecessor_account_id",
+                           args)
+        stored = re.search(
+            r"self\.\w*(owner|admin|authority)|cfg\.|config\.|"
+            r"state\.(admin|owner|authority)|[A-Z][A-Z0-9_]*"
+            r"(ADMIN|OWNER)", args)
+        bare_param = any(re.search(r"(?<![\w.])" + re.escape(p) +
+                                   r"(?![\w.])", args)
+                         for p in params)
+        if authed and stored and not bare_param:
+            supplementary = ("authenticated sender compared to the "
+                             "stored admin/owner")
+    if supplementary is None and re.search(
+            r"(?:predecessor_account_id\(\)|info\.sender)\s*"
+            r"(?:==|!=)\s*&?\s*(?:self|cfg|config|state)\."
+            r"\w*(?:owner|admin|authority)\w*|"
+            r"(?:self|cfg|config|state)\.\w*(?:owner|admin|"
+            r"authority)\w*\s*(?:==|!=)\s*&?\s*"
+            r"(?:predecessor_account_id\(\)|info\.sender)", body):
+        supplementary = ("authenticated sender compared to the "
+                         "stored admin/owner field")
+    guarded = bool(f.guarded) or supplementary is not None
+    if shadow_constraint and not real_bound and supplementary is None \
+            and not _da._rust_guarded(f, local_names):
+        guarded = False
+    if guarded:
+        shadow = None
+    evidence = supplementary or ""
+    if guarded and not evidence:
+        if real_bound:
+            evidence = ("Anchor Signer bound to the stored authority "
+                        "(has_one / constraint against state)")
+        elif "predecessor_account_id" in body_all:
+            evidence = ("NEAR predecessor compared to the stored "
+                        "owner")
+        elif "require_auth" in body_all:
+            evidence = ("Soroban require_auth bound to the stored "
+                        "admin")
+        elif "info.sender" in body_all:
+            evidence = ("CosmWasm info.sender compared to the stored "
+                        "config admin")
+        else:
+            evidence = ("binding-aware guard present (stored identity "
+                        "/ capability)")
+    return guarded, evidence, shadow
+
+
+def _parse_rust(src, dialect):
+    stripped = _da.strip_comments_strings(src[:MAX_SOURCE])
+    lines = _da._Lines(stripped)
+    structs = _da._rust_accounts_structs(stripped)
+    fns = _da._rust_functions(stripped, lines)
+    fns, _total, skipped = _da._cap_fns(fns)
+    for f in fns:
+        if _da._RUST_GUARD.search(f.attrs):
+            f.guarded = True
+        cm = re.search(r"Context\s*<[^>]*?([A-Z]\w*)\s*"
+                       r"(?:<[^>]*>)?\s*>", f.params)
+        if cm and cm.group(1) in structs:
+            f._accounts = structs[cm.group(1)]
+            if structs[cm.group(1)]["bound_signer"]:
+                f.guarded = True
+    local_names = {f.name for f in fns}
+    _da._g_link(fns, _da._RUST_GUARD,
+                guard_fn=lambda f: _da._rust_guarded(f, local_names))
+    entries = []
+    for f in fns:
+        e = _Entry(f, dialect)
+        e.guarded, e.guard_evidence, e.shadow = _rust_guard_eval(
+            f, structs, local_names, dialect)
+        entries.append(e)
+    return entries, skipped > 0
+
+
+def _parse_move(src, dialect):
+    stripped = _da.strip_comments_strings(src[:MAX_SOURCE])
+    lines = _da._Lines(stripped)
+    cap_types = {"TreasuryCap", "AdminCap", "UpgradeCap", "MintCap",
+                 "BurnCap", "PauseCap"}
+    invalid_caps = {}
+    for m in re.finditer(
+            r"struct\s+([A-Za-z_]\w*)\s*(?:<[^>{]*>)?\s*"
+            r"(?:has\s+([^{;]+))?", stripped):
+        name, abilities = m.group(1), m.group(2) or ""
+        if name.endswith("Cap"):
+            if re.search(r"\b(copy|drop)\b", abilities):
+                cap_types.discard(name)
+                invalid_caps[name] = (
+                    f"{name} has copy/drop abilities: it can be "
+                    "fabricated/copied by anyone, so taking it as a "
+                    "parameter proves nothing")
+            else:
+                cap_types.add(name)
+    shared_caps = set(re.findall(
+        r"(?:public_)?share_object\s*\(\s*([A-Za-z_]\w*Cap)\b",
+        stripped))
+    fns = []
+    rx = re.compile(
+        r"(?P<vis>public(?:\s*\(\s*(?:entry|package|friend)\s*\))?"
+        r"\s+)?(?P<entry>entry\s+)?fun\s+(?P<name>[A-Za-z_]\w*)\s*"
+        r"(?:<[^>{;]*>)?\s*\(")
+    for m in rx.finditer(stripped):
+        pstart = m.end() - 1
+        pend = _da._match(stripped, pstart, "(", ")")
+        params = stripped[pstart + 1:pend]
+        j, brace = pend + 1, None
+        while j < len(stripped) and j < pend + 400:
+            if stripped[j] == "{":
+                brace = j
+                break
+            if stripped[j] == ";":
+                break
+            j += 1
+        if brace is None:
+            continue
+        bend = _da._match(stripped, brace, "{", "}")
+        vis = m.group("vis") or ""
+        public = bool(m.group("entry")) or (
+            bool(vis) and "package" not in vis and "friend" not in vis)
+        fns.append(_da._GFn(
+            name=m.group("name"), public=public, params=params,
+            body=stripped[brace + 1:bend],
+            line=lines.no(m.start()), end_line=lines.no(bend),
+            header=" ".join(stripped[m.start():brace].split())[:200]))
+    fns, _total, skipped = _da._cap_fns(fns)
+    local_names = {f.name for f in fns}
+    factory_ids = set()
+    for f in fns:
+        if not f.public:
+            continue
+        if any(t in cap_types
+               for t in re.findall(r"\b([A-Z]\w*)\b", f.params)):
+            continue
+        if _da._move_guarded(f, local_names):
+            continue
+        for cap in list(cap_types):
+            constructs = re.search(r"\b" + re.escape(cap) +
+                                   r"\s*(\{|\()", f.body)
+            hands_out = cap in f.header.split(")", 1)[-1] or \
+                re.search(r"transfer::(public_)?transfer|"
+                          r"public_transfer|transfer\s*\(", f.body)
+            if constructs and hands_out:
+                cap_types.discard(cap)
+                invalid_caps[cap] = (
+                    f"a public factory ({f.name}()) creates and hands "
+                    f"out {cap} with no cap/sender check: anyone can "
+                    "obtain the capability")
+                factory_ids.add(id(f))
+    for f in fns:
+        if any(t in cap_types
+               for t in re.findall(r"\b([A-Z]\w*)\b", f.params)):
+            f.guarded = True
+    _da._g_link(fns, _da._MOVE_GUARD,
+                guard_fn=lambda f: _da._move_guarded(f, local_names))
+    entries = []
+    for f in fns:
+        e = _Entry(f, dialect)
+        e.factory = id(f) in factory_ids
+        e.cap_types = [t for t in re.findall(r"\b([A-Z]\w*Cap)\b",
+                                             f.params)]
+        params = _param_names(f.params)
+        for p in params:
+            if re.search(r"(?:signer::address_of\s*\([^)]*\)|"
+                         r"tx_context::sender\s*\([^)]*\))\s*==\s*" +
+                         re.escape(p) + r"\b", f.body or ""):
+                e.shadow = (f"signer/sender is compared to the "
+                            f"caller-supplied parameter `{p}`, not "
+                            "to a stored/constant admin")
+        for cap in e.cap_types:
+            if cap in invalid_caps:
+                e.shadow = invalid_caps[cap]
+            elif cap in shared_caps:
+                e.shadow = (f"{cap} is shared (share_object): anyone "
+                            "can pass a reference to it, so the cap "
+                            "parameter gates nothing")
+                if not _da._move_guarded(f, local_names):
+                    e.guarded = False
+        if e.guarded:
+            e.shadow = None
+            valid = [c for c in e.cap_types if c in cap_types
+                     and c not in shared_caps]
+            if valid:
+                e.guard_evidence = (
+                    f"capability parameter {valid[0]} (non-copyable, "
+                    "no public factory): caller must own the cap")
+            elif "signer::address_of" in e.body:
+                e.guard_evidence = (
+                    "Aptos signer compared to stored/constant admin "
+                    "or capability resource at the signer address")
+            elif "tx_context::sender" in e.body:
+                e.guard_evidence = ("sender compared to stored/"
+                                    "constant admin")
+            else:
+                e.guard_evidence = ("binding-aware guard present "
+                                    "(capability / stored identity)")
+        entries.append(e)
+    return entries, skipped > 0
+
+
+def _parse_ton(src, dialect):
+    raw = src[:MAX_SOURCE]
+    is_tact = dialect == "tact" or bool(re.search(
+        r"contract\s+\w+\s*(with|{)|import\s+\"@stdlib", raw))
+    stripped = _da.strip_comments_strings(raw)
+    if not is_tact:
+        stripped = re.sub(r";[^\n]*", "", stripped)
+    lines = _da._Lines(stripped)
+    fns = []
+    if is_tact:
+        for m in re.finditer(
+                r"\b(receive|init)\s*\(\s*([^)]*)\)\s*"
+                r"(?::\s*[^{]+)?\{", stripped):
+            brace = m.end() - 1
+            bend = _da._match(stripped, brace, "{", "}")
+            kind = m.group(1)
+            arg = raw[m.start(2):m.end(2)].strip()
+            if kind == "init":
+                name, public = "init", False
+            else:
+                name = "receive(" + (arg.split(":")[-1].strip()
+                                     .strip('"') or "msg") + ")"
+                public = True
+            fns.append(_da._GFn(
+                name=name, public=public, params=arg,
+                body=stripped[brace + 1:bend],
+                line=lines.no(m.start()), end_line=lines.no(bend),
+                header=" ".join(stripped[m.start():brace].split())
+                [:200]))
+        for m in re.finditer(
+                r"\bfun\s+([A-Za-z_]\w*)\s*\(([^)]*)\)\s*"
+                r"(?::\s*[^{]+)?\{", stripped):
+            brace = m.end() - 1
+            bend = _da._match(stripped, brace, "{", "}")
+            fns.append(_da._GFn(
+                name=m.group(1), public=False, params=m.group(2),
+                body=stripped[brace + 1:bend],
+                line=lines.no(m.start()), end_line=lines.no(bend),
+                header=" ".join(stripped[m.start():brace].split())
+                [:200]))
+    else:
+        m = re.search(r"\brecv_internal\s*\([^)]*\)\s*"
+                      r"(?:impure\s*)?\{", stripped)
+        if m:
+            brace = m.end() - 1
+            bend = _da._match(stripped, brace, "{", "}")
+            body = stripped[brace + 1:bend]
+            base = brace + 1
+            branches = list(re.finditer(
+                r"if\s*\(\s*op\s*==\s*(?:op::)?"
+                r"([A-Za-z_]\w*|0x[0-9a-fA-F]+)", body))
+            if not branches:
+                fns.append(_da._GFn(
+                    name="recv_internal", public=True, params="",
+                    body=body, line=lines.no(m.start()),
+                    end_line=lines.no(bend),
+                    header="recv_internal(...)"))
+            else:
+                prelude = body[:branches[0].start()]
+                prelude_guarded = _da._ton_body_guarded(prelude) or \
+                    bool(re.search(
+                        r"equal_slices\s*\(\s*sender_address\s*,"
+                        r"\s*(admin_address|owner_address)\s*\)|"
+                        r"sender_address\s*==\s*"
+                        r"(admin_address|owner_address)", prelude)) \
+                    and not re.search(
+                        r"(admin_address|owner_address)\s*=\s*"
+                        r"[^\n]*load", prelude)
+                for idx, b in enumerate(branches):
+                    seg_end = (branches[idx + 1].start()
+                               if idx + 1 < len(branches)
+                               else len(body))
+                    seg = body[b.start():seg_end]
+                    f = _da._GFn(
+                        name="recv_internal:" + b.group(1),
+                        public=True, params="", body=seg,
+                        line=lines.no(base + b.start()),
+                        end_line=lines.no(base + seg_end),
+                        header=" ".join(seg[:120].split())[:200])
+                    if prelude_guarded:
+                        f.guarded = True
+                    fns.append(f)
+        for m in re.finditer(
+                r"(?:^|\n)\s*(?:\(\)|int|slice|cell|builder|tuple)\s+"
+                r"([A-Za-z_]\w*)\s*\(([^)]*)\)\s*(?:impure\s*)?\{",
+                stripped):
+            if m.group(1) in ("recv_internal", "recv_external"):
+                continue
+            brace = m.end() - 1
+            bend = _da._match(stripped, brace, "{", "}")
+            fns.append(_da._GFn(
+                name=m.group(1), public=False, params=m.group(2),
+                body=stripped[brace + 1:bend],
+                line=lines.no(m.start()), end_line=lines.no(bend),
+                header=" ".join(stripped[m.start():brace].split())
+                [:200]))
+    fns, _total, skipped = _da._cap_fns(fns)
+    local_names = {f.name for f in fns}
+    _da._g_link(fns, _da._TON_GUARD,
+                guard_fn=lambda f: _da._ton_guarded(f, local_names))
+    entries = []
+    for f in fns:
+        e = _Entry(f, "tact" if is_tact else "func")
+        e.private_init = (f.name == "init" and not f.public)
+        body = f.body or ""
+        loaded = set(re.findall(
+            r"\b([A-Za-z_]\w*)\s*=(?!=)\s*[^;\n]*"
+            r"(?:load_|in_msg_body|msg\.)", body))
+        shadow = None
+        if re.search(r"(?:ctx\.sender|sender\s*\(\s*\))\s*==\s*"
+                     r"\w+\.(owner|admin|authority)\b", body) and \
+                not re.search(r"(?:ctx\.sender|sender\s*\(\s*\))\s*"
+                              r"==\s*self\.", body):
+            shadow = ("sender is compared to a message field "
+                      "(msg.owner/admin), which the attacker chooses, "
+                      "not to the stored owner")
+        for var in loaded:
+            if re.search(r"(?:sender_address|ctx\.sender)\s*==\s*" +
+                         re.escape(var) + r"\b|equal_slices\s*\([^)]*"
+                         r"sender_address\s*,\s*" + re.escape(var) +
+                         r"\b", body):
+                shadow = (f"sender is compared to `{var}`, loaded "
+                          "from the message body: the attacker "
+                          "supplies both sides")
+        real = bool(re.search(
+            r"(?:ctx\.sender|sender\s*\(\s*\))\s*==\s*self\."
+            r"(owner|admin|authority)|self\.(owner|admin|authority)"
+            r"\s*==\s*(?:ctx\.sender|sender\s*\(\s*\))|"
+            r"equal_slices\s*\(\s*sender_address\s*,\s*"
+            r"(admin_address|owner_address)\s*\)", body)) and \
+            not ({"admin_address", "owner_address"} & loaded)
+        if shadow and not real:
+            e.guarded = False
+            e.shadow = shadow
+        if e.guarded:
+            e.shadow = None
+            e.guard_evidence = (
+                "Tact ctx.sender/sender() compared to the stored "
+                "owner" if is_tact else
+                "FunC sender_address (message header) compared to "
+                "the stored admin")
+        entries.append(e)
+    return entries, skipped > 0
+
+
+# ------------------------------------------------------- action model
+def _sens_writes_g(e):
+    body = e.body
+    out = list(_da._sens_writes(body))
+    for m in re.finditer(
+            r"self\.([A-Za-z_]\w*)\s*(?:\+=|-=|=(?![=>]))", body):
+        if _da._SENS_FIELD.search(m.group(1)) or re.search(
+                r"total|supply|minted|balance", m.group(1), re.I):
+            out.append(m.group(1))
+    return out
+
+
+def _mint_action(e):
+    if "mint" in e.name.lower() and (_outflow_action(e)
+                                     or _sens_writes_g(e)
+                                     or re.search(
+                                         r"\b(TOTAL|SUPPLY|BALANCES?)"
+                                         r"\.save|storage[^\n;]*"
+                                         r"\.set[^\n;]*"
+                                         r"(Supply|supply|TOTAL)",
+                                         e.body)):
+        return True
+    return bool(re.search(
+        r"mint_to|coin::mint|::mint\s*\(|\.mint\s*\(|\bmint\s*\(|"
+        r"create_coin|total_?supply\s*\+=|supply\s*\+=|"
+        r"self\.totalSupply\s*\+=|minted\s*\+=", e.body, re.I))
+
+
+def _outflow_action(e):
+    return bool(re.search(
+        r"token::transfer|transfer_checked|coin::extract|"
+        r"coin::split|balance::(split|take)|public_transfer|"
+        r"transfer::(public_)?transfer|Promise::new|BankMsg::Send|"
+        r"send_raw_message|nativeSendMessage|\bsend\s*\(|"
+        r"lamports\(\)\.borrow_mut|try_borrow_mut_lamports|"
+        r"invoke_signed|cosmos_msg|bank_msg", e.body))
+
+
+def _auth_action(e):
+    return bool(_sens_writes_g(e)) or bool(re.search(
+        r"set_code\s*\(|nativeSetCode|update_current_contract_wasm|"
+        r"set_upgrade_authority|upgrade_authority\s*=", e.body))
+
+
+def _init_action(e):
+    return e.factory or bool(re.search(
+        r"\.(authority|admin|owner)\s*=|self\.(owner|admin)\s*=|"
+        r"storage[^\n;]*\.set[^\n;]*(ADMIN|Admin|admin|CONFIG|"
+        r"Config)|CONFIG\.save|state\.authority|"
+        r"\w*Cap\s*(\{|\(|::new)|transfer::(public_)?transfer"
+        r"[^;]*Cap", e.body)) or bool(_sens_writes_g(e))
+
+
+def _own_balance(e):
+    """Amount sourced from the caller's own balance / own coin /
+    own account (require_auth on the debited account). Pooled
+    vault/pool/treasury sources are not own-balance."""
+    body = e.body
+    pooled = bool(re.search(
+        r"(?:coin::extract|balance::(split|take)|coin::split)\s*"
+        r"\(\s*&?\s*(?:mut\s+)?\w*(pool|vault|treasury|reserve)|"
+        r"(pool|vault|treasury|reserve)\.(balance|amount)|"
+        r"account_balance|contract_balance", body, re.I))
+    if pooled:
+        return False
+    # Move: splitting a Coin/Balance the caller passed in
+    ptypes = {}
+    for seg in _da._split_top(e.f.params or ""):
+        m = re.match(r"\s*([A-Za-z_]\w*)\s*:\s*(.+)$", seg, re.S)
+        if m:
+            ptypes[m.group(1)] = m.group(2)
+    sources = re.findall(
+        r"(?:coin::split|coin::extract|balance::split|"
+        r"balance::take)\s*\(\s*&?\s*(?:mut\s+)?([A-Za-z_]\w*)",
+        body)
+    if sources and all(re.search(r"Coin|Balance",
+                                 ptypes.get(s, ""))
+                       for s in sources):
+        return True
+    # balance keyed by the authenticated caller
+    if re.search(
+            r"(balances?|bal|shares|deposits)\s*(\.get\s*\(|\[|"
+            r"\.load[^\n;]*,|\.may_load[^\n;]*,)[^\n;]*"
+            r"(predecessor|info\.sender|ctx\.sender|sender\s*\(\)|"
+            r"signer)", body, re.I):
+        return True
+    if re.search(r"self\.balances?\s*\.\s*get\s*\(\s*"
+                 r"(ctx\.sender|sender\s*\(\))", body):
+        return True
+    # Soroban/Aptos: debited account itself authorizes
+    for p in _param_names(e.f.params):
+        if re.search(r"\b" + re.escape(p) + r"\.require_auth\s*\(",
+                     body) and re.search(
+                r"balance|burn|transfer|withdraw", body, re.I) and \
+                re.search(r"\b(from|owner|sender|account)\b", p):
+            return True
+    return False
+
+
+def _pause_checked(e):
+    return bool(re.search(
+        r"check_not_paused|assert_not_paused|ensure_not_paused|"
+        r"require!?\s*\([^\n;]*!\s*[\w\.]*paused|"
+        r"assert!\s*\([^\n;]*!\s*[\w\.]*paused|"
+        r"if\s*\(?\s*[\w\.]*paused\s*\)?\s*\{?\s*"
+        r"(throw|return|panic|Err)|"
+        r"throw_unless\s*\([^\n;]*paused|"
+        r"nativeThrowUnless\s*\([^\n;]*paused|"
+        r"paused\s*==\s*false|!\s*self\.paused|"
+        r"require\s*\([^\n;]*!\s*self\.paused", e.body, re.I))
+
+
+_ALREADY_INIT = re.compile(
+    r"already|is_initialized|initialized\s*==\s*true|"
+    r"require!?\s*\(\s*!\s*[\w\.]*initialized|"
+    r"assert!\s*\([^\n;]*!\s*[\w\.]*initialized|"
+    r"storage[^\n;]*\.has\s*\(|contains_key|state_exists|"
+    r"CONFIG[^\n;]*exists|exists\s*\([^\n;]*(admin|ADMIN)|"
+    r"\.get\s*\([^\n;]*(ADMIN|Admin)[^\n;]*\)[^\n;]*is_some|"
+    r"try_load|load\s*\([^\n;]*\)\s*\.is_ok|"
+    r"if\s*\(?\s*self\.initialized", re.I)
+
+
+def _gate_generic(e, family, lang):
+    """(defense_present|None, evidence) for one entry point."""
+    name = e.name.lower()
+    if family in _UNMODELLED:
+        return None, (f"{family} defense is not modelled for "
+                      f"{lang}; nothing claimed")
+    if family == "initialize":
+        if e.private_init or (lang == "move" and name in
+                              ("init", "init_module")
+                              and not e.f.public):
+            return True, ("private init: runs once at publish/"
+                          "deploy, not externally callable")
+        if e.dialect == "cosmwasm" and name == "instantiate":
+            return True, ("CosmWasm instantiate is called once by "
+                          "the chain at deployment")
+        if "#[init]" in (e.f.attrs or "") or \
+                "#[private]" in (e.f.attrs or ""):
+            return True, ("NEAR #[init]/#[private]: re-initialization "
+                          "is rejected by the SDK")
+        st = getattr(e.f, "_accounts", None)
+        if st and st.get("init") and not st.get("init_if_needed"):
+            return True, ("Anchor `init` constraint: account is "
+                          "created once, re-run fails")
+        if _ALREADY_INIT.search(e.body):
+            return True, ("already-initialized check present "
+                          "(flag/storage existence)")
+        if e.guarded:
+            return True, e.guard_evidence
+        if lang == "move" and e.f.public and name in (
+                "init", "init_module", "setup", "initialize",
+                "bootstrap"):
+            return False, ("public/entry init: Move init must be "
+                           "private and run once at publish; a "
+                           "public init can be re-called to "
+                           "re-create capabilities/state")
+        if _init_action(e):
+            return False, (e.shadow or
+                           "public initializer writes authority/"
+                           "state with no init constraint, no "
+                           "already-initialized check and no guard: "
+                           "anyone can re-run it and take over")
+        return None, "initializer action could not be located"
+    if family == "pause":
+        if _pause_checked(e):
+            return True, "pause check present on this fund path"
+        return False, ("no pause check on this fund path while "
+                       "another path checks the paused flag")
+    if family == "withdraw":
+        if _own_balance(e):
+            return True, ("own-balance withdraw: amount sourced "
+                          "from the caller's own balance/coin "
+                          "(accounting defense)")
+        if e.guarded:
+            return True, e.guard_evidence
+        if _outflow_action(e) or re.search(
+                r"withdraw|sweep|drain|rescue", name):
+            return False, (e.shadow or
+                           "funds move out with no guard bound to "
+                           "a stored identity/capability")
+        return None, "withdraw outflow could not be located"
+    if family == "burn":
+        if _own_balance(e):
+            return True, ("own-balance burn: debited account "
+                          "authorizes / own coin")
+        if e.guarded:
+            return True, e.guard_evidence
+        if re.search(r"burn", name) or "burn" in e.body.lower():
+            return False, (e.shadow or
+                           "burn with no capability/signer guard")
+        return None, "burn action could not be located"
+    if family == "mint":
+        if e.guarded:
+            return True, e.guard_evidence
+        if _mint_action(e):
+            return False, (e.shadow or
+                           "mint reachable with no guard bound to "
+                           "a stored identity/capability")
+        return None, "mint action could not be located in the body"
+    if family == "upgrade":
+        if e.dialect == "cosmwasm" and name == "migrate":
+            return True, ("CosmWasm migrate is restricted by the "
+                          "chain to the contract admin")
+        if e.guarded:
+            return True, e.guard_evidence
+        if _auth_action(e) or re.search(r"upgrade|migrate|set_code",
+                                        name):
+            return False, (e.shadow or
+                           "upgrade/code replacement with no guard "
+                           "bound to a stored identity")
+        return None, "upgrade action could not be located"
+    if family == "fee-bound":
+        if e.guarded:
+            return True, e.guard_evidence
+        if re.search(r"(fee|tax)[^\n;]*(<=|<)\s*[\d_]+|MAX_FEE|"
+                     r"max_fee|require!?\s*\([^\n;]*fee[^\n;]*<=",
+                     e.body, re.I):
+            return True, "fee setter enforces an upper bound"
+        if _auth_action(e):
+            return False, (e.shadow or
+                           "fee setter unguarded with no upper bound")
+        return None, "fee write could not be located"
+    # auth / credit / sensitive-write / paired
+    if e.guarded:
+        return True, e.guard_evidence
+    if _auth_action(e) or _mint_action(e) or _outflow_action(e) or \
+            re.search(r"pause|unpause|set_|update_|change_|"
+                      r"configure", name):
+        return False, (e.shadow or
+                       "privileged action with no guard bound to a "
+                       "stored identity/capability")
+    return None, "privileged action could not be located"
+
+
+def _probe_family(e, lang):
+    """Sensitive entry point -> scenario family, or None."""
+    raw = e.name
+    inner = raw
+    m = re.match(r"receive\((\w+)\)", raw)
+    if m:
+        inner = m.group(1)
+    if ":" in raw:  # FunC recv_internal:op
+        inner = raw.split(":", 1)[1]
+    name = re.sub(r"^(execute_|handle_)", "", inner.lower())
+    if e.factory:
+        return "initialize"
+    if e.private_init:
+        return "initialize"
+    if re.match(r"(initialize|init|init_module|instantiate|setup|"
+                r"bootstrap|__constructor|new)$", name) or \
+            re.match(r"initialize_|init_", name):
+        # NEAR `new` only when it is the #[init] constructor
+        if name == "new" and "#[init]" not in (e.f.attrs or ""):
+            return None
+        return "initialize"
+    if re.search(r"set_code|upgrade|migrate|update_wasm|"
+                 r"set_upgrade", name) or \
+            re.search(r"set_code\s*\(|nativeSetCode|"
+                      r"update_current_contract_wasm", e.body):
+        return "upgrade"
+    if "mint" in name or name in ("create_coin", "issue"):
+        return "mint"
+    if re.match(r"(withdraw|sweep|drain|rescue|claim_fees)", name) \
+            or "withdraw" in name:
+        return "withdraw"
+    if "burn" in name:
+        return "burn"
+    st = getattr(e.f, "_accounts", None)
+    if st and st.get("close_targets"):
+        return "withdraw"
+    if re.match(r"(pause|unpause|set_paused|freeze|unfreeze)", name):
+        return "auth"
+    if re.search(r"(admin|owner|authority|fee|paused|config)",
+                 name) and re.match(
+                     r"(set_|update_|change_|configure)", name):
+        return "auth"
+    if _mint_action(e) and e.f.public and lang == "ton":
+        return "mint"
+    if e.f.public and _auth_action(e):
+        return "auth"
+    return None
+
+
+def _locate_generic(entries, finding):
+    """Entry a finding points at, or (None, ambiguous)."""
+    evidence = finding.get("evidence") or ""
+    title = finding.get("title") or ""
+    text = title + " " + evidence
+    names = []
+    for pat in (r"\b(?:fn|fun)\s+([A-Za-z_]\w*)\s*\(",
+                r"\bhandler\s+(?:receive\()?([A-Za-z_]\w*)",
+                r"\breceive\((\w+)\)",
+                r"\b([A-Za-z_]\w*)\s*\(\)"):
+        names += re.findall(pat, text)
+    line = finding.get("line")
+    cands = []
+    for nm in names:
+        cands = [e for e in entries
+                 if e.name == nm or e.name == f"receive({nm})"
+                 or e.name.endswith(":" + nm)]
+        if cands:
+            break
+    if not cands and line:
+        cands = [e for e in entries
+                 if e.f.line and e.f.line <= line
+                 <= (e.f.end_line or e.f.line)]
+        if len(cands) > 1:
+            named = [e for e in cands
+                     if re.search(r"\b" + re.escape(
+                         e.name.split("(")[-1].strip(")")) + r"\b",
+                         text)]
+            if len(named) == 1:
+                cands = named
+    if len(cands) == 1:
+        return cands[0], False
+    if len(cands) > 1:
+        if line:
+            in_line = [e for e in cands
+                       if e.f.line and e.f.line <= line
+                       <= (e.f.end_line or e.f.line)]
+            if len(in_line) == 1:
+                return in_line[0], False
+        return None, True
+    return None, False
+
+
+def _probe_generic(source, findings, lang, dialect_hint=None):
+    src = source or ""
+    if lang == "rust":
+        dialect = _rust_dialect(src)
+        entries, partial = _parse_rust(src, dialect)
+    elif lang == "move":
+        dialect = "aptos" if (dialect_hint == "aptos" or re.search(
+            r"signer::|borrow_global|move_to|aptos_framework|@0x",
+            src)) else "sui"
+        entries, partial = _parse_move(src, dialect)
+    else:
+        dialect = "tact" if re.search(
+            r"contract\s+\w+\s*(with|{)|import\s+\"@stdlib|"
+            r"ctx\.sender", src) else "func"
+        entries, partial = _parse_ton(src, dialect)
+    results, seen = [], set()
+    decisive = set()  # (name, line) already verdict-ed via a finding
+
+    def emit(finding, family, e, defense, evidence):
+        verdict, steps = _simulate(
+            family, e.name if e else "the flagged function",
+            defense, evidence)
+        r = _result(finding, family, e.name if e else None,
+                    verdict, steps, evidence)
+        r["language"] = lang
+        r["dialect"] = e.dialect if e else dialect
+        results.append(r)
+        if e is not None and verdict != "inconclusive":
+            decisive.add((e.name, e.f.line))
+
+    # 1) one simulated attack per relevant finding
+    for fd in findings:
+        if len(results) >= MAX_PROBES:
+            break
+        fam = _family(fd.get("id"))
+        if not fam:
+            continue
+        if "wrapping" in (fd.get("id") or "") or \
+                "unchecked-arithmetic" in (fd.get("id") or ""):
+            emit(fd, fam, None, None,
+                 "arithmetic wrap is not an authority gate; the "
+                 "cockroach does not simulate it for "
+                 f"{lang}")
+            continue
+        e, ambiguous = _locate_generic(entries, fd)
+        if e is None:
+            emit(fd, fam, None, None,
+                 ("target function is ambiguous in the source "
+                  "(same name, no line to disambiguate); nothing "
+                  "claimed" if ambiguous else
+                  "target function could not be located in the "
+                  "source; nothing claimed"))
+            continue
+        if not e.f.public and not e.private_init and \
+                fam != "initialize":
+            emit(fd, fam, e, None,
+                 f"{e.name}() is not an externally callable entry "
+                 "point in the source; nothing claimed")
+            continue
+        key = (fam, e.name, e.f.line)
+        if key in seen:
+            continue
+        if fam == "auth" and (e.name, e.f.line) in decisive:
+            continue  # generic twin of a specific verdict already given
+        seen.add(key)
+        defense, evidence = _gate_generic(e, fam, lang)
+        emit(fd, fam, e, defense, evidence)
+
+    # 2) defense probes on sensitive entry points (safe -> blocked)
+    for e in entries:
+        if len(results) >= MAX_PROBES:
+            break
+        if not e.f.public and not e.private_init and \
+                not (lang == "move" and e.name in
+                     ("init", "init_module")):
+            continue
+        fam = _probe_family(e, lang)
+        if not fam or (e.name, e.f.line) in decisive:
+            continue
+        key = (fam, e.name, e.f.line)
+        if key in seen:
+            continue
+        seen.add(key)
+        defense, evidence = _gate_generic(e, fam, lang)
+        emit(None, fam, e, defense, evidence)
+
+    # 3) pause bypass: a fund path that skips the paused check
+    # another fund path enforces (admin-guarded mint exempt: the
+    # attacker cannot reach it while paused either way).
+    if re.search(r"\bpaused\b", src) and len(results) < MAX_PROBES:
+        fund = [e for e in entries if e.f.public and
+                (_probe_family(e, lang) in
+                 ("mint", "withdraw", "burn") or
+                 (re.match(r"(transfer|claim|redeem)",
+                           e.name.lower())
+                  and _outflow_action(e)))]
+        if any(_pause_checked(e) for e in fund):
+            for e in fund:
+                if len(results) >= MAX_PROBES:
+                    break
+                key = ("pause", e.name, e.f.line)
+                if key in seen:
+                    continue
+                if not _pause_checked(e) and e.guarded and \
+                        _probe_family(e, lang) == "mint":
+                    continue
+                seen.add(key)
+                defense, evidence = _gate_generic(e, "pause", lang)
+                emit(None, "pause", e, defense, evidence)
+    return _pack(results, partial=partial)

@@ -10,8 +10,8 @@ and a fix for each one.**
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/)
 [![Dependencies: none](https://img.shields.io/badge/dependencies-none%20(stdlib%20only)-brightgreen.svg)](#quick-start)
-[![Tests: 319](https://img.shields.io/badge/tests-319%20passing-brightgreen.svg)](#testing)
-[![Version 1.6.5](https://img.shields.io/badge/version-1.6.5-orange.svg)](CHANGELOG.md)
+[![Tests: 395](https://img.shields.io/badge/tests-395%20passing-brightgreen.svg)](#testing)
+[![Version 1.7.0](https://img.shields.io/badge/version-1.7.0-orange.svg)](CHANGELOG.md)
 
 **[Live demo](https://habitscanner.onrender.com)** ·
 **[MCP endpoint](https://habitscanner.onrender.com/mcp)** ·
@@ -33,8 +33,9 @@ pasted instead of a contract, upstream API down, shielded address),
 it says so and returns **no score** instead of a fake "safe" grade.
 
 > **Not an audit.** HabitScanner is a pattern + structural scanner.
-> Pasted/verified source also gets Deep Audit (stages 1–2) and, for
-> Solidity, cockroach-agent simulation verdicts per finding: a
+> Pasted/verified source also gets Deep Audit (stages 1–2) and
+> cockroach-agent simulation verdicts per finding (Solidity, Rust,
+> Move and TON): a
 > structural per-function and cross-function analysis for Solidity,
 > Rust, Move and TON (guards/capabilities/sender checks, state writes,
 > mint/withdraw paths, paired-setter asymmetry, access matrix and
@@ -66,18 +67,21 @@ third-party contract, or when reviewing code you inherited.
   and pause/blacklist/fee/reentrancy protections applied on one
   transfer path but missing on an equivalent one — including direct
   setters that skip the timelock and unguarded role grants.
-- **Cockroach agent: defenses tested in simulation.** For Solidity
-  source, each finding also gets a precise attack plan (actor,
+- **Cockroach agent: defenses tested in simulation.** For Solidity,
+  Rust (Anchor/NEAR/Soroban/CosmWasm), Move (Sui/Aptos) and TON
+  (Tact/FunC) source, each finding also gets a precise attack plan (actor,
   preconditions, steps, expected impact) replayed against a local
   deterministic state model whose defense gates are re-derived from
   the source: **confirmed** (no defense on the modelled path),
   **blocked** (the defense stops it), or **inconclusive** (not
   claimed either way). It is simulation only — no transaction is
   sent, no deployed contract is attacked, and it is not an audit.
-  For proxies (minimal/EIP-1967/beacon) the verdicts are over the
+  For proxies (minimal/EIP-1967/beacon, and legacy proxies that
+  expose `implementation()`) the verdicts are over the
   implementation source and labelled as such, never the proxy
-  shell; an unverified implementation (or unscanned diamond
-  facets) returns an explicit inconclusive verdict, not silence.
+  shell; diamond facets are probed individually (up to 10 verified
+  facet sources, labelled per facet). An unverified implementation
+  or facet returns an explicit inconclusive verdict, not silence.
 - **Evidence, not guesses.** Every finding shows its severity and
   confidence, the evidence behind it (the exact source line when
   source is scanned), and a plain explanation of why it matters.
@@ -185,10 +189,13 @@ centralized stablecoin — the scanner shows it plainly instead of
 calling it safe.
 
 **USDC on Ethereum** (`0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48`) —
-**45/D**, one high finding (pre-0.8 Solidity, no built-in overflow
-checks), proxy implementation source scanned with Deep Audit
-(18 functions analyzed).
-Again: a regulated, issuer-controlled token scores low on
+a legacy AdminUpgradeabilityProxy: the implementation
+(`0xfcb19e6a322b27c06842a71e8c725399f049ae3a`, storage slot 0) and
+admin are now labelled in the payload. At the last check the
+implementation source was not on Sourcify/Blockscout (the keyless
+providers used here), so the scan reports it unverified/partial
+instead of scoring the proxy shell alone as if it were the token
+logic. Again: a regulated, issuer-controlled token scores low on
 decentralization-style checks by design.
 
 ## Quick start
@@ -328,7 +335,7 @@ static/index.html       Mobile-first web UI (grouped tabs, deep links)
 assets/logo.svg         Logo
 docs/ARCHITECTURE.md    Request flow, upstreams, cache, rate limits
 docs/SCORING.md         Score, grade caps, coverage, no-score rules
-tests/                  319 unittest tests (mocked upstreams, no network)
+tests/                  395 unittest tests (mocked upstreams, no network)
 CHANGELOG.md            Release history
 .github/workflows/      CI test workflow (see Testing)
 ```
@@ -336,7 +343,7 @@ CHANGELOG.md            Release history
 ## Testing
 
 ```bash
-python3 -m unittest discover -s tests -v   # 319 tests, ~19 seconds
+python3 -m unittest discover -s tests -v   # 395 tests, ~20 seconds
 ```
 
 Tests mock every upstream — no network, no keys. A GitHub Actions
