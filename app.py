@@ -37,7 +37,7 @@ DISCLAIMER = ("Pattern + structural scanner only — not an audit. It flags "
               "a clean result does NOT guarantee the contract is safe. "
               "Get a professional audit before holding real funds.")
 
-VERSION = "1.6.4"
+VERSION = "1.6.5"
 SEV_WEIGHT = {"critical": 45, "high": 30, "medium": 14, "low": 5, "info": 0}
 CONF_FACTOR = {"high": 1.0, "medium": 0.75, "low": 0.45}
 SCAN_DEADLINE_SECONDS = 45.0
@@ -4358,7 +4358,7 @@ def scan_injective_address(address):
     while _pages < 5:
         _pages += 1
         _q = "?pagination.limit=100" + (
-            f"&pagination.key={urllib.parse.quote(_next_key, safe="")}" if _next_key else "")
+            f"&pagination.key={urllib.parse.quote(_next_key, safe='')}" if _next_key else "")
         try:
             hstatus, hdata = _injective_get(
                 f"/cosmwasm/wasm/v1/contract/{address}/history{_q}")
@@ -5097,7 +5097,7 @@ def scan_aptos_address(address):
     modules, status, _cursor, _mod_partial = [], None, None, False
     for _page in range(5):
         _q = "/accounts/%s/modules?limit=100" % address + (
-            f"&start={urllib.parse.quote(_cursor, safe="")}" if _cursor else "")
+            f"&start={urllib.parse.quote(_cursor, safe='')}" if _cursor else "")
         try:
             status, _batch, _hdrs = _aptos_get_h(_q)
         except Exception:

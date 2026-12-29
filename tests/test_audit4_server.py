@@ -1,4 +1,4 @@
-"""Regression tests for audit-4 SERVER+APP fixes (v1.6.4).
+"""Regression tests for audit-4 SERVER+APP fixes (v1.6.5).
 
 Tron owner-unknown != renounced, coverage merge downgrade, CPU caps,
 worker-slot ownership, slow-body deadline, rate-bucket eviction,
@@ -411,7 +411,7 @@ class EnvFallback(unittest.TestCase):
             self.assertEqual(app._env_int("X_TEST", 30, 1, 100), 30)
         with mock.patch.dict(os.environ, {"X_TEST": "99999"}):
             self.assertEqual(app._env_int("X_TEST", 30, 1, 100), 100)
-        self.assertEqual(app.VERSION, "1.6.4")
+        self.assertEqual(app.VERSION, "1.6.5")
 
 
 class HttpFraming(unittest.TestCase):
@@ -654,6 +654,24 @@ class ProxyDeepAuditMeta(unittest.TestCase):
         self.assertIsNone(da["functions_skipped"])
         self.assertTrue(da["partial"])
         self.assertIn("partial", da["coverage"])
+
+
+class Python311SyntaxGuard(unittest.TestCase):
+    def test_no_pep701_nested_same_quote_fstrings(self):
+        # f"...{f(x, safe="")}" is Python 3.12+ only (PEP 701) and made
+        # app.py a SyntaxError on 3.11, failing CI at import time.
+        import pathlib as _pl
+        import re as _re
+        root = _pl.Path(__file__).resolve().parent.parent
+        bad = []
+        for name in ("app.py", "cli.py", "cockroach_agent.py",
+                     "deep_audit.py", "mcp_server.py"):
+            for i, line in enumerate(
+                    (root / name).read_text().splitlines(), 1):
+                if _re.search(r'f"[^"\n]*\{(?!\{)[^}\n]*"[^}\n]*\}', line) or \
+                        _re.search(r"f'[^'\n]*\{(?!\{)[^}\n]*'[^}\n]*\}", line):
+                    bad.append(f"{name}:{i}")
+        self.assertEqual(bad, [])
 
 
 if __name__ == "__main__":

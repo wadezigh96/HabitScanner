@@ -1,6 +1,10 @@
 # Changelog
 
 ## Unreleased
+- Python 3.11 compatibility (v1.6.5): two f-strings used nested
+  same-quote syntax (PEP 701, Python 3.12+) that made `app.py` a
+  SyntaxError on Python 3.11, failing CI import; rewritten with
+  single quotes. Suite verified green on Python 3.11 and 3.12.
 - Audit fixes (v1.6.4, comprehensive audit — surface, server and
   accuracy): the web severity-filter bar now
   lives permanently outside the report container, so filtering and
