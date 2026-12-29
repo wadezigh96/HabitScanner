@@ -1,6 +1,20 @@
 # Changelog
 
 ## Unreleased
+- POST watchdog + queue observability (v1.7.3): live diagnosis
+  29 Dec 2026 — health GET 0.95s, small Solidity paste POST no
+  TTFB at 60s (TLS done in 0.39s), past handle_scan's own 46s
+  bound, while the same payloads answer locally in 11-17ms; so
+  the block sits outside the scan wait (lock/log/CPU starvation
+  by stragglers on the small instance), not in Rust vs Solidity,
+  Origin/Content-Type, body read, or the source pool. The HTTP
+  layer now bounds the whole scan call (deadline + 10s) and
+  fails honestly with 503 + Retry-After instead of hanging to
+  the client timeout, logs POST phase timing, never flushes
+  stderr on the response path, exposes queue free-counts in
+  /api/health, and lowers straggler worker caps (address
+  24->12, source 12->6) for the small instance. Test suite:
+  408 tests.
 - HTTP connection-layer fix (v1.7.2): live evidence 29 Dec 2026
   showed a small pasted-source scan timing out client-side at
   100.5s with no response (its own pool idle) while an address

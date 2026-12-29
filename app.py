@@ -38,7 +38,7 @@ DISCLAIMER = ("Pattern + structural scanner only — not an audit. It flags "
               "a clean result does NOT guarantee the contract is safe. "
               "Get a professional audit before holding real funds.")
 
-VERSION = "1.7.2"
+VERSION = "1.7.3"
 SEV_WEIGHT = {"critical": 45, "high": 30, "medium": 14, "low": 5, "info": 0}
 CONF_FACTOR = {"high": 1.0, "medium": 0.75, "low": 0.45}
 SCAN_DEADLINE_SECONDS = 45.0
@@ -6268,11 +6268,11 @@ _PARTIAL_CACHE_TTL = 60.0
 _SCAN_SLOTS = threading.BoundedSemaphore(
     _env_int("HABIT_MAX_CONCURRENT_SCANS", 8, 1, 64))
 _SCAN_WORKERS = threading.BoundedSemaphore(
-    _env_int("HABIT_MAX_SCAN_WORKERS", 24, 1, 128))
+    _env_int("HABIT_MAX_SCAN_WORKERS", 12, 1, 128))
 _SOURCE_SLOTS = threading.BoundedSemaphore(
     _env_int("HABIT_MAX_SOURCE_SCANS", 4, 1, 32))
 _SOURCE_WORKERS = threading.BoundedSemaphore(
-    _env_int("HABIT_MAX_SOURCE_WORKERS", 12, 1, 64))
+    _env_int("HABIT_MAX_SOURCE_WORKERS", 6, 1, 64))
 
 
 def _validate_payload(payload):
@@ -6338,6 +6338,43 @@ def _prevalidate_address(kind, payload):
             a = "0x" + a[3:]
         if not re.fullmatch(r"0x[0-9a-fA-F]{40}", a):
             raise ValueError("Invalid EVM address (expected 0x + 40 hex).")
+
+
+def _log(msg):
+    # Never flush=True on the response path: a blocked stderr pipe
+    # (log ingestion stall) must not hold a scan response hostage.
+    try:
+        print(msg, file=sys.stderr, flush=False)
+    except Exception:
+        pass
+
+
+def _scan_with_watchdog(payload, timeout=None):
+    """HTTP-layer watchdog around handle_scan.
+
+    handle_scan already bounds its worker wait at the scan deadline
+    (+1s), so a POST that still has not returned well past that is
+    blocked OUTSIDE the scan itself (lock, log pipe, CPU starvation
+    by straggler workers on the small instance — live 29 Dec 2026:
+    health 0.95s, small paste POST no TTFB at 60s, past the 46s
+    in-scan bound). Bound the whole call and fail honestly with
+    503 instead of hanging until the client/proxy gives up."""
+    if timeout is None:
+        timeout = SCAN_DEADLINE_SECONDS + 10.0
+    box = {}
+    def run():
+        try:
+            box["result"] = handle_scan(payload)
+        except BaseException as e:
+            box["error"] = e
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    t.join(timeout=timeout)
+    if t.is_alive():
+        raise TimeoutError("scan watchdog exceeded")
+    if "error" in box:
+        raise box["error"]
+    return box["result"]
 
 
 def handle_scan(payload):
@@ -6486,10 +6523,9 @@ def handle_scan(payload):
         if owner and _resp_held:
             _resp_slots.release()
     # One log line per scan: kind/score/ms only, never source or address.
-    print(f"scan kind={kind} score={result.get('score')} "
-          f"grade={result.get('grade')} "
-          f"ms={int((time.monotonic() - _t0) * 1000)}",
-          file=sys.stderr, flush=True)  # stderr: MCP stdout is protocol
+    _log(f"scan kind={kind} score={result.get('score')} "
+         f"grade={result.get('grade')} "
+         f"ms={int((time.monotonic() - _t0) * 1000)}")
     return result
 
 
@@ -6674,6 +6710,12 @@ class Handler(BaseHTTPRequestHandler):
                 "ok": True, "version": VERSION, "chains": list(CHAINS),
                 "kinds": sorted(_ADDRESS_KINDS | _SOURCE_KINDS),
                 "mcp": "/mcp",
+                "queues": {
+                    "scan_slots_free": getattr(_SCAN_SLOTS, "_value", None),
+                    "scan_workers_free": getattr(_SCAN_WORKERS, "_value", None),
+                    "source_slots_free": getattr(_SOURCE_SLOTS, "_value", None),
+                    "source_workers_free": getattr(_SOURCE_WORKERS, "_value", None),
+                    "rate_buckets": len(_rate_hits)},
                 "upstreams": ["sourcify", "blockscout", "solana-rpc",
                               "near-rpc", "sui-graphql", "zecblock",
                               "soroban-rpc", "injective-lcd", "toncenter",
@@ -6737,6 +6779,7 @@ class Handler(BaseHTTPRequestHandler):
         return b"".join(chunks)
 
     def do_POST(self):
+        _post_t0 = time.monotonic()
         _frame = self._framing_error()
         if _frame:
             return self._send(400, json.dumps({"error": _frame}))
@@ -6813,8 +6856,16 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("X-Content-Type-Options", "nosniff")
                 return self.end_headers()
             return self._send(200, json.dumps(response))
+        _log(f"post path={self._path} body_ms="
+             f"{int((time.monotonic() - _post_t0) * 1000)}")
         try:
-            self._send(200, json.dumps(handle_scan(payload)))
+            self._send(200, json.dumps(_scan_with_watchdog(payload)))
+        except TimeoutError:
+            _log(f"post watchdog path={self._path} ms="
+                 f"{int((time.monotonic() - _post_t0) * 1000)}")
+            self._send(503, json.dumps(
+                {"error": "Scan timed out, retry in a minute."}),
+                extra_headers={"Retry-After": "60"})
         except ScanBusyError as e:
             self._send(503, json.dumps({"error": str(e)}),
                        extra_headers={"Retry-After": "5"})

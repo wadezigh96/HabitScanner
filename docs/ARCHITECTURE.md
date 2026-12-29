@@ -123,7 +123,7 @@ data — so abuse is bounded instead:
   local source scans never queue behind slow address scans.
   Genuine saturation refuses honestly with 503, never a silent
   queue; same-address retries dedupe onto the in-flight worker.
-- HTTP connection layer (`HabitHTTPServer`, v1.7.2): accept backlog
+- HTTP connection layer (`HabitHTTPServer`, v1.7.3): accept backlog
   128 (`HABIT_HTTP_BACKLOG`; the stdlib default 5 left new
   connections — including paste scans with an idle pool — waiting
   in the TCP backlog), bounded handler threads
