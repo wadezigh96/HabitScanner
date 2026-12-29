@@ -442,7 +442,7 @@ class CpuBounds(unittest.TestCase):
             for i in range(3000))
         t0 = time.process_time()
         _f, meta = deep_audit.deep_audit(src)
-        self.assertLess(time.process_time() - t0, 5.0)
+        self.assertLess(time.process_time() - t0, 15.0)  # loose: catches quadratic, not CI load
         self.assertIn("functions_analyzed", meta)
 
     def test_function_cap_labels_partial(self):

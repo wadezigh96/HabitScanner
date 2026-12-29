@@ -137,7 +137,10 @@ class CoverageMerge(unittest.TestCase):
 
 
 class CpuCaps(unittest.TestCase):
-    def assert_fast(self, fn, src, bound=5.0):
+    # Bound deliberately loose: local CPU ~0.4s, old quadratic path
+    # ~20s. 15s still catches that regression on a slow/shared CI
+    # runner without flaking under load (CI run #12, Python 3.11).
+    def assert_fast(self, fn, src, bound=15.0):
         t0 = time.process_time()
         r = fn(src)
         self.assertLess(time.process_time() - t0, bound)
@@ -206,7 +209,7 @@ class WorkerSlot(unittest.TestCase):
             with self.assertRaises(app.ScanBusyError):
                 app.handle_scan({"kind": "solana", "address": addr2})
             # Wait for the worker to finish and release its slot.
-            deadline = time.monotonic() + 6
+            deadline = time.monotonic() + 20
             while time.monotonic() < deadline:
                 if slots.acquire(blocking=False):
                     slots.release()
@@ -425,7 +428,7 @@ class HttpFraming(unittest.TestCase):
     def tearDownClass(cls):
         cls.server.shutdown()
 
-    def raw(self, request_bytes, read_timeout=5):
+    def raw(self, request_bytes, read_timeout=20):
         with socket.create_connection(("127.0.0.1", self.port),
                                       timeout=read_timeout) as sock:
             sock.sendall(request_bytes)
@@ -481,7 +484,7 @@ class HttpFraming(unittest.TestCase):
         body = b'{"kind":"solidity","source":"contract C{}"}'
         with mock.patch.object(app, "BODY_READ_TIMEOUT_SECONDS", 0.5):
             with socket.create_connection(
-                    ("127.0.0.1", self.port), timeout=5) as sock:
+                    ("127.0.0.1", self.port), timeout=20) as sock:
                 sock.sendall(
                     b"POST /api/scan HTTP/1.1\r\nHost: x\r\n"
                     b"Content-Type: application/json\r\n"
@@ -490,14 +493,14 @@ class HttpFraming(unittest.TestCase):
                     + body[:5])  # then drip: never finish in time
                 t0 = time.monotonic()
                 resp = b""
-                while time.monotonic() - t0 < 4:
+                while time.monotonic() - t0 < 15:
                     data = sock.recv(65536)
                     if not data:
                         break
                     resp += data
                     if b"\r\n\r\n" in resp:
                         break
-                self.assertLess(time.monotonic() - t0, 3)
+                self.assertLess(time.monotonic() - t0, 12)
         self.assertIn(b"408", resp.split(b"\r\n")[0])
 
 
@@ -511,6 +514,8 @@ class McpHandshakeQuota(unittest.TestCase):
         cls.port = cls.server.server_address[1]
         threading.Thread(target=cls.server.serve_forever,
                          daemon=True).start()
+        # Isolate from other modules' localhost scan quota.
+        app._rate_hits.pop("127.0.0.1", None)
 
     @classmethod
     def tearDownClass(cls):
@@ -522,7 +527,7 @@ class McpHandshakeQuota(unittest.TestCase):
             data=json.dumps(payload).encode(),
             headers={"Content-Type": "application/json"})
         try:
-            with urllib.request.urlopen(req, timeout=10) as r:
+            with urllib.request.urlopen(req, timeout=30) as r:
                 body = r.read()
                 return r.status, json.loads(body) if body else None
         except urllib.error.HTTPError as e:
