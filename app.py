@@ -37,7 +37,7 @@ DISCLAIMER = ("Pattern + structural scanner only — not an audit. It flags "
               "a clean result does NOT guarantee the contract is safe. "
               "Get a professional audit before holding real funds.")
 
-VERSION = "1.7.0"
+VERSION = "1.7.1"
 SEV_WEIGHT = {"critical": 45, "high": 30, "medium": 14, "low": 5, "info": 0}
 CONF_FACTOR = {"high": 1.0, "medium": 0.75, "low": 0.45}
 SCAN_DEADLINE_SECONDS = 45.0
@@ -6250,11 +6250,28 @@ _scan_cache_lock = threading.Lock()
 _scan_inflight = {}  # cache_key -> (Event, box) for deduped retries
 _CACHE_TTL = 120.0
 _PARTIAL_CACHE_TTL = 60.0
-# Live scan workers are capped; the slot is held by the WORKER until
-# it finishes (not by the HTTP caller, who may time out first), so
-# abandoned workers cannot pile up unbounded. Full -> ScanBusyError.
+# Two separate caps per scan class (v1.7.1 queue fix):
+# - RESPONSE slots bound callers currently waiting on a scan. The
+#   caller releases its slot when its response returns — at the hard
+#   deadline at the latest — so a worker still stuck on a slow
+#   upstream behind the deadline no longer clogs the queue for the
+#   next scan (measured live 29 Dec 2026: health 1.2s while scans
+#   timed out client-side at 100-150s behind abandoned workers).
+# - WORKER slots bound total live worker threads, including those
+#   abandoned stragglers; the worker releases its slot only when it
+#   truly finishes, so stragglers cannot pile up unbounded. When
+#   either cap is full the scan is honestly refused (ScanBusyError
+#   -> HTTP 503), never queued silently.
+# Pasted-source scans are local CPU work, so they get their OWN pools:
+# they must never queue behind slow address scans (or vice versa).
 _SCAN_SLOTS = threading.BoundedSemaphore(
     _env_int("HABIT_MAX_CONCURRENT_SCANS", 8, 1, 64))
+_SCAN_WORKERS = threading.BoundedSemaphore(
+    _env_int("HABIT_MAX_SCAN_WORKERS", 24, 1, 128))
+_SOURCE_SLOTS = threading.BoundedSemaphore(
+    _env_int("HABIT_MAX_SOURCE_SCANS", 4, 1, 32))
+_SOURCE_WORKERS = threading.BoundedSemaphore(
+    _env_int("HABIT_MAX_SOURCE_WORKERS", 12, 1, 64))
 
 
 def _validate_payload(payload):
@@ -6352,7 +6369,28 @@ def handle_scan(payload):
     box = {}
     done_event = threading.Event()
     owner = True
-    _slot_held = False
+    # Response slot: released by THIS caller when its response
+    # returns (deadline at the latest). Worker slot: released by the
+    # worker thread when it truly finishes, bounding stragglers.
+    # Source scans use their own pools, never the address queue.
+    if kind in _SOURCE_KINDS:
+        _resp_slots, _work_slots = _SOURCE_SLOTS, _SOURCE_WORKERS
+    else:
+        _resp_slots, _work_slots = _SCAN_SLOTS, _SCAN_WORKERS
+    _resp_held = False
+    _work_held = False
+
+    def _acquire_slots():
+        nonlocal _resp_held, _work_held
+        if not _resp_slots.acquire(blocking=False):
+            raise ScanBusyError("Scanner busy, retry in a few seconds.")
+        _resp_held = True
+        if not _work_slots.acquire(blocking=False):
+            _resp_slots.release()
+            _resp_held = False
+            raise ScanBusyError("Scanner busy, retry in a few seconds.")
+        _work_held = True
+
     if cache_key:
         with _scan_cache_lock:
             # Re-check cache under the same lock that registers
@@ -6363,18 +6401,14 @@ def handle_scan(payload):
                 return json.loads(json.dumps(hit[1]))
             existing = _scan_inflight.get(cache_key)
             if existing is not None:
+                # Dedupe: wait on the same worker, hold no slot.
                 done_event, box = existing
                 owner = False
             else:
-                if not _SCAN_SLOTS.acquire(blocking=False):
-                    raise ScanBusyError(
-                        "Scanner busy, retry in a few seconds.")
-                _slot_held = True
+                _acquire_slots()
                 _scan_inflight[cache_key] = (done_event, box)
     else:
-        if not _SCAN_SLOTS.acquire(blocking=False):
-            raise ScanBusyError("Scanner busy, retry in a few seconds.")
-        _slot_held = True
+        _acquire_slots()
 
     def work():
         _deadline.at = deadline
@@ -6406,15 +6440,17 @@ def handle_scan(payload):
                     if _scan_inflight.get(cache_key, (None,))[1] is box:
                         del _scan_inflight[cache_key]
             done_event.set()
-            if _slot_held:
-                _SCAN_SLOTS.release()
+            if _work_held:
+                _work_slots.release()
 
     if owner:
         try:
             threading.Thread(target=work, daemon=True).start()
         except BaseException:
-            if _slot_held:
-                _SCAN_SLOTS.release()
+            if _work_held:
+                _work_slots.release()
+            if _resp_held:
+                _resp_slots.release()
             if cache_key:
                 with _scan_cache_lock:
                     if _scan_inflight.get(cache_key, (None,))[1] is box:
@@ -6422,22 +6458,32 @@ def handle_scan(payload):
             raise
     # A retry for the same address waits on the SAME worker instead
     # of fanning out to every upstream a second time.
-    finished = done_event.wait(timeout=SCAN_DEADLINE_SECONDS + 1.0)
-    if not finished:
-        result = summarize(kind, [finding(
-            "scan-timeout", "Scan timed out — upstream providers too slow",
-            "medium", "high", "",
-            "The scan did not finish within "
-            f"{int(SCAN_DEADLINE_SECONDS)} seconds, so no score is "
-            "shown rather than a partial guess. This is an upstream "
-            "latency problem, not a finding about the contract.",
-            "// Retry in a minute — a finished result is cached "
-            "briefly, so the retry is usually instant.")],
-            {"coverage": "partial (scan deadline exceeded)"})
-    elif "error" in box:
-        raise box["error"]
-    else:
-        result = json.loads(json.dumps(box["result"]))  # copy per caller
+    try:
+        finished = done_event.wait(timeout=SCAN_DEADLINE_SECONDS + 1.0)
+        if not finished:
+            result = summarize(kind, [finding(
+                "scan-timeout",
+                "Scan timed out — upstream providers too slow",
+                "medium", "high", "",
+                "The scan did not finish within "
+                f"{int(SCAN_DEADLINE_SECONDS)} seconds, so no score is "
+                "shown rather than a partial guess. This is an upstream "
+                "latency problem, not a finding about the contract.",
+                "// Retry in a minute — a finished result is cached "
+                "briefly, so the retry is usually instant.")],
+                {"coverage": "partial (scan deadline exceeded)"})
+        elif "error" in box:
+            raise box["error"]
+        else:
+            # copy per caller
+            result = json.loads(json.dumps(box["result"]))
+    finally:
+        # The response is returning now (finished, error, or hard
+        # deadline): free the response slot immediately even if the
+        # worker is still stuck upstream. The worker keeps only its
+        # bounded worker slot until it truly finishes and caches.
+        if owner and _resp_held:
+            _resp_slots.release()
     # One log line per scan: kind/score/ms only, never source or address.
     print(f"scan kind={kind} score={result.get('score')} "
           f"grade={result.get('grade')} "

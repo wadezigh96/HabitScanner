@@ -113,8 +113,16 @@ data — so abuse is bounded instead:
 - Browser `Origin` must match the host and
   `Content-Type: application/json` is required on both POST
   endpoints (DNS-rebinding / simple-request guard).
-- Max concurrent scans: 8 (`HABIT_MAX_CONCURRENT_SCANS`); the slot is
-  taken before the request body is read.
+- Max concurrent address scans waiting on a response: 8
+  (`HABIT_MAX_CONCURRENT_SCANS`); the response slot is released when
+  the response returns (hard deadline at the latest), while a
+  separate bounded worker cap (`HABIT_MAX_SCAN_WORKERS`, 24) limits
+  total live worker threads including stragglers stuck upstream
+  past their deadline. Pasted-source scans have their own pools
+  (`HABIT_MAX_SOURCE_SCANS` 4 / `HABIT_MAX_SOURCE_WORKERS` 12) so
+  local source scans never queue behind slow address scans.
+  Genuine saturation refuses honestly with 503, never a silent
+  queue; same-address retries dedupe onto the in-flight worker.
 - Caps: 1 MB request body, 400k-char source (pasted **and**
   verified), 8 MB upstream responses, bounded findings output,
   on-chain strings truncated before display.

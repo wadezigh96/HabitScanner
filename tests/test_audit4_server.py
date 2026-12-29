@@ -190,9 +190,13 @@ class CpuCaps(unittest.TestCase):
 
 
 class WorkerSlot(unittest.TestCase):
-    def test_slot_held_by_worker_past_caller_timeout(self):
+    def test_response_slot_released_at_deadline_worker_bounded(self):
+        # v1.7.1: the response slot is freed when the caller's
+        # deadline response returns, even while the worker is still
+        # stuck upstream; only the bounded worker cap stays held.
         app._scan_cache.clear()
         slots = threading.BoundedSemaphore(1)
+        workers = threading.BoundedSemaphore(1)
         addr = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
         addr2 = "11111111111111111111111111111111"
 
@@ -201,22 +205,28 @@ class WorkerSlot(unittest.TestCase):
             return app.summarize("solana", [], {})
 
         with mock.patch.object(app, "_SCAN_SLOTS", slots), \
+                mock.patch.object(app, "_SCAN_WORKERS", workers), \
                 mock.patch.object(app, "SCAN_DEADLINE_SECONDS", 0.2), \
                 mock.patch.object(app, "scan_solana_address", slow):
             r = app.handle_scan({"kind": "solana", "address": addr})
             self.assertIsNone(r["score"])  # caller timed out
-            # Worker still alive -> slot still held -> busy, not pile-up.
+            # Response slot already free...
+            self.assertTrue(slots.acquire(blocking=False))
+            slots.release()
+            # ...but the single worker permit is still held by the
+            # straggler, so a distinct scan is honestly busy rather
+            # than piling up unbounded threads.
             with self.assertRaises(app.ScanBusyError):
                 app.handle_scan({"kind": "solana", "address": addr2})
-            # Wait for the worker to finish and release its slot.
+            # Wait for the worker to finish and release its permit.
             deadline = time.monotonic() + 20
             while time.monotonic() < deadline:
-                if slots.acquire(blocking=False):
-                    slots.release()
+                if workers.acquire(blocking=False):
+                    workers.release()
                     break
                 time.sleep(0.1)
             else:
-                self.fail("worker never released its slot")
+                self.fail("worker never released its permit")
         app._scan_cache.clear()
 
 
@@ -411,7 +421,7 @@ class EnvFallback(unittest.TestCase):
             self.assertEqual(app._env_int("X_TEST", 30, 1, 100), 30)
         with mock.patch.dict(os.environ, {"X_TEST": "99999"}):
             self.assertEqual(app._env_int("X_TEST", 30, 1, 100), 100)
-        self.assertEqual(app.VERSION, "1.7.0")
+        self.assertEqual(app.VERSION, "1.7.1")
 
 
 class HttpFraming(unittest.TestCase):
@@ -575,7 +585,7 @@ class McpHandshakeQuota(unittest.TestCase):
         saved = dict(app._rate_hits)
         try:
             app._rate_hits.clear()
-            with mock.patch.object(app, "_SCAN_SLOTS", slots):
+            with mock.patch.object(app, "_SOURCE_SLOTS", slots):
                 code, _ = self.post(
                     "/mcp", {"jsonrpc": "2.0", "id": 1,
                              "method": "ping"})

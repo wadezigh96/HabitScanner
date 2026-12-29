@@ -1,6 +1,21 @@
 # Changelog
 
 ## Unreleased
+- Scan queue clog fix (v1.7.1): live evidence 29 Dec 2026 showed
+  health answering in 1.2s while scans timed out client-side at
+  100-150s and a small scan waited 35s in the queue — the
+  concurrency slot was held by the worker until the upstream
+  finished, long past the response deadline, so abandoned workers
+  clogged every slot. Response slots are now released by the caller
+  when its response returns (deadline at the latest); a separate
+  bounded worker cap (24 address / 12 source) limits total live
+  threads including stragglers; pasted-source scans have their own
+  pools (4 waiting) and never queue behind slow address scans;
+  genuine saturation still refuses honestly with 503 and
+  same-address in-flight dedupe is unchanged. Local reproduction
+  (10 concurrent slow scans, 0.5s deadline): pasted-source scan
+  during the clog went from ScanBusyError to 0.02s, and a new scan
+  after the deadline from busy to accepted. Test suite: 400 tests.
 - Cockroach everywhere + corpus103 (v1.7.0): the cockroach agent now
   simulates Rust (Anchor/NEAR/Soroban/CosmWasm), Move (Sui/Aptos)
   and TON (Tact/FunC) source, not only Solidity — cap/signer/admin
