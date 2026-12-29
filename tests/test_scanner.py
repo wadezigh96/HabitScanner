@@ -248,7 +248,7 @@ class MoveSource(unittest.TestCase):
     def test_empty(self):
         self.assertIn("empty", ids(app.scan_move(" ")))
 
-def fake_near_http(url, payload=None, timeout=15):
+def fake_near_http(url, payload=None, timeout=15, **k):
     rt = payload["params"]["request_type"]
     if rt == "view_account":
         return {"result": {"amount": str(5 * 10**24), "locked": str(10**24),
@@ -284,7 +284,7 @@ class NearAddress(unittest.TestCase):
         with self.assertRaises(ValueError):
             app.scan_near_address("BAD ID!")
 
-def fake_sui_package(url, payload=None, timeout=15):
+def fake_sui_package(url, payload=None, timeout=15, **k):
     return {"data": {"object": {
         "address": "0x2", "version": 63, "digest": "abc",
         "owner": {"__typename": "Immutable"},
@@ -292,7 +292,7 @@ def fake_sui_package(url, payload=None, timeout=15):
                                                 {"name": "package"}]}},
         "asMoveObject": None}}}
 
-def fake_sui_cap(url, payload=None, timeout=15):
+def fake_sui_cap(url, payload=None, timeout=15, **k):
     return {"data": {"object": {
         "address": "0xabc", "version": 3, "digest": "def",
         "owner": {"__typename": "AddressOwner",
@@ -345,7 +345,7 @@ pub fn pay(amount: u64, balance: u64) -> Result<u64, Error> {
 }
 """
 
-def fake_zecblock(url, payload=None, timeout=15):
+def fake_zecblock(url, payload=None, timeout=15, **k):
     assert "api.zecblock.com" in url, url
     return {"data": {"balanceZat": "1500000000", "totalReceivedZat": "2000000000",
                      "totalSentZat": "500000000", "txCount": 120}}
@@ -467,7 +467,7 @@ class XLayer(unittest.TestCase):
         self.assertEqual(app.CHAINS["xlayer"]["id"], 196)
         self.assertEqual(app.CHAINS["xlayer"]["rpc"], "https://rpc.xlayer.tech")
     def test_bytecode_fallback_and_xko_form(self):
-        def fake(url, payload=None, timeout=15):
+        def fake(url, payload=None, timeout=15, **k):
             if "sourcify" in url:
                 raise Exception("not verified")
             assert url == "https://rpc.xlayer.tech", url
@@ -487,7 +487,7 @@ class Ink(unittest.TestCase):
         with self.assertRaises(ValueError):
             app.scan_evm_address("bsc", "0x" + "1" * 40)
     def test_bytecode_fallback(self):
-        def fake(url, payload=None, timeout=15):
+        def fake(url, payload=None, timeout=15, **k):
             if "sourcify" in url:
                 raise Exception("not verified")
             assert url == "https://rpc-gel.inkonchain.com", url

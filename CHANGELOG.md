@@ -1,6 +1,24 @@
 # Changelog
 
 ## Unreleased
+- Scan timeout fix (v1.6.1): independent upstream calls now run in
+  parallel instead of sequentially — Sourcify + Blockscout + eth_getCode
+  and the three proxy-slot RPCs on EVM, the three NEAR queries (fastnear
+  is now primary, measured ~2x faster), Sui object + package-ABI
+  GraphQL, and Tron getcontract/getaccount/TronScan plus constant
+  calls. Per-provider timeouts shortened (8s source, 10s EVM RPC, 12s
+  Tron, 15s NEAR/Sui) with the parallel provider/fallback as the retry
+  instead of a sequential second attempt. Partial results are cached
+  for 60s (still labelled partial) so a retry after a timeout reads
+  the finished result instead of re-running every upstream call; the
+  page also pings /api/health on load to overlap free-host wake-up
+  with typing, and auto-retries once after a browser timeout.
+  Measured live, every scan kind completes: slowest NEAR 26s -> 9s,
+  Tron 33s -> 2s, Polygon 11s -> 4s, Sui 10s -> 1s; the reported Base
+  minimal-proxy address 7.6s -> 3.6s (retry instant from cache).
+  Benchmarks unchanged: USDC Ethereum 45/D, WETH Robinhood 0/F.
+  Remaining partial labels are real upstream failures (Blockscout
+  Cloudflare challenge, TronScan keyless 429), stated in the finding.
 - EVM donation address updated in the website footer and README Support table to
   `0x0ccbe6f3e9f993175172a50c65b644308d8812c1`.
 - Bypass detection (Solidity Deep Audit): guards that look like access

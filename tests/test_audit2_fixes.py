@@ -73,7 +73,7 @@ class NoFalseAssurance(unittest.TestCase):
         beacon = "0x" + "11" * 20
         impl = "0x" + "22" * 20
 
-        def fake_http(url, payload=None, timeout=15):
+        def fake_http(url, payload=None, timeout=15, **k):
             if payload["method"] == "eth_getStorageAt":
                 slot = payload["params"][1]
                 if slot == app._IMPL_SLOT:

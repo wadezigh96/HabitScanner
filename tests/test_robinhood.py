@@ -27,7 +27,7 @@ class TestRobinhoodChain(unittest.TestCase):
     def test_source_route_sourcify_4663(self):
         seen = []
 
-        def fake_http_json(url, payload=None, timeout=15):
+        def fake_http_json(url, payload=None, timeout=15, **k):
             seen.append(url)
             return {"sources": {"Token.sol": {"name": "Token.sol",
                     "content": "pragma solidity ^0.8.0;\n"
@@ -46,7 +46,7 @@ class TestRobinhoodChain(unittest.TestCase):
         import urllib.error
         seen = []
 
-        def fake_http_json(url, payload=None, timeout=15):
+        def fake_http_json(url, payload=None, timeout=15, **k):
             seen.append(url)
             raise urllib.error.HTTPError(url, 404, "not found", None, None)
 

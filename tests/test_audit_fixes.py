@@ -75,7 +75,7 @@ class NewChecks(unittest.TestCase):
 
     def test_proxy_implementation_scanned(self):
         impl = "0x" + "2" * 40
-        def fake(url, payload=None, timeout=15):
+        def fake(url, payload=None, timeout=15, **k):
             if payload and payload.get("method") == "eth_getStorageAt":
                 return {"result": "0x" + "0" * 24 + "2" * 40}
             raise Exception("no")

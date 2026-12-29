@@ -68,7 +68,7 @@ def code_xdr(code):
 
 def fake_rpc(instance=None, code=None):
     """http_json stand-in answering getLedgerEntries from canned XDR."""
-    def _fake(url, payload=None, timeout=15):
+    def _fake(url, payload=None, timeout=15, **k):
         assert url == app.STELLAR_RPC
         entries = []
         for key_b64 in payload["params"]["keys"]:
@@ -125,7 +125,7 @@ class TestStellarScan(unittest.TestCase):
         self.assertIn("not-found", ids(r))
 
     def test_rpc_failure_unscored(self):
-        def boom(url, payload=None, timeout=15):
+        def boom(url, payload=None, timeout=15, **k):
             raise OSError("network down")
         with mock.patch.object(app, "http_json", boom):
             r = app.scan_stellar_address(CONTRACT_ID)

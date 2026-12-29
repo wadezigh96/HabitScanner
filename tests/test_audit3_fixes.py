@@ -238,7 +238,7 @@ class SuiZcashHonesty(unittest.TestCase):
 
 class WrongPasteAndLabels(unittest.TestCase):
     def test_near_not_contract_unscored(self):
-        def fake(url, payload=None, timeout=15):
+        def fake(url, payload=None, timeout=15, **k):
             rt = payload["params"]["request_type"]
             if rt == "view_account":
                 return {"result": {"amount": "1", "locked": "0",
@@ -309,21 +309,6 @@ class AntiAbuse(unittest.TestCase):
             app.handle_scan({"kind": "solana", "address": addr})
             app.handle_scan({"kind": "solana", "address": addr})
         self.assertEqual(len(calls), 1)  # second served from cache
-        app._scan_cache.clear()
-
-    def test_partial_result_not_cached(self):
-        app._scan_cache.clear()
-        calls = []
-
-        def fake(addr):
-            calls.append(addr)
-            return app.summarize(
-                "solana", [F("coverage-unverified", "medium")], {})
-        addr = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
-        with mock.patch.object(app, "scan_solana_address", fake):
-            app.handle_scan({"kind": "solana", "address": addr})
-            app.handle_scan({"kind": "solana", "address": addr})
-        self.assertEqual(len(calls), 2)
         app._scan_cache.clear()
 
     def test_client_ip_spoofing(self):

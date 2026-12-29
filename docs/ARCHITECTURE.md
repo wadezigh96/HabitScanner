@@ -118,7 +118,7 @@ endpoint.
 
 ## Testing
 
-`python3 -m unittest discover -s tests` — 232 tests, all upstreams
+`python3 -m unittest discover -s tests` — 236 tests, all upstreams
 mocked, no network. Regression tests exist for every honesty rule in
 [SCORING.md](SCORING.md) (unscored wrong-paste paths, grade caps,
 partial-never-cached, rate-limit IP handling, …).

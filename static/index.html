@@ -219,7 +219,7 @@ footer .reg{display:inline-block;width:11px;height:11px;margin-right:8px;
 <div class="intro"><div>
 <h1>Scan a contract</h1>
 <p>Free. No API key. Address or source code — bugs, misaligned code, and a fix for each finding.</p>
-</div><div class="cov">10 networks · 16 scan kinds<br>14 MCP tools · v1.6.0 · keyless</div></div>
+</div><div class="cov">10 networks · 16 scan kinds<br>14 MCP tools · v1.6.1 · keyless</div></div>
 <div class="grid">
 <section class="scanner" id="scanPanel" aria-label="Scanner">
 <div class="mode" role="group" aria-label="Input mode">
@@ -288,7 +288,7 @@ footer .reg{display:inline-block;width:11px;height:11px;margin-right:8px;
 <p class="disc"><span class="nh">Support</span>HabitScanner is still in its early stage. If you would like to support its long-term development, donations are welcome here:<br><code id="donateAddr">0x0ccbe6f3e9f993175172a50c65b644308d8812c1</code><button id="copyDonate" type="button">Copy</button><br><a aria-label="Send feedback by email" href="mailto:xyzkames@gmail.com?subject=HabitScanner%20feedback">Send feedback ↗</a></p>
 </div></section>
 <footer><span><span class="reg"></span>HabitScanner · Contract Inspector</span>
-<span>v1.6.0 · 10 networks · keyless</span></footer>
+<span>v1.6.1 · 10 networks · keyless</span></footer>
 </main><script>
 
 let kind='evm', lastResult=null, sevFilter='all';
@@ -442,18 +442,32 @@ $('scan').onclick=async()=>{
  const tick=setInterval(()=>{const e=$('elapsed');
   if(e)e.textContent=Math.round((Date.now()-t0)/1000)+'s'},500);
  const payload={kind,chain:$('chain').value,address:$('address').value.trim(),source:$('source').value};
- try{
+ const attempt=async()=>{
   const ctl=new AbortController();setTimeout(()=>ctl.abort(),90000);
   const r=await fetch('/api/scan',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload),signal:ctl.signal});
   let d=null;try{d=await r.json()}catch(e){}
   if(!r.ok)throw new Error((d&&d.error)||('Scan failed (HTTP '+r.status+'). Please retry.'));
   if(!d||!Array.isArray(d.findings))throw new Error('Unexpected response from scanner. Please retry.');
+  return d};
+ try{
+  let d;
+  try{d=await attempt()}
+  catch(e){
+   if(e.name!=='AbortError')throw e;
+   // The free host may have been asleep: the first request pays the
+   // wake-up plus the scan. The server caches the finished result,
+   // so one automatic retry usually returns it immediately.
+   $('out').innerHTML='<p class="scan-note"><span class="spin"></span> Server was waking up — retrying once…</p>';
+   d=await attempt()}
   if(!paste)history.replaceState(null,'',resultLink());
   render(d);
   $('out').scrollIntoView({behavior:'smooth',block:'start'});
- }catch(e){$('out').innerHTML=`<p class="err">${esc(e.name==='AbortError'?'Scan timed out — upstream is slow, please retry.':e.message)}</p>`}
+ }catch(e){$('out').innerHTML=`<p class="err">${esc(e.name==='AbortError'?'Scan timed out twice — an upstream provider is very slow right now. Please retry in a minute.':e.message)}</p>`}
  clearInterval(tick);$('scan').disabled=false;document.body.classList.remove('scanning');
 };
+// Warm the free host on page load so the wake-up overlaps the user
+// typing an address instead of adding to the first scan.
+fetch('/api/health').catch(()=>{});
 // Deep link: ?kind=ton&address=EQ... (&chain=base for EVM) auto-scans.
 (function(){
  const q=new URLSearchParams(location.search);

@@ -36,7 +36,7 @@ DISCLAIMER = ("Pattern + structural scanner only — not an audit. It flags "
               "a clean result does NOT guarantee the contract is safe. "
               "Get a professional audit before holding real funds.")
 
-VERSION = "1.6.0"
+VERSION = "1.6.1"
 SEV_WEIGHT = {"critical": 45, "high": 30, "medium": 14, "low": 5, "info": 0}
 CONF_FACTOR = {"high": 1.0, "medium": 0.75, "low": 0.45}
 SCAN_DEADLINE_SECONDS = 45.0
@@ -51,8 +51,8 @@ UNSCORED_IDS = {"empty", "not-found", "no-code", "api-unavailable",
                 "stellar-external-ref", "sui-unscanned-object", "sui-coin-object",
                 "authority-unverified",
                 "wrong-network"}
-# Findings that mean coverage is partial: result must not be cached and
-# grade is capped at C (see summarize).
+# Findings that mean coverage is partial: grade is capped at C (see
+# summarize) and the result is cached only briefly (see handle_scan).
 PARTIAL_IDS = {"authority-unverified", "coverage-unverified",
                "proxy-impl-unverified", "aptos-no-package-registry"}
 SEV_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
@@ -933,12 +933,12 @@ def _remaining_timeout(timeout):
     return min(timeout, left)
 
 
-def http_json(url, payload=None, timeout=15):
+def http_json(url, payload=None, timeout=15, retries=1):
     if not url.startswith("https://"):
         raise ValueError("upstream URL must be https")
     data = json.dumps(payload).encode() if payload is not None else None
     last = None
-    for attempt in range(2):  # one retry, transient failures only
+    for attempt in range(retries + 1):  # transient failures only
         req = urllib.request.Request(url, data=data, headers={
             "Content-Type": "application/json",
             "User-Agent": f"HabitScanner/{VERSION}"})
@@ -956,12 +956,12 @@ def http_json(url, payload=None, timeout=15):
             last = e
             if isinstance(e, TimeoutError) and "deadline" in str(e):
                 raise
-        if attempt == 0:
+        if attempt < retries:
             time.sleep(0.25)
     raise last
 
 
-def http_json_fallback(urls, payload=None, timeout=15):
+def http_json_fallback(urls, payload=None, timeout=15, retries=0):
     """Try each upstream URL in order (same request). 429 stops: a
     rate-limited provider must not be hammered via its mirror either
     unless the mirror is a different operator — callers list distinct
@@ -971,10 +971,38 @@ def http_json_fallback(urls, payload=None, timeout=15):
         if not url:
             continue
         try:
-            return http_json(url, payload, timeout=timeout)
+            return http_json(url, payload, timeout=timeout,
+                             retries=retries)
         except Exception as e:
             last = e
     raise last if last else ValueError("no upstream configured")
+
+
+def _parallel(fns):
+    """Run independent upstream calls concurrently, preserving order.
+
+    The scan deadline lives in thread-local storage, so propagate it to
+    workers explicitly or they would run unbounded. Exceptions are
+    returned in place (callers already handle per-provider failure)."""
+    deadline = getattr(_deadline, "at", None)
+    results = [None] * len(fns)
+
+    def run(i, fn):
+        _deadline.at = deadline
+        try:
+            results[i] = fn()
+        except Exception as e:  # per-provider failure is data here
+            results[i] = e
+        finally:
+            _deadline.at = None
+
+    threads = [threading.Thread(target=run, args=(i, fn), daemon=True)
+               for i, fn in enumerate(fns)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    return results
 
 
 CHAINS = {
@@ -1039,19 +1067,27 @@ def fetch_evm_source(chain, address):
 
 
 def fetch_evm_source_status(chain, address):
-    """Sourcify then Blockscout. Returns (source, origin, errors) where
-    errors lists providers that FAILED (vs. answered "not verified"), so
-    an outage is not misreported as unverified source."""
+    """Sourcify and Blockscout in parallel. Returns (source, origin,
+    errors) where errors lists providers that FAILED (vs. answered
+    "not verified"), so an outage is not misreported as unverified
+    source. Sequential providers cost their latencies summed (a
+    Cloudflare-challenged Blockscout alone adds ~1-2s and a partial
+    label); in parallel the slower one bounds the wait. Per-provider
+    timeout is 8s with no retry: the other provider is the fallback."""
     cid = CHAINS[chain]["id"]
-    errors = []
-    try:
-        data = http_json(f"https://sourcify.dev/server/v2/contract/{cid}/{address}?fields=sources")
+
+    def from_sourcify():
+        data = http_json(
+            f"https://sourcify.dev/server/v2/contract/{cid}/{address}"
+            "?fields=sources", timeout=8, retries=0)
         srcs = []
+
         def collect(obj):
             if isinstance(obj, dict):
                 if isinstance(obj.get("content"), str) and (
                         obj.get("name", "x.sol").endswith(".sol")
-                        or "contract" in obj["content"] or "pragma" in obj["content"]):
+                        or "contract" in obj["content"]
+                        or "pragma" in obj["content"]):
                     srcs.append(obj["content"])
                 for v in obj.values():
                     collect(v)
@@ -1059,29 +1095,34 @@ def fetch_evm_source_status(chain, address):
                 for v in obj:
                     collect(v)
         collect(data)
-        if srcs:
-            return "\n\n".join(srcs), "Sourcify (verified source)", []
-    except urllib.error.HTTPError as e:
-        if e.code not in (404, 400):
-            errors.append(f"Sourcify HTTP {e.code}")
-    except Exception:
-        errors.append("Sourcify unreachable")
-    try:
+        return "\n\n".join(srcs) if srcs else None
+
+    def from_blockscout():
         base = CHAINS[chain].get("blockscout")
         if not base:
-            return None, None, errors
-        data = http_json(f"{base}/api/v2/smart-contracts/{address}")
+            return None
+        data = http_json(f"{base}/api/v2/smart-contracts/{address}",
+                         timeout=8, retries=0)
         src = data.get("source_code") or ""
         extra = data.get("additional_sources") or []
-        parts = [src] + [e.get("source_code", "") for e in extra if isinstance(e, dict)]
+        parts = [src] + [e.get("source_code", "")
+                         for e in extra if isinstance(e, dict)]
         joined = "\n\n".join(p for p in parts if p)
-        if joined.strip():
-            return joined, "Blockscout (verified source)", errors
-    except urllib.error.HTTPError as e:
-        if e.code not in (404, 400):
-            errors.append(f"Blockscout HTTP {e.code}")
-    except Exception:
-        errors.append("Blockscout unreachable")
+        return joined if joined.strip() else None
+
+    errors = []
+    sourcify_res, blockscout_res = _parallel([from_sourcify, from_blockscout])
+    for name, res in (("Sourcify", sourcify_res),
+                      ("Blockscout", blockscout_res)):
+        if isinstance(res, urllib.error.HTTPError):
+            if res.code not in (404, 400):
+                errors.append(f"{name} HTTP {res.code}")
+        elif isinstance(res, Exception):
+            errors.append(f"{name} unreachable")
+    if isinstance(sourcify_res, str) and sourcify_res:
+        return sourcify_res, "Sourcify (verified source)", []
+    if isinstance(blockscout_res, str) and blockscout_res:
+        return blockscout_res, "Blockscout (verified source)", errors
     return None, None, errors
 
 
@@ -1099,7 +1140,20 @@ def scan_evm_address(chain, address):
     meta = {"chain": chain, "chain_id": CHAINS[chain]["id"], "address": address}
     if CHAINS[chain].get("explorer"):
         meta["explorer"] = CHAINS[chain]["explorer"]
-    src, origin, src_errors = fetch_evm_source_status(chain, address)
+    # Source providers and eth_getCode are independent: run them
+    # together instead of paying both latencies in sequence. The
+    # bytecode is needed on the unverified path and for minimal-proxy
+    # detection; on the verified path an RPC failure is ignored.
+    def _get_code():
+        rpc = _evm_rpc(chain, "eth_getCode", [address, "latest"])
+        return (rpc.get("result") or "0x").lower()
+    _src_res, _code_res = _parallel(
+        [lambda: fetch_evm_source_status(chain, address), _get_code])
+    if isinstance(_src_res, Exception):
+        src, origin, src_errors = None, None, ["source providers failed"]
+    else:
+        src, origin, src_errors = _src_res
+    prefetched_code = _code_res if isinstance(_code_res, str) else None
     if src:
         if len(src) > MAX_SOURCE_CHARS:
             src = src[:MAX_SOURCE_CHARS]
@@ -1133,7 +1187,8 @@ def scan_evm_address(chain, address):
             result = summarize("evm", result["findings"], result["meta"])
         result["kind"] = "evm"
         result["meta"].update(meta)
-        _scan_proxy_implementation(chain, address, result)
+        _scan_proxy_implementation(chain, address, result,
+                                   prefetched_code=prefetched_code)
         return result
     # Bytecode-only fallback via public RPC
     meta["source"] = "NOT verified — bytecode-only checks"
@@ -1152,13 +1207,9 @@ def scan_evm_address(chain, address):
         "Bytecode checks below are shallow and can false-positive.",
         "// Verify source: forge verify-contract <addr> <Contract> --chain <id>\n"
         "// or upload to Sourcify so anyone can read the exact deployed code."))
-    try:
-        rpc = http_json_fallback([CHAINS[chain]["rpc"],
-                                  CHAINS[chain].get("rpc_fallback")], {
-            "jsonrpc": "2.0", "id": 1, "method": "eth_getCode",
-            "params": [address, "latest"]})
-        code = (rpc.get("result") or "0x").lower()
-    except Exception as e:
+    if prefetched_code is not None:
+        code = prefetched_code
+    else:
         code = "0x"
         meta["rpc_error"] = "upstream unavailable"
     if code in ("0x", "0x0", ""):
@@ -1197,7 +1248,8 @@ def scan_evm_address(chain, address):
                                     "(PUSH data excluded; metadata trailer may still false-positive)",
                                     why, fix))
     result = summarize("evm", findings, meta)
-    _scan_proxy_implementation(chain, address, result)
+    _scan_proxy_implementation(chain, address, result,
+                               prefetched_code=code)
     return result
 
 
@@ -1225,7 +1277,8 @@ _ADMIN_SLOT = "0xb53127684a568b3173ae13b9f8a6016e243e63b6e8ee1178d6a717850b5d610
 def _evm_rpc(chain, method, params):
     return http_json_fallback(
         [CHAINS[chain]["rpc"], CHAINS[chain].get("rpc_fallback")],
-        {"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+        {"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
+        timeout=10)
 
 
 def _merge(result, extra):
@@ -1234,14 +1287,27 @@ def _merge(result, extra):
                                 result["findings"] + extra, result["meta"]))
 
 
-def _scan_proxy_implementation(chain, address, result):
+def _scan_proxy_implementation(chain, address, result,
+                               prefetched_code=None):
     """If this is an EIP-1967 proxy, also scan the implementation contract
     and merge its findings — scanning only the proxy stub is meaningless."""
-    # EIP-1967 admin slot + diamond loupe facets() + minimal-proxy code.
+    # Admin slot, diamond facets() and implementation slot are
+    # independent reads: fetch them in parallel (three sequential RPC
+    # round-trips were ~1.5-3s of every proxy scan).
+    def _slot(slot):
+        rpc = _evm_rpc(chain, "eth_getStorageAt", [address, slot, "latest"])
+        return (rpc.get("result") or "").lower()
+
+    def _facets():
+        rpc = _evm_rpc(chain, "eth_call",
+                       [{"to": address, "data": "0x7a0ed627"}, "latest"])
+        return (rpc.get("result") or "").lower()
+
+    admin_res, facets_res, impl_res = _parallel(
+        [lambda: _slot(_ADMIN_SLOT), _facets, lambda: _slot(_IMPL_SLOT)])
     extra = []
-    try:
-        rpc = _evm_rpc(chain, "eth_getStorageAt", [address, _ADMIN_SLOT, "latest"])
-        aslot = (rpc.get("result") or "").lower()
+    if isinstance(admin_res, str):
+        aslot = admin_res
         if re.fullmatch(r"0x[0-9a-f]{64}", aslot) and aslot[-40:] != "0" * 40:
             admin = "0x" + aslot[-40:]
             result["meta"]["proxy_admin"] = admin
@@ -1251,12 +1317,8 @@ def _scan_proxy_implementation(chain, address, result):
                 "This admin can upgrade the implementation; a single EOA "
                 "admin is a rug/takeover surface.",
                 "// Admin should be a multisig + timelock (ProxyAdmin)."))
-    except Exception:
-        pass
-    try:
-        rpc = _evm_rpc(chain, "eth_call",
-                       [{"to": address, "data": "0x7a0ed627"}, "latest"])  # facets()
-        res = (rpc.get("result") or "").lower()
+    if isinstance(facets_res, str):
+        res = facets_res
         if re.fullmatch(r"0x[0-9a-f]+", res) and len(res) > 130:
             n = int(res[66:130], 16) if len(res) >= 130 else 0
             if 0 < n <= 512:
@@ -1269,14 +1331,8 @@ def _scan_proxy_implementation(chain, address, result):
                     "does not cover every facet.",
                     "// Verify every facet source + diamondCut authority "
                     "(multisig/timelock)."))
-    except Exception:
-        pass
     _merge(result, extra)
-    try:
-        rpc = _evm_rpc(chain, "eth_getStorageAt",
-                       [address, _IMPL_SLOT, "latest"])
-        slot = (rpc.get("result") or "").lower()
-    except Exception:
+    if isinstance(impl_res, Exception):
         _merge(result, [finding(
             "coverage-unverified", "Proxy check could not be verified (RPC failed)",
             "medium", "high", address,
@@ -1284,6 +1340,7 @@ def _scan_proxy_implementation(chain, address, result):
             "contract might be a proxy whose real logic was not scanned.",
             "// Retry when the RPC answers; do not assume non-proxy.")])
         return
+    slot = impl_res
     if not re.fullmatch(r"0x[0-9a-f]{64}", slot):
         _merge(result, [finding(
             "coverage-unverified", "Proxy check returned malformed data",
@@ -1316,8 +1373,10 @@ def _scan_proxy_implementation(chain, address, result):
     if impl == "0x" + "0" * 40 or impl.lower() == address.lower():
         # EIP-1167 minimal proxy: fixed 45-byte clone bytecode.
         try:
-            rpc = _evm_rpc(chain, "eth_getCode", [address, "latest"])
-            code = (rpc.get("result") or "").lower()
+            code = prefetched_code
+            if code is None:
+                rpc = _evm_rpc(chain, "eth_getCode", [address, "latest"])
+                code = (rpc.get("result") or "").lower()
             m = re.fullmatch(r"0x363d3d373d3d3d363d73([0-9a-f]{40})"
                              r"5af43d82803e903d91602b57fd5bf3", code)
             if m:
@@ -1621,8 +1680,10 @@ def scan_solana_address(address):
 
 
 # -------------------------------------------------------------------- NEAR
-NEAR_RPC = "https://rpc.mainnet.near.org"
-NEAR_RPC_FALLBACK = "https://rpc.mainnet.fastnear.com"
+# fastnear measured ~2x faster than rpc.mainnet.near.org
+# (3-4s vs 6-7s per query, 2026-12-29); keep official as fallback.
+NEAR_RPC = "https://rpc.mainnet.fastnear.com"
+NEAR_RPC_FALLBACK = "https://rpc.mainnet.near.org"
 NEAR_NO_CODE_HASH = "11111111111111111111111111111111"
 
 
@@ -1810,7 +1871,7 @@ def near_query(request_type, account_id):
                                 "params": {"request_type": request_type,
                                            "finality": "final",
                                            "account_id": account_id}},
-                              timeout=30)
+                              timeout=15)
     if isinstance(data, dict) and data.get("error"):
         err = data["error"]
         msg = err.get("message") or str(err) if isinstance(err, dict) else str(err)
@@ -1833,11 +1894,22 @@ def scan_near_address(account_id):
                       "by the address — authority/key checks only. "
                       "Paste Rust/near-sdk source for code checks."}
     findings = []
-    try:
-        acct, err = near_query("view_account", account_id)
-    except Exception as e:
+    # view_account / view_code / view_access_key_list are independent:
+    # fetch in parallel (each public-RPC query takes seconds; three
+    # sequential queries were a ~20s scan).
+    def _q(request_type):
+        try:
+            return near_query(request_type, account_id)
+        except Exception as e:
+            return e
+    _acct_res, _code_res, _keys_res = _parallel(
+        [lambda: _q("view_account"), lambda: _q("view_code"),
+         lambda: _q("view_access_key_list")])
+    if isinstance(_acct_res, Exception):
         meta["rpc_error"] = "upstream unavailable"
-        acct, err = None, str(e)
+        acct, err = None, str(_acct_res)
+    else:
+        acct, err = _acct_res
     if not acct:
         if meta.get("rpc_error"):
             findings.append(finding(
@@ -1875,7 +1947,9 @@ def scan_near_address(account_id):
             "verify) so the wasm hash can be matched to audited source.\n"
             "// Paste the Rust/near-sdk source into this scanner for code checks."))
         try:
-            code, _ = near_query("view_code", account_id)
+            if isinstance(_code_res, Exception):
+                raise _code_res
+            code, _ = _code_res
             if code:
                 wasm = base64.b64decode(code.get("code_base64") or "")
                 meta["wasm_bytes"] = len(wasm)
@@ -1936,7 +2010,9 @@ def scan_near_address(account_id):
     # access keys = who can act as this account
     keys_unverified = False
     try:
-        key_list, keys_err = near_query("view_access_key_list", account_id)
+        if isinstance(_keys_res, Exception):
+            raise _keys_res
+        key_list, keys_err = _keys_res
         if key_list is None:
             keys_unverified = True
     except Exception:
@@ -2029,7 +2105,7 @@ query ($address: SuiAddress!) {
 def sui_object(address):
     data = http_json(SUI_GRAPHQL, {"query": SUI_OBJECT_QUERY,
                                    "variables": {"address": address}},
-                     timeout=30)
+                     timeout=15, retries=0)
     if isinstance(data, dict) and data.get("errors"):
         raise ValueError(str(data["errors"][0].get("message"))[:200])
     return ((data or {}).get("data") or {}).get("object")
@@ -2056,11 +2132,20 @@ def scan_sui_address(address):
                       "type/owner/capability checks only. "
                       "Paste Move source for code checks."}
     findings = []
-    try:
-        obj = sui_object(address)
-    except Exception as e:
+    # Object and package-ABI queries are independent (the ABI result
+    # is only used for packages): run together, GraphQL takes seconds.
+    def _functions():
+        return http_json(SUI_GRAPHQL,
+                         {"query": SUI_FUNCTIONS_QUERY,
+                          "variables": {"address": address}},
+                         timeout=15, retries=0)
+    _obj_res, _fn_res = _parallel(
+        [lambda: sui_object(address), _functions])
+    if isinstance(_obj_res, Exception):
         meta["rpc_error"] = "upstream unavailable"
         obj = None
+    else:
+        obj = _obj_res
     if not obj:
         if meta.get("rpc_error"):
             findings.append(finding(
@@ -2104,9 +2189,9 @@ def scan_sui_address(address):
             "(package::make_immutable)."))
         # Package ABI: entry functions are the callable surface.
         try:
-            fdata = http_json(SUI_GRAPHQL,
-                              {"query": SUI_FUNCTIONS_QUERY,
-                               "variables": {"address": address}}, timeout=30)
+            if isinstance(_fn_res, Exception):
+                raise _fn_res
+            fdata = _fn_res
             if isinstance(fdata, dict) and fdata.get("errors"):
                 raise ValueError("graphql functions error")
             fobj = ((fdata or {}).get("data") or {}).get("object") or {}
@@ -4589,8 +4674,9 @@ def _tron_hex_to_base58(hex40):
     return _tron_base58check(b"\x41" + bytes.fromhex(hex40))
 
 
-def _tron_post(path, payload, timeout=20):
-    return http_json(TRONGRID_API + path, payload, timeout=timeout)
+def _tron_post(path, payload, timeout=12):
+    return http_json(TRONGRID_API + path, payload, timeout=timeout,
+                     retries=0)
 
 
 def _tron_constant(address, selector):
@@ -4704,25 +4790,30 @@ def scan_tron_address(address):
                       "verified source via TronScan when it answers. "
                       "Paste Solidity source for full code checks."}
     findings = []
-    try:
-        contract = _tron_post("/wallet/getcontract",
-                              {"value": address, "visible": True})
-    except Exception:
-        contract = None
+    # getcontract / getaccount / TronScan are independent and each
+    # TronGrid call takes seconds keyless: fetch together up front.
+    _contract_res, _acct_res, _scan_res = _parallel([
+        lambda: _tron_post("/wallet/getcontract",
+                           {"value": address, "visible": True}),
+        lambda: _tron_post("/wallet/getaccount",
+                           {"address": address, "visible": True}),
+        lambda: _tronscan_contract(address)])
+    contract = None if isinstance(_contract_res, Exception) \
+        else _contract_res
+    _prefetched_acct = None if isinstance(_acct_res, Exception) \
+        else _acct_res
+    _prefetched_scan = None if isinstance(_scan_res, Exception) \
+        else _scan_res
+    _scan_failed = isinstance(_scan_res, Exception)
     if not isinstance(contract, dict) or not contract:
         # TronGrid down/empty: TronScan fallback for existence, else
         # distinguish wallet vs not-found vs API failure honestly.
-        scan_row = None
-        if contract is None:
-            try:
-                scan_row = _tronscan_contract(address)
-            except Exception:
-                scan_row = None
-            if scan_row:
-                contract = {"contract_address": address,
-                            "name": scan_row.get("name"),
-                            "abi": {"entrys": []},
-                            "_tronscan": scan_row}
+        scan_row = _prefetched_scan if contract is None else None
+        if scan_row:
+            contract = {"contract_address": address,
+                        "name": scan_row.get("name"),
+                        "abi": {"entrys": []},
+                        "_tronscan": scan_row}
         if not contract:
             if contract is None and scan_row is None:
                 findings.append(finding(
@@ -4735,11 +4826,7 @@ def scan_tron_address(address):
                     "// Retry in a few minutes; verify on tronscan.org."))
                 return summarize("tron", findings, meta)
             # Empty getcontract: wallet or nonexistent. getaccount tells.
-            try:
-                acct = _tron_post("/wallet/getaccount",
-                                  {"address": address, "visible": True})
-            except Exception:
-                acct = None
+            acct = _prefetched_acct
             if isinstance(acct, dict) and acct.get("address"):
                 findings.append(finding(
                     "not-contract", "This is a Tron account, not a contract",
@@ -4795,10 +4882,11 @@ def scan_tron_address(address):
             "nothing scannable was found.",
             "// Verify the contract address on tronscan.org."))
         return summarize("tron", findings, meta)
-    # Account balance/name (best effort).
+    # Account balance/name (best effort, prefetched above).
     try:
-        acct = _tron_post("/wallet/getaccount",
-                          {"address": address, "visible": True})
+        acct = _prefetched_acct
+        if acct is None:
+            raise ValueError("getaccount failed")
         if isinstance(acct, dict) and acct:
             if acct.get("account_name"):
                 meta["account_name"] = str(acct["account_name"])[:80]
@@ -4812,16 +4900,24 @@ def scan_tron_address(address):
             "// Retry / check tronscan.org."))
     # Constant calls for the views the ABI actually declares.
     owner, paused, supply = None, None, None
-    for sel, key in (("owner()", "owner"), ("getOwner()", "owner"),
-                     ("paused()", "paused"),
-                     ("totalSupply()", "supply"),
-                     ("name()", "name"), ("symbol()", "symbol"),
-                     ("decimals()", "decimals")):
-        fname = sel[:-2]
-        if fname not in view_fns or (key == "owner" and owner):
+    _wanted = [(sel, key) for sel, key in
+               (("owner()", "owner"), ("getOwner()", "owner"),
+                ("paused()", "paused"),
+                ("totalSupply()", "supply"),
+                ("name()", "name"), ("symbol()", "symbol"),
+                ("decimals()", "decimals"))
+               if sel[:-2] in view_fns]
+    # Constant calls are independent read-only queries; TronGrid
+    # keyless takes seconds each, so run them together.
+    _words = _parallel([lambda sel=sel: _tron_constant(address, sel)
+                        for sel, _key in _wanted])
+    for (sel, key), _word_res in zip(_wanted, _words):
+        if key == "owner" and owner:
             continue
         try:
-            word = _tron_constant(address, sel)
+            if isinstance(_word_res, Exception):
+                raise _word_res
+            word = _word_res
         except Exception:
             word = None
             if key in ("owner", "paused"):
@@ -4930,10 +5026,10 @@ def scan_tron_address(address):
             "// Publish verified source for audit."))
     # Verified source via TronScan (best effort; 429 keyless is common).
     source = None
-    scan_row = contract.get("_tronscan")
+    scan_row = contract.get("_tronscan") or _prefetched_scan
     try:
-        if scan_row is None:
-            scan_row = _tronscan_contract(address)
+        if scan_row is None and _scan_failed:
+            raise ValueError("TronScan failed")
         source = _tron_find_source(scan_row)
         if scan_row:
             meta["tronscan_checked"] = True
@@ -4971,6 +5067,7 @@ _SOURCE_KINDS = {"solidity", "rust", "near_source", "move",
 _scan_cache = {}
 _scan_cache_lock = threading.Lock()
 _CACHE_TTL = 120.0
+_PARTIAL_CACHE_TTL = 60.0
 
 
 def _validate_payload(payload):
@@ -5039,7 +5136,7 @@ def handle_scan(payload):
         cache_key = (kind, payload.get("chain", ""), addr)
         with _scan_cache_lock:
             hit = _scan_cache.get(cache_key)
-            if hit and time.monotonic() - hit[0] < _CACHE_TTL:
+            if hit and time.monotonic() - hit[0] < hit[2]:
                 return json.loads(json.dumps(hit[1]))  # copy
     _deadline.at = time.monotonic() + SCAN_DEADLINE_SECONDS
     _t0 = time.monotonic()
@@ -5053,12 +5150,19 @@ def handle_scan(payload):
           f"ms={int((time.monotonic() - _t0) * 1000)}",
           file=sys.stderr, flush=True)  # stderr: MCP stdout is protocol
     _partial = any(f["id"] in PARTIAL_IDS for f in result.get("findings", []))
-    if cache_key and result.get("score") is not None and not _partial:
+    if cache_key and result.get("score") is not None:
+        # Partial results are cached briefly, not never: a provider
+        # outage (e.g. Blockscout answering a Cloudflare challenge)
+        # otherwise makes EVERY scan of that address pay the full
+        # upstream latency again, and a user retrying after a timeout
+        # re-runs the whole scan instead of reading the finished one.
+        # The result still labels itself partial; 60s bounds staleness.
+        ttl = _PARTIAL_CACHE_TTL if _partial else _CACHE_TTL
         with _scan_cache_lock:
             if len(_scan_cache) >= 256:
                 _scan_cache.clear()
             _scan_cache[cache_key] = (time.monotonic(),
-                                      json.loads(json.dumps(result)))
+                                      json.loads(json.dumps(result)), ttl)
     return result
 
 
