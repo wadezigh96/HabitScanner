@@ -23,7 +23,7 @@ project; contributions that keep it that way are the easiest to merge.
 git clone https://github.com/wadezigh96/HabitScanner.git
 cd HabitScanner
 python3 app.py                              # http://127.0.0.1:8788
-python3 -m unittest discover -s tests -v    # 198 tests, no network
+python3 -m unittest discover -s tests -v    # 447 tests, no network
 ```
 
 Python 3.11+. There is nothing to install.
@@ -39,7 +39,7 @@ Python 3.11+. There is nothing to install.
 3. False-positive reports are first-class contributions: include the
    contract address or a minimal source snippet, the finding you got,
    and why it is wrong.
-4. Keep the full suite green and fast (~2 seconds). Note the new
+4. Keep the full suite green and fast (under a minute). Note the new
    test count in the PR if it changes.
 5. Update `README.md` / `docs/` and add a `CHANGELOG.md` entry under
    **Unreleased** when behavior or coverage changes.

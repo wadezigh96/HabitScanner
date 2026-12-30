@@ -387,7 +387,7 @@ def _sender_check(body, params=(), state_vars=None,
     for m in re.finditer(
             r"if\s*\(\s*(?:msg\.sender|_msgSender\s*\(\s*\))\s*!="
             r"\s*([A-Za-z_]\w*(?:\s*\(\s*\))?|address\s*\([^)]*\))"
-            r"\s*\)\s*(?:\{\s*)?(revert|throw)", body):
+            r"\s*\)\s*(?:\{\s*)?(revert|throw|return\b)", body):
         if bound(m.group(1)) and ok(m.start()):
             return True
     # EnumerableSet membership: require(_minters.contains(msg.sender))
@@ -1623,8 +1623,14 @@ def _deep_audit_impl(src):
         ev = f.header
         is_init = bool(re.match(r"initialize|reinitialize|__\w+_init",
                                 f.name))
-        is_mint = bool(re.match(r"mint", f.name)) or "_mint(" in body_all
-        is_burn = bool(re.match(r"burn", f.name)) or "_burn(" in body_all
+        _mint_effect = bool(re.search(
+            r"_mint\s*\(|totalSupply\s*[+\-]?=|"
+            r"\w+\s*(\[[^\]]+\])?\s*\+=", body_all))
+        is_mint = (bool(re.match(r"mint", f.name)) and _mint_effect) \
+            or "_mint(" in body_all
+        is_burn = (bool(re.match(r"burn", f.name)) and bool(re.search(
+            r"_burn\s*\(|totalSupply\s*-=", body_all))) \
+            or "_burn(" in body_all
         is_withdraw = bool(re.match(
             r"withdraw|sweep|rescue|recover|drain|claimFees", f.name))
         is_upgrade = bool(re.match(

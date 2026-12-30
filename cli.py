@@ -17,6 +17,7 @@ reject empty input instead of scanning nothing.
 Python standard library only. Pattern + structural scanner, NOT an audit.
 """
 import argparse
+import re
 import contextlib
 import io
 import json
@@ -142,14 +143,20 @@ def format_human(result, color=False, width=None, max_findings=None):
     lines.append("")
     lines.append(_wrap(result.get("disclaimer") or app.DISCLAIMER, width,
                        indent=""))
-    return "\n".join(lines)
+    out = "\n".join(lines)
+    # Strip control chars from untrusted evidence; keep our own
+    # SGR color codes (ESC[...m) when color is enabled.
+    out = re.sub(r"\x1b(?!\[[0-9;]*m)", "", out) if color else \
+        out.replace("\x1b", "")
+    return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1a\x1c-\x1f\x7f]", "", out)
 
 
 def _read_source(path):
+    cap = 400_001  # handle_scan cap + 1 so oversize still errors
     if path == "-":
-        return sys.stdin.read()
+        return sys.stdin.read(cap)
     with open(path, "r", encoding="utf-8", errors="replace") as fh:
-        return fh.read()
+        return fh.read(cap)
 
 
 def _cmd_kinds(_args):

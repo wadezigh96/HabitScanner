@@ -315,6 +315,9 @@ class AntiAbuse(unittest.TestCase):
         app._scan_cache.clear()
 
     def test_client_ip_spoofing(self):
+        import os
+        os.environ["HABIT_TRUST_PROXY"] = "1"
+        self.addCleanup(os.environ.pop, "HABIT_TRUST_PROXY", None)
         h = app.Handler.__new__(app.Handler)
         h.client_address = ("10.0.0.1", 1234)
 

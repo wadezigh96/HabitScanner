@@ -228,7 +228,7 @@ def _function_window(lines, start_idx, max_lines=40):
 
 _GUARD_RE = re.compile(
     r"only[A-Z]\w*|only_\w+|_checkRole|hasRole|require\s*\(\s*msg\.sender|"
-    r"msg\.sender\s*==|_checkOwner|checkOwner|isOwner|isAdmin|"
+    r"msg\.sender\s*==|msg\.sender\s*!=\s*\w+\s*\)\s*(?:\{\s*)?return\b|_checkOwner|checkOwner|isOwner|isAdmin|"
     r"initializer|reinitializer")
 
 
@@ -833,6 +833,44 @@ def scan_solidity(src):
         f.append(finding("delegatecall", title, sev, conf, ln,
                          why, fix, i))
 
+    # --- arbitrary external call: public entry taking target+data
+    # from caller, unguarded = anyone spends this contract's
+    # approvals/balance. Proven shape only: both params in header,
+    # param.call(param) in body, no guard in window.
+    for m in re.finditer(
+            r"function\s+(\w+)\s*\(\s*address\s+(\w+)\s*,\s*"
+            r"bytes\s+(?:calldata|memory)\s+(\w+)[^)]*\)\s*"
+            r"(external|public)([^{;]{0,300})\{", src):
+        i = _line_no(_offs, m.start())
+        window = _function_window(_lines, i - 1)
+        tgt, data = m.group(2), m.group(3)
+        if _GUARD_RE.search(window) or _GUARD_RE.search(m.group(5)):
+            continue
+        if re.search(r"\b" + tgt + r"\s*\.\s*call\s*(\{[^}]*\})?\s*\(\s*" + data + r"\b", window):
+            f.append(finding(
+                "arbitrary-call",
+                "Unguarded arbitrary external call (caller chooses target and calldata)",
+                "critical", "high",
+                " ".join(m.group(0).split())[:200],
+                "Any caller can make this contract call any target with any calldata, spending its balance and token approvals.",
+                "// Guard with onlyOwner/role and allowlist targets:\n"
+                "function execute(address target, bytes calldata data) external onlyOwner { ... }",
+                i))
+    # --- assembly delegatecall with caller-supplied target
+    for i, ln in find_lines(src, r"delegatecall\s*\(\s*gas\s*\(\s*\)"):
+        head = _enclosing_header(_lines, i - 1)
+        window = "\n".join(_lines[max(0, i - 12):i + 2])
+        if _GUARD_RE.search(head) or _GUARD_RE.search(window) or \
+                re.search(r"\b(internal|private|fallback|receive)\b", head):
+            continue
+        f.append(finding(
+            "assembly-delegatecall",
+            "Assembly delegatecall in unguarded public function",
+            "critical", "medium", ln,
+            "Inline-assembly delegatecall outside a guarded/proxy path can hand this contract's storage to caller-chosen code.",
+            "// Only delegatecall to a fixed implementation behind a guard; never a caller-supplied target.",
+            i))
+
     # --- selfdestruct
     for i, ln in find_lines(src, r"selfdestruct\s*\(|suicide\s*\("):
         f.append(finding("selfdestruct", "selfdestruct present", "high", "high", ln,
@@ -846,6 +884,11 @@ def scan_solidity(src):
         if ln.rstrip().endswith(";"):
             continue  # interface declaration, not an implementation
         window = _function_window(_lines, i - 1)
+        if re.search(r"\b(internal|private)\b", ln):
+            continue  # not externally reachable by itself
+        if not re.search(r"_mint\s*\(|totalSupply\s*[+\-]?=|"
+                         r"\w+\s*(\[[^\]]+\])?\s*\+=", window):
+            continue  # empty/interface-like: no minting effect proven
         guarded = bool(_GUARD_RE.search(window))
         capped = _capped
         # ERC4626 vault mint(shares, receiver): shares minted against
@@ -5467,15 +5510,34 @@ def scan_ton_source(src):
             body, r"send_raw_message\s*\([^)]*,\s*(128|160|96)\b|"
                   r"mode\s*:\s*SendRemainingBalance|"
                   r"SendRemainingValue\s*\+"):
+        _admin_from_body = bool(re.search(
+            r"(admin|owner)\w*\s*=\s*[^;]*(in_msg_body|load_msg_addr|"
+            r"parse_std_addr)", body))
+        _drain_sev = ("critical" if (not sender_check or _admin_from_body)
+                      else "medium")
         f.append(finding(
             "ton-source-drain-mode",
-            "Send mode drains the whole balance (128 / remaining)",
-            "medium", "medium", ln,
+            "Send mode drains the whole balance (128 / remaining)"
+            + (" without a trustworthy sender guard"
+               if _drain_sev == "critical" else ""),
+            _drain_sev, "medium", ln,
             "Mode 128 sends the entire remaining balance (160 also "
             "destroys the account). If any caller can trigger this "
             "path, the contract can be emptied in one message.",
             ";; Send an explicit amount; reserve storage rent first:\n"
             ";; raw_reserve(amount, 0); send_raw_message(msg, 0);", i))
+        break
+    for i, ln in find_lines(body, r"\bset_data\s*\("):
+        if not sender_check:
+            f.append(finding(
+                "ton-source-set-data",
+                "set_data without a visible sender check",
+                "high", "medium", ln,
+                "set_data rewrites contract storage (often the admin); "
+                "no sender equality check is visible, so anyone may "
+                "be able to replace it.",
+                "throw_unless(401, equal_slices(sender_address, "
+                "admin_address));", i))
         break
     # privileged handlers without sender check
     priv = find_lines(
@@ -6744,7 +6806,9 @@ class Handler(BaseHTTPRequestHandler):
         return None
 
     def _client_ip(self):
-        # Behind Cloudflare+Render. CF-Connecting-IP is set by Cloudflare
+        if os.environ.get("HABIT_TRUST_PROXY") != "1":
+            return self.client_address[0]
+        # Behind Cloudflare+Render (only when operator opts in). CF-Connecting-IP is set by Cloudflare
         # and cannot be spoofed through it. Fallback: X-Forwarded-For
         # second-from-right (client-supplied entries sit left of the real
         # client IP appended by the edge; taking the FIRST entry, as
