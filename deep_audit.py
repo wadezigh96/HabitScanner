@@ -666,6 +666,153 @@ def _sol_param_names(params):
     return names
 
 
+_VAULT_MARKER_FNS = {"totalAssets", "convertToShares",
+                     "convertToAssets", "previewDeposit", "previewMint",
+                     "previewWithdraw", "previewRedeem", "maxDeposit",
+                     "maxMint", "asset"}
+
+
+def _erc4626_vault_mint(c, f, body_all):
+    """True only for an ERC4626-style deposit/mint whose shares are
+    minted against assets actually pulled from the caller.
+
+    Public-by-design is NOT assumed from the name alone: a bare
+    mint(shares, receiver) that just _mints stays a critical
+    unguarded mint. Required, all together: (1) deposit/mint with
+    (uint assets|shares, address receiver) params, (2) ERC4626
+    markers (base or vault interface functions), and (3) an asset
+    pull on the path (transferFrom/safeTransferFrom, an internal
+    _deposit that pulls, or super.deposit/super.mint)."""
+    if f.name not in ("deposit", "mint"):
+        return False
+    segs = _split_top(f.params)
+    if len(segs) != 2:
+        return False
+    names = _sol_param_names(f.params)
+    if len(names) != 2:
+        return False
+    amount, receiver = names
+    if not re.search(r"asset|share", amount, re.I):
+        return False
+    if not re.search(r"receiver", receiver, re.I):
+        return False
+    if not re.match(r"u?int\d*\b", segs[0].strip()):
+        return False
+    if not re.match(r"address\b", segs[1].strip()):
+        return False
+    markers = any(re.search(r"ERC4626", b) for b in c.bases) or \
+        any(g.name in _VAULT_MARKER_FNS for g in c.functions) or \
+        bool(re.search(r"ERC4626|totalAssets|convertToShares|"
+                       r"convertToAssets|previewDeposit|previewMint",
+                       body_all))
+    if not markers:
+        return False
+    pull = bool(re.search(
+        r"(safeTransferFrom|transferFrom)\s*\(", body_all)) or \
+        bool(re.search(r"super\.(deposit|mint)\s*\(", body_all))
+    return pull
+
+
+def _erc4626_vault_exit(c, f, body_all):
+    """ERC4626 withdraw/redeem(assets|shares, receiver, owner):
+    public by design only when burning the owner's shares is bound
+    by an allowance spend for msg.sender (or owner == caller).
+    Without _spendAllowance/allowance evidence it stays flagged."""
+    if f.name not in ("withdraw", "redeem"):
+        return False
+    segs = _split_top(f.params)
+    names = _sol_param_names(f.params)
+    if len(segs) != 3 or len(names) != 3:
+        return False
+    if not re.search(r"asset|share", names[0], re.I):
+        return False
+    if not re.search(r"receiver", names[1], re.I):
+        return False
+    if not re.search(r"owner", names[2], re.I):
+        return False
+    markers = any(re.search(r"ERC4626", b) for b in c.bases) or \
+        any(g.name in _VAULT_MARKER_FNS for g in c.functions) or \
+        bool(re.search(r"ERC4626|totalAssets|convertToShares|"
+                       r"convertToAssets|previewWithdraw|previewRedeem",
+                       body_all))
+    if not markers:
+        return False
+    # _spendAllowance(owner, spender, shares): spender may be a
+    # helper parameter (caller) bound to msg.sender at the entry.
+    # Spender == owner would be a tautology, not a defense.
+    _sp = re.search(r"_spendAllowance\s*\(\s*" + re.escape(names[2]) +
+                    r"\s*,\s*(msg\.sender|[A-Za-z_]\w*)\s*,", body_all)
+    allowance = bool(_sp and _sp.group(1) != names[2]) or bool(
+        re.search(r"allowance\s*\(\s*" + re.escape(names[2]) +
+                  r"\s*,\s*msg\.sender", body_all))
+    burns_owner = bool(re.search(
+        r"_burn\s*\(\s*" + re.escape(names[2]) + r"\b", body_all))
+    return allowance and burns_owner
+
+
+def _delegatecall_sites(f):
+    """[(target_expr, arg_expr)] for direct delegatecalls in f.body."""
+    out = []
+    for m in re.finditer(r"([A-Za-z_][\w\.\(\)]*?)\s*\.\s*delegatecall"
+                         r"\s*(?:\{[^}]*\})?\s*\(", f.body):
+        end = _match(f.body, m.end() - 1, "(", ")")
+        out.append((m.group(1), f.body[m.end():end].strip()))
+    return out
+
+
+def _delegatecall_class(c, f):
+    """Classify delegatecall reachable from public entry f.
+
+    Returns (severity, reason) or None when no delegatecall is
+    reachable. Guarded (onlyOwner/role/sender check) is a
+    centralization risk (medium), not an arbitrary-caller takeover.
+    A proxy fallback forwarding msg.data to a stored implementation
+    is likewise medium: msg.sender is preserved, so implementation
+    guards still bind the original caller. Critical is reserved for
+    an unguarded entry where the caller controls the target or
+    supplies arbitrary calldata to a fixed target outside the
+    proxy-fallback shape."""
+    sites = _delegatecall_sites(f)
+    helpers = [g for g in getattr(f, "reachable", [])
+               if _delegatecall_sites(g)]
+    if not sites and not helpers:
+        return None
+    if f.guarded:
+        return ("medium",
+                "delegatecall is behind an access guard; the risk is "
+                "centralization in that privileged caller, not "
+                "arbitrary-caller takeover")
+    params = set(_sol_param_names(f.params))
+    for target, arg in sites:
+        t = re.sub(r"^(address|payable)\s*\(\s*|\s*\)$", "", target)
+        if t in params:
+            return ("critical",
+                    "unguarded entry lets any caller choose the "
+                    "delegatecall target")
+        arg_id = re.match(r"^([A-Za-z_]\w*)$", arg)
+        if arg_id and arg_id.group(1) in params \
+                and f.name not in ("fallback", "receive"):
+            return ("critical",
+                    "unguarded entry lets any caller supply arbitrary "
+                    "delegatecall calldata")
+    if helpers:
+        # Helper delegatecall: critical only when this entry passes
+        # its own caller-controlled target/data into the helper.
+        for g in helpers:
+            call = re.search(r"\b" + re.escape(g.name) +
+                             r"\s*\(([^)]*)\)", f.body)
+            if call and f.name not in ("fallback", "receive"):
+                args = {a.strip() for a in call.group(1).split(",")}
+                if args & params:
+                    return ("critical",
+                            "unguarded entry passes caller-controlled "
+                            "target/data into a delegatecall helper")
+    return ("medium",
+            "delegatecall target is not caller-controlled (proxy/"
+            "fixed-implementation shape); upgrade authority over "
+            "the implementation is the risk to verify")
+
+
 def _mod_args(f, mname):
     m = re.search(r"\b" + re.escape(mname) + r"\s*\(", f.header)
     if not m:
@@ -1592,9 +1739,19 @@ def _deep_audit_impl(src):
         backed_mint = bool(re.search(
             r"_mint\s*\([^)]*msg\.value", body_all)) or (
             f.payable and f.name in ("deposit", "depositTo", "receive",
-                                     "fallback"))
+                                     "fallback")) or \
+            _erc4626_vault_mint(c, f, body_all)
         if is_mint and backed_mint:
-            is_mint = False  # 1:1 ETH-backed wrap, public by design
+            # 1:1 ETH-backed wrap, or ERC4626 shares minted against
+            # assets pulled from the caller: public by design, not
+            # an unguarded free mint.
+            is_mint = False
+        if _erc4626_vault_exit(c, f, body_all):
+            # Shares burned from owner only against caller's
+            # allowance: the standard ERC4626 exit, not a sweep.
+            is_withdraw = False
+            is_burn = False
+            backed_mint = True  # supply write is share accounting
         if is_mint and id(f) not in bypass_replace:
             if not f.guarded:
                 add(("mint", c.name, f.name),
@@ -1891,19 +2048,45 @@ def _deep_audit_impl(src):
                     "any external call.",
                     f.line, f.end_line)
 
-        # -- delegatecall reachable unguarded
-        if any(k == "delegatecall" for k, _p, _t in f.calls) \
-                and not f.guarded:
-            add(("delegatecall", c.name, f.name),
-                "deep-unguarded-delegatecall",
-                f"Deep audit: {f.name}() reaches delegatecall without "
-                "access control", "critical", "medium", ev,
-                "Structural check: a public unguarded function executes "
-                "delegatecall, i.e. foreign code in this contract's "
-                "storage.",
-                "// Fixed trusted implementation only, guarded upgrade "
-                "path (proxy pattern).",
-                f.line, f.end_line)
+        # -- delegatecall reachable from this entry: severity by
+        # who controls target/data and whether a guard binds caller.
+        _dc = _delegatecall_class(c, f)
+        if _dc:
+            _sev, _reason = _dc
+            if _sev == "critical":
+                add(("delegatecall", c.name, f.name),
+                    "deep-unguarded-delegatecall",
+                    f"Deep audit: {f.name}() reaches delegatecall "
+                    "without access control", "critical", "medium",
+                    ev,
+                    "Structural check: " + _reason + ". delegatecall "
+                    "runs foreign code in this contract's storage.",
+                    "// Never delegatecall to a caller-chosen target "
+                    "or with caller-supplied calldata. Fixed trusted "
+                    "implementation only, guarded upgrade path "
+                    "(proxy pattern).",
+                    f.line, f.end_line)
+            elif f.guarded:
+                add(("delegatecall", c.name, f.name),
+                    "deep-guarded-delegatecall",
+                    f"Deep audit: {f.name}() delegatecall is guarded "
+                    "(centralization risk)", "medium", "medium", ev,
+                    "Structural check: " + _reason + ".",
+                    "// Keep the guard; put that privileged caller "
+                    "behind a multisig + timelock and document it. "
+                    "Do not remove the guard.",
+                    f.line, f.end_line)
+            else:
+                add(("delegatecall", c.name, f.name),
+                    "deep-proxy-delegatecall",
+                    f"Deep audit: {f.name}() delegatecalls a fixed "
+                    "implementation (proxy pattern)", "medium",
+                    "medium", ev,
+                    "Structural check: " + _reason + ".",
+                    "// Verify who can change the implementation "
+                    "(multisig + timelock) and that implementation "
+                    "functions guard their own callers.",
+                    f.line, f.end_line)
 
     # ---- bypass checks across functions / mechanisms ----
     def _param_names(f):

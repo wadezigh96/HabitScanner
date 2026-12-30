@@ -212,6 +212,21 @@ _GUARD_RE = re.compile(
     r"initializer|reinitializer")
 
 
+def _enclosing_header(lines, idx):
+    """Header text of the function enclosing 0-based line idx, or ''.
+    Bounded backwards search; used only to classify a finding's
+    caller context (guarded / internal / fallback), never to prove
+    safety on its own — deep audit re-checks structurally."""
+    for j in range(idx, max(-1, idx - 120), -1):
+        ln = lines[j]
+        if re.search(r"\b(function|fallback|receive|constructor)\b", ln):
+            head = " ".join(x.strip() for x in lines[j:j + 6])
+            return head.split("{")[0]
+        if j < idx and re.match(r"\s*(contract|library|interface)\b", ln):
+            break
+    return ""
+
+
 def strip_comments(src):
     """Blank // and /* */ comments, preserving line numbers and strings.
 
@@ -727,18 +742,46 @@ def scan_solidity(src):
                          "tx.origin can be tricked via an intermediary contract; never use it for auth.",
                          "require(msg.sender == owner, \"not owner\");  // use msg.sender", i))
 
-    # --- delegatecall
+    # --- delegatecall: severity by caller context. A guarded or
+    # internal/proxy delegatecall is a centralization risk (medium);
+    # critical needs an unguarded public entry taking target/data
+    # from the caller. Deep audit re-classifies structurally and
+    # dedupes this regex finding inside the same function.
     for i, ln in find_lines(src, r"\.delegatecall\s*\("):
-        user_input = bool(re.search(r"delegatecall\s*\(\s*(data|payload|_data|input|calldata)", ln)) \
-            or "msg.data" in ln
-        f.append(finding("delegatecall",
-                         "delegatecall" + (" with user-controlled data" if user_input else ""),
-                         "critical" if user_input else "medium",
-                         "high" if user_input else "medium", ln,
-                         "delegatecall runs foreign code in this contract's storage; "
-                         "a bad target/data means full takeover.",
-                         "// Only delegatecall to a fixed, trusted implementation (proxy pattern).\n"
-                         "// Never take target or calldata from arbitrary callers.", i))
+        head = _enclosing_header(_lines, i - 1)
+        guarded = bool(_GUARD_RE.search(head)) or bool(
+            _GUARD_RE.search("\n".join(
+                _lines[max(0, i - 12):i])))
+        internal = bool(re.search(r"\b(internal|private)\b", head))
+        proxy_shape = bool(re.search(
+            r"\b(fallback|receive)\b|function\s+_delegate\b", head))
+        user_input = bool(re.search(
+            r"delegatecall\s*\(\s*(data|payload|_data|input|calldata)", ln))
+        if guarded or internal or proxy_shape or not user_input:
+            why = ("delegatecall runs foreign code in this contract's "
+                   "storage. Here it sits behind a guard / inside an "
+                   "internal or proxy path, so the risk is "
+                   "centralization in the privileged caller or "
+                   "upgrade authority — verify that authority "
+                   "(multisig/timelock), it is not by itself an "
+                   "arbitrary-caller takeover.")
+            fix = ("// Keep the guard / fixed implementation. Put "
+                   "upgrade authority behind a multisig + timelock; "
+                   "never take target or calldata from arbitrary "
+                   "callers.")
+            title = "delegatecall (guarded/proxy path, centralization risk)"
+            sev, conf = "medium", "medium"
+        else:
+            why = ("delegatecall runs foreign code in this contract's "
+                   "storage; a bad target/data means full takeover.")
+            fix = ("// Only delegatecall to a fixed, trusted "
+                   "implementation (proxy pattern).\n"
+                   "// Never take target or calldata from arbitrary "
+                   "callers.")
+            title = "delegatecall with user-controlled data"
+            sev, conf = "critical", "high"
+        f.append(finding("delegatecall", title, sev, conf, ln,
+                         why, fix, i))
 
     # --- selfdestruct
     for i, ln in find_lines(src, r"selfdestruct\s*\(|suicide\s*\("):
@@ -755,6 +798,19 @@ def scan_solidity(src):
         window = _function_window(_lines, i - 1)
         guarded = bool(_GUARD_RE.search(window))
         capped = _capped
+        # ERC4626 vault mint(shares, receiver): shares minted against
+        # assets pulled from the caller is public by design. Require
+        # vault markers + an asset pull, mirroring deep audit, so a
+        # bare free mint with vault-like names still flags critical.
+        _vault_mint = bool(re.search(
+            r"function\s+mint\s*\(\s*u?int\d*\s+\w*(?:[Aa]ssets?|[Ss]hares?)"
+            r"\w*\s*,\s*address\s+\w*[Rr]eceiver\w*\s*\)", window)) and \
+            bool(re.search(r"ERC4626|totalAssets|convertToShares|"
+                           r"convertToAssets|previewMint", src)) and \
+            bool(re.search(r"(safeTransferFrom|transferFrom)\s*\(|"
+                           r"super\.mint\s*\(|_deposit\s*\(", window))
+        if _vault_mint:
+            continue
         if not guarded:
             f.append(finding("unguarded-mint", "Mint function without access control",
                              "critical", "medium", ln,
@@ -785,6 +841,14 @@ def scan_solidity(src):
         window = _function_window(_lines, i - 1) + m.group(3)
         if re.search(r"\w+\[msg\.sender\]", window):
             continue  # user withdrawing their own recorded balance
+        if m.group(1) in ("withdraw", "redeem") and re.search(
+                r"function\s+(withdraw|redeem)\s*\(\s*u?int\d*\s+"
+                r"\w*(?:[Aa]ssets?|[Ss]hares?)\w*\s*,\s*address\s+"
+                r"\w*[Rr]eceiver\w*\s*,\s*address\s+\w*[Oo]wner\w*",
+                window) and re.search(
+                r"ERC4626|totalAssets|convertToShares|previewWithdraw",
+                src) and "_spendAllowance" in src:
+            continue  # ERC4626 exit, allowance-bound (deep-checked)
         if not _GUARD_RE.search(window):
             f.append(finding("unguarded-setter",
                              "Sensitive function without visible access control",
@@ -1194,6 +1258,8 @@ def scan_solidity(src):
         "deep-unguarded-withdraw": {"unguarded-setter"},
         "deep-unguarded-upgrade": {"unguarded-setter"},
         "deep-unguarded-delegatecall": {"delegatecall"},
+        "deep-guarded-delegatecall": {"delegatecall"},
+        "deep-proxy-delegatecall": {"delegatecall"},
         "deep-signature-replay": {"ecrecover-unchecked", "permit-replay"},
         "deep-auth-bypass-weak-guard": {"tx-origin", "unguarded-setter",
                                         "unguarded-mint", "uncapped-mint"},

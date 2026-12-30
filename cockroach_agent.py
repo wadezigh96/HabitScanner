@@ -257,6 +257,64 @@ def _gate_auth(c, f):
     return False, "no guard bound to a privileged identity on this path"
 
 
+def _gate_mint(c, f):
+    """Free-mint attack: blocked by a guard, or by ERC4626 accounting
+    where shares are minted only against assets pulled from the
+    caller (deposit/mint by design). A vault-shaped mint with no
+    asset pull is still confirmed."""
+    if f.guarded:
+        return _gate_auth(c, f)
+    body = f.body_all or f.body
+    if re.search(r"_mint\s*\([^)]*msg\.value", body) or (
+            f.payable and f.name in ("deposit", "receive", "fallback")):
+        return True, ("mint is backed 1:1 by ETH sent with the call "
+                      "(msg.value), public by design")
+    if c is not None and _da._erc4626_vault_mint(c, f, body):
+        return True, ("ERC4626 vault: shares are minted against "
+                      "assets pulled from the caller "
+                      "(transferFrom/super), so the free-mint plan "
+                      "pays for its own shares")
+    return False, "no guard and no asset pull backing the mint"
+
+
+def _gate_upgrade(c, f):
+    """Delegatecall/upgrade takeover: guarded entry blocks an
+    arbitrary caller; a fixed-implementation proxy fallback is
+    inconclusive (implementation guards bind msg.sender, upgrade
+    authority is outside this model); caller-controlled target/data
+    unguarded is confirmed."""
+    if f.guarded:
+        return True, ("delegatecall/upgrade is access-guarded; an "
+                      "arbitrary caller is stopped at the guard")
+    if c is not None and not f.public:
+        # Internal helper (e.g. Proxy._delegate): judge by its
+        # public callers, not by the helper's own parameters.
+        callers = [g for g in c.functions if g.public and
+                   any(h is f for h in getattr(g, "reachable", []))]
+        if not callers:
+            return None, ("internal delegatecall helper with no "
+                          "located public caller; reachability "
+                          "not claimed")
+        classes = [_da._delegatecall_class(c, g) for g in callers]
+        if any(dc and dc[0] == "critical" for dc in classes):
+            return False, ("a public unguarded caller passes "
+                           "caller-controlled target/data into "
+                           "this delegatecall helper")
+        if all(g.guarded for g in callers):
+            return True, ("every located public caller of this "
+                          "delegatecall helper is access-guarded")
+        return None, ("internal delegatecall helper reached via "
+                      "a fixed-implementation/proxy entry; upgrade "
+                      "authority is outside this model")
+    if c is not None:
+        dc = _da._delegatecall_class(c, f)
+        if dc and dc[0] == "medium":
+            return None, dc[1]
+        if dc:
+            return False, dc[1]
+    return _gate_auth(c, f)
+
+
 def _gate_reentrancy(c, f):
     if f.non_reentrant:
         return True, "nonReentrant lock present (real lock body)"
@@ -276,11 +334,27 @@ def _gate_reentrancy(c, f):
     return False, "no lock and no CEI write-before-call found"
 
 
+def _gate_burn(c, f):
+    if f.guarded:
+        return _gate_auth(c, f)
+    body = f.body_all or f.body
+    if c is not None and _da._erc4626_vault_exit(c, f, body):
+        return True, ("ERC4626 exit: owner's shares burn only "
+                      "against msg.sender's allowance")
+    if _has(body, r"_burn\s*\(\s*msg\.sender"):
+        return True, "burn is limited to the caller's own balance"
+    return False, "burn targets another account with no guard/allowance"
+
+
 def _gate_withdraw(c, f):
     """Own-balance withdraw is defended by accounting, not by a guard:
     amount derived from bal[msg.sender], paid to msg.sender, zeroed.
     Arbitrary recipient/amount or the whole vault balance is not."""
     body = f.body_all or f.body
+    if c is not None and _da._erc4626_vault_exit(c, f, body):
+        return True, ("ERC4626 withdraw/redeem: owner's shares burn "
+                      "only against msg.sender's allowance, assets "
+                      "paid to the named receiver")
     own = _has(body, r"(bal|balances?|shares?|deposits?)\s*\[\s*msg\.sender\s*\]")
     pays_self = _has(body, r"(payable\s*\(\s*msg\.sender\s*\)|msg\.sender)"
                            r"\s*\.\s*(call|transfer|send)")
@@ -493,8 +567,8 @@ def _gate_payable(c, f):
 
 
 _GATES = {
-    "mint": _gate_auth, "credit": _gate_auth, "withdraw": _gate_withdraw,
-    "burn": _gate_auth, "auth": _gate_auth, "upgrade": _gate_auth,
+    "mint": _gate_mint, "credit": _gate_auth, "withdraw": _gate_withdraw,
+    "burn": _gate_burn, "auth": _gate_auth, "upgrade": _gate_upgrade,
     "allowance": _gate_allowance, "reentrancy": _gate_reentrancy,
     "initialize": _gate_initialize, "oracle": _gate_oracle,
     "signature": _gate_signature, "pause": _gate_alt_path("pause"),
@@ -579,6 +653,7 @@ def _result(finding, family, fname, verdict, steps, evidence):
 # earns a "blocked" verdict instead of silence.
 _PROBE_POINTS = [
     (r"^(mint|issue|createTokens?)$", "mint"),
+    (r"^deposit$", "mint"),
     # claim/redeem are usually own-balance paths; probing them as
     # "withdraw other people's funds" would invent a verdict.
     (r"^(withdraw|sweep|drain|rescue)$", "withdraw"),

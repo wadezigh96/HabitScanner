@@ -1,6 +1,18 @@
 # Changelog
 
 ## Unreleased
+- ERC4626 vault + delegatecall false-critical fix: deposit/mint
+  whose shares are minted against assets pulled from the caller
+  (vault markers + transferFrom/super) and withdraw/redeem whose
+  owner-share burn is allowance-bound are no longer critical
+  "mints/withdraws without access control"; a vault-shaped free
+  mint or no-allowance exit still flags critical. Delegatecall
+  severity now follows caller control: guarded or fixed-
+  implementation proxy paths are medium centralization risk,
+  critical only for unguarded caller-chosen target/calldata.
+  Cockroach gates mirror this (vault mint/exit and guarded
+  delegatecall blocked, proxy inconclusive, fake vault confirmed).
+  Test suite: 420 tests.
 - MCP tool hints (v1.7.4): all 14 tools now declare explicit
   boolean annotations on both stdio and remote /mcp —
   readOnlyHint true, destructiveHint false, idempotentHint
