@@ -1328,6 +1328,182 @@ def scan_solidity(src):
                              "Callbacks through token/interface calls can re-enter before balances are updated.",
                              "// Checks-Effects-Interactions + nonReentrant.", i))
             break
+
+    # --- proven FN families (audit-6): burnFrom allowance, flash-loan
+    # callback, merkle claim binding, initializer reset, empty pause
+    # modifier, ERC721-hook reentrancy, huge oracle staleness bound.
+    for _m in re.finditer(
+            r"function\s+(\w+)\s*\(([^)]{0,2000})\)\s*"
+            r"(external|public)([^{;]{0,400})\{", src):
+        _name, _params, _tail = _m.group(1), _m.group(2), _m.group(4)
+        _i = _line_no(_offs, _m.start())
+        _win = _function_window(_lines, _i - 1, 60)
+        _guarded = bool(_GUARD_RE.search(_tail)) or bool(
+            _GUARD_RE.search(_win[:400]))
+        _pnames = re.findall(r"(?:address|uint\d*|bytes32\[\]|bytes\s+\w+)\s+"
+                             r"(?:calldata\s+|memory\s+)?(\w+)", _params)
+        if _name == "burnFrom" and not _guarded and _pnames:
+            _from = _pnames[0]
+            _burns = bool(re.search(
+                r"_burn\s*\(\s*" + _from + r"\b|"
+                r"bal\w*\s*\[\s*" + _from + r"\s*\]\s*-=", _win))
+            _allow = bool(re.search(
+                r"allowances?\s*\[\s*" + _from +
+                r"\s*\]\s*\[\s*(?:msg\.sender|_msgSender\(\))\s*\]|"
+                r"_spendAllowance\s*\(\s*" + _from +
+                r"\s*,\s*(?:msg\.sender|_msgSender\(\)|spender\b)|"
+                r"super\.burnFrom", _win))
+            _self = bool(re.search(
+                r"(?:require|if)\s*\([^)]*" + _from +
+                r"\s*==\s*msg\.sender", _win))
+            if _burns and not _allow and not _self:
+                f.append(finding(
+                    "burnfrom-no-allowance",
+                    "burnFrom() burns another account without allowance",
+                    "critical", "high", _lines[_i - 1],
+                    "burnFrom debits the `from` account but never checks "
+                    "or spends allowance[from][msg.sender], so anyone can "
+                    "burn anyone else's tokens.",
+                    "function burnFrom(address from, uint256 amount) external {\n"
+                    "    _spendAllowance(from, msg.sender, amount);\n"
+                    "    _burn(from, amount);\n}", _i))
+        if _name in ("onFlashLoan", "executeOperation",
+                     "onERC3156FlashLoan", "receiveFlashLoan",
+                     "uniswapV2Call", "uniswapV3FlashCallback",
+                     "pancakeCall") and not _guarded:
+            _out = bool(re.search(
+                r"\.transfer\s*\(\s*(?:msg\.sender|initiator|sender)\b|"
+                r"safeTransfer\s*\(\s*(?:msg\.sender|initiator|sender)\b|"
+                r"payable\s*\(\s*(?:msg\.sender|initiator)\s*\)\s*\."
+                r"(?:call|transfer)", _win))
+            _caller_check = bool(re.search(
+                r"msg\.sender\s*(?:==|!=)\s*\w*(?:lender|pool|vault|"
+                r"flash|pair)\w*|\w*(?:lender|pool|vault)\w*\s*"
+                r"(?:==|!=)\s*msg\.sender", _win, re.I))
+            if _out and not _caller_check:
+                f.append(finding(
+                    "flashloan-callback-unguarded",
+                    "Flash-loan callback pays caller without lender check",
+                    "critical", "high", _lines[_i - 1],
+                    "This callback transfers funds to msg.sender/initiator "
+                    "but never verifies msg.sender is the lender/pool, so "
+                    "anyone can call it directly and drain the contract.",
+                    "require(msg.sender == address(lender), \"only lender\");\n"
+                    "require(initiator == address(this), \"only self\");", _i))
+        if "claim" in _name.lower() and re.search(
+                r"MerkleProof\.verify|merkle.*verify|verify\s*\([^)]*root",
+                _win, re.I):
+            _leaf = re.search(
+                r"keccak256\s*\(\s*abi\.encode(?:Packed)?\s*\("
+                r"([^)]{0,300})\)", _win)
+            _leaf_args = _leaf.group(1) if _leaf else ""
+            _pays_caller = bool(re.search(
+                r"(?:safeTransfer|transfer)\s*\(\s*msg\.sender\b|"
+                r"payable\s*\(msg\.sender\)", _win))
+            _claimed = bool(re.search(
+                r"claimed\s*\[[^]]+\]\s*=\s*true|"
+                r"require\s*\(\s*!\s*claimed|_setClaimed|"
+                r"bitmap.*set|setClaimed", _win, re.I))
+            _leaf_caller = "msg.sender" in _leaf_args
+            _leaf_account = bool(_pnames and any(
+                re.search(r"\b" + re.escape(pn) + r"\b", _leaf_args)
+                for pn in _pnames))
+            if _pays_caller and _leaf_account and not _leaf_caller:
+                f.append(finding(
+                    "merkle-claim-unbound",
+                    "Merkle claim pays msg.sender for another account's leaf",
+                    "critical", "high", _lines[_i - 1],
+                    "The merkle leaf binds a caller-supplied account but "
+                    "the payout goes to msg.sender, so anyone can claim "
+                    "another account's allocation with their proof.",
+                    "// Pay the leaf account, or bind leaf to msg.sender:\n"
+                    "bytes32 leaf = keccak256(abi.encode(msg.sender, amount));", _i))
+            elif _pays_caller and not _claimed:
+                f.append(finding(
+                    "merkle-claim-replay",
+                    "Merkle claim has no claimed marking (replayable)",
+                    "critical", "medium", _lines[_i - 1],
+                    "A valid proof can be presented repeatedly: nothing "
+                    "marks the claim as used before paying out.",
+                    "require(!claimed[msg.sender], \"already claimed\");\n"
+                    "claimed[msg.sender] = true;  // before transfer", _i))
+        # ERC721/1155 hook reentrancy: safe transfer before state write
+        if "nonReentrant" not in _tail and "nonReentrant" not in _win[:300]:
+            _hook = re.search(
+                r"\.(?:safeTransferFrom|safeMint|_safeMint|"
+                r"safeTransfer)\s*\(", _win)
+            if _hook and re.search(
+                    r"bal\w*\s*\[[^]]+\]\s*[-+]?=",
+                    _win[_hook.end():]):
+                f.append(finding(
+                    "erc721-hook-reentrancy",
+                    "Safe transfer (receiver hook) before state update",
+                    "high", "high", _lines[_i - 1],
+                    "safeTransferFrom/safeMint calls onERC721Received on "
+                    "the receiver before balances are updated, so the "
+                    "receiver can re-enter and withdraw again.",
+                    "// CEI + nonReentrant: zero the balance first, then\n"
+                    "// safeTransferFrom. Add a reentrancy guard.", _i))
+    # initializer reset: unguarded function clearing the init flag
+    _init_flags = set(re.findall(
+        r"require\s*\(\s*!\s*(\w*(?:initiali[sz]ed|init)\w*)\s*\)",
+        src, re.I))
+    for _flag in _init_flags:
+        for _m in re.finditer(
+                r"function\s+(\w+)\s*\([^)]{0,1000}\)\s*"
+                r"(external|public)([^{;]{0,400})\{", src):
+            if _m.group(1) in ("initialize", "init"):
+                continue
+            _i = _line_no(_offs, _m.start())
+            _win = _function_window(_lines, _i - 1, 40)
+            if re.search(r"\b" + re.escape(_flag) +
+                         r"\s*=\s*(?:false|0)\b", _win) and not \
+                    _GUARD_RE.search(_m.group(3)) and not \
+                    _GUARD_RE.search(_win[:400]):
+                f.append(finding(
+                    "reset-initializer",
+                    "Unguarded function resets the initializer flag",
+                    "critical", "high", _lines[_i - 1],
+                    f"{_m.group(1)}() clears {_flag} with no access "
+                    "control, so anyone can reset it and re-run "
+                    "initialize() to seize ownership.",
+                    "// Remove the reset, or guard it:\n"
+                    "function reset() external onlyOwner { /* ... */ }", _i))
+    # empty pause modifier used as if it guards
+    for _m in re.finditer(
+            r"modifier\s+(whenNotPaused|whenPaused|notPaused|paused)"
+            r"\s*(?:\([^)]*\))?\s*\{([^}]*)\}", src):
+        if not re.search(r"paused|revert|require", _m.group(2), re.I):
+            _i = _line_no(_offs, _m.start())
+            f.append(finding(
+                "empty-pause-modifier",
+                f"Pause modifier {_m.group(1)}() checks nothing",
+                "high", "high", _lines[_i - 1],
+                "The pause modifier body contains no paused check, so "
+                "functions using it are not paused at all.",
+                "modifier whenNotPaused() {\n"
+                "    require(!paused, \"paused\");\n    _;\n}", _i))
+    # huge oracle staleness bound accepts ancient prices
+    for _m in re.finditer(
+            r"block\.timestamp\s*-\s*\w+\s*(?:<=|<)\s*"
+            r"(\d[\d_]*)\s*(seconds?|minutes?|hours?|days?|weeks?)?",
+            src):
+        _num = int(_m.group(1).replace("_", ""))
+        _unit = (_m.group(2) or "seconds").rstrip("s")
+        _secs = _num * {"second": 1, "minute": 60, "hour": 3600,
+                        "day": 86400, "week": 604800}[_unit]
+        if _secs > 7 * 86400 and "latestRoundData" in src:
+            _i = _line_no(_offs, _m.start())
+            f.append(finding(
+                "oracle-staleness-bound-huge",
+                "Oracle staleness bound accepts ancient prices",
+                "high", "high", _lines[_i - 1],
+                "The freshness window is over a week, so a feed that "
+                "stopped updating long ago is still trusted.",
+                "// Bound by the feed heartbeat, e.g.:\n"
+                "require(block.timestamp - updatedAt <= 3600, \"stale\");",
+                _i))
+            break
     # --- Deep Audit stage 1: structural per-function / cross-function
     # checks, deduped against the regex findings above so one bug is
     # not counted twice (the structural finding wins: higher confidence).
@@ -1530,6 +1706,11 @@ def scan_rust(src):
                              "#[account(mut, close = authority, has_one = authority)]", i))
             break
     for i, ln in find_lines(src, r"init_if_needed"):
+        _win = "\n".join(_ls[max(0, i - 3):i + 3])
+        if re.search(r"seeds\s*=\s*\[[^]]*\b(\w+)\.key\(\)", _win) and \
+                re.search(r"payer\s*=\s*\w+", _win) and \
+                re.search(r"Signer<'info>", src):
+            continue  # own PDA seeded by the signer's key
         f.append(finding("init-if-needed",
                          "Anchor init_if_needed (reinitialization risk)",
                          "high", "medium", ln,
@@ -2907,7 +3088,9 @@ def scan_near_source(src):
                  r"upgrade\w*|mint\w*|transfer_ownership|set_owner|admin\w*)\s*\("):
         if not re.search(r"assert[^\n]*predecessor_account_id|"
                          r"predecessor_account_id\(\)\s*==|assert_owner|only_owner|"
-                         r"require_owner|assert_self",
+                         r"require_owner|assert_self|"
+                         r"let\s+\w+\s*=\s*(?:env::)?predecessor_account_id"
+                         r"[^}]{0,300}assert_eq!",
                          window(i)):
             f.append(finding("near-unchecked-predecessor",
                              "Privileged function without predecessor/owner check",
@@ -3555,7 +3738,10 @@ def scan_move(src):
         _shared_param = bool(re.search(
             r"&\s*mut\s+\w*(?:Pool|Vault|State|Config|Registry|"
             r"Treasury(?!Cap))", params))
-        own_coin = bool(
+        _own_obj = bool(re.search(
+            r"\w+\s*:\s*[A-Z]\w*(?:<[^>]+>)?\s*(?:,|\))", params)) and \
+            bool(re.search(r"coin::from_balance|object::delete", body))
+        own_coin = _own_obj or bool(
             _split_sources
             and all(s in _coin_params for s in _split_sources)
             and not _shared_param
@@ -5489,8 +5675,10 @@ def scan_ton_source(src):
     ls = lines_of(body)
     sender_check = bool(re.search(
         r"equal_slices\s*\([^)]*sender|sender_address\s*\(\)\s*==|"
-        r"ctx\.sender\s*==|sender\s*==|require\s*\([^)]*sender|"
-        r"nativeThrowUnless\s*\([^)]*sender", body))
+        r"ctx\.sender\s*==\s*(?!msg\.)|sender\s*\(\s*\)\s*==\s*(?!msg\.)|"
+        r"require\s*\([^)]*sender\s*\(\s*\)\s*==\s*(?!msg\.)|"
+        r"nativeThrowUnless\s*\([^)]*sender[^)]*==\s*(?!msg\.)|"
+        r"if\s*\(\s*sender\s*\(\s*\)\s*!=\s*self\.", body))
     # code upgrade path
     for i, ln in find_lines(body, r"\bset_code\s*\(|nativeSetCode\s*\("):
         f.append(finding(

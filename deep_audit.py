@@ -430,7 +430,7 @@ _REENTRANCY_MOD = re.compile(r"nonReentrant|reentrancy|lock", re.I)
 # Sensitive state categories: (regex on variable name, severity, label)
 _SENSITIVE = [
     (re.compile(r"^(owner|admin|_owner|_admin|governor|guardian|operator|"
-                r"controller|authority|manager)$", re.I),
+                r"controller|authority|manager|minter|_minter)$", re.I),
      "critical", "ownership/admin"),
     (re.compile(r"implementation|beacon|proxyAdmin", re.I),
      "critical", "proxy implementation/admin"),
@@ -448,8 +448,8 @@ _SENSITIVE = [
                 re.I), "high", "fund recipient"),
     (re.compile(r"maxTx|maxWallet|limit|threshold", re.I),
      "medium", "trading limit"),
-    (re.compile(r"^(roles?|admins|operators|minters|pausers|permissions|"
-                r"isAdmin|isOperator)$", re.I),
+    (re.compile(r"^_?(roles?|admins|operators|minters|pausers|permissions|"
+                r"isAdmin|isOperator|isMinter)$", re.I),
      "critical", "role/admin membership"),
     (re.compile(r"^(delay|timelockDelay|minDelay|eta|queued|timelock)$",
                 re.I), "high", "timelock"),
@@ -1136,6 +1136,20 @@ def _oracle_checked(c, f):
             ids = re.findall(r"[A-Za-z_]\w*", parts[3])
             if ids:
                 updated_vars.add(ids[-1])
+    # A bound so large it accepts ancient prices (e.g. 365 days)
+    # is not a staleness check in any useful sense.
+    for _bm in re.finditer(
+            r"block\.timestamp\s*-\s*\w+\s*(?:<=|<)\s*"
+            r"(\d[\d_]*)\s*(seconds?|minutes?|hours?|days?|weeks?)?"
+            r"|\w+\s*\+\s*(\d[\d_]*)\s*"
+            r"(seconds?|minutes?|hours?|days?|weeks?)?\s*(?:>=|>)\s*"
+            r"block\.timestamp", joined):
+        _num = int((_bm.group(1) or _bm.group(3)).replace("_", ""))
+        _unit = (_bm.group(2) or _bm.group(4) or "seconds").rstrip("s")
+        _mult = {"second": 1, "minute": 60, "hour": 3600,
+                 "day": 86400, "week": 604800}[_unit]
+        if _num * _mult > 7 * 86400:
+            return False
     for var in updated_vars:
         v = re.escape(var)
         if re.search(r"block\.timestamp\s*-\s*" + v +
@@ -2609,6 +2623,9 @@ def _sens_writes(body):
             r"\.set\s*\(\s*&?\s*(?:\w+::)?([A-Za-z_]\w*)\s*,", body):
         if _SENS_FIELD.search(m.group(1)):
             out.append(m.group(1).lower())
+    if re.search(r"CONFIG\.save|config\.save|\.save\s*\([^;]*"
+                 r"(admin|owner|authority)", body, re.I):
+        out.append("admin")
     # .set(&symbol_short!("fee"), &fee) — the string key is blanked
     # by comment/string stripping, but the stored value names it.
     for m in re.finditer(
@@ -2659,6 +2676,15 @@ def _rust_guarded(f, local_names=()):
 
     # locals loaded from storage/config/state
     stored_vars, config_vars, param_alias = set(), set(), set()
+    authed_alias = set()
+    for m in re.finditer(
+            r"let\s+(?:mut\s+)?([A-Za-z_]\w*)\s*(?::[^=]+)?=\s*"
+            r"(?:env::)?predecessor_account_id\s*\(\s*\)", body):
+        authed_alias.add(m.group(1))
+    for m in re.finditer(
+            r"let\s+(?:mut\s+)?([A-Za-z_]\w*)\s*(?::[^=]+)?=\s*"
+            r"info\.sender\b", body):
+        authed_alias.add(m.group(1))
     for m in re.finditer(
             r"let\s+(?:mut\s+)?([A-Za-z_]\w*)\s*(?::[^=]+)?=\s*([^;]+);",
             body):
@@ -2710,6 +2736,7 @@ def _rust_guarded(f, local_names=()):
         root = re.split(r"[\.\(:]", expr)[0]
         if expr in ("info.sender",) or "predecessor_account_id" in expr \
                 or expr.endswith(".key()") or expr in authed \
+                or expr in authed_alias \
                 or root in authed and "." not in expr:
             return "authed"
         if expr in stored_vars:
@@ -2974,6 +3001,17 @@ def _deep_audit_rust_impl(src):
                     ".ok_or(ErrorCode::Overflow)?;",
                     f.line, f.end_line)
                 break
+        # Rate-limited fixed-amount faucet: claim gated by a
+        # last-claim timestamp + cooldown, amount not caller-chosen.
+        _faucet = bool(re.search(
+            r"(last_claim|lastClaim|cooldown)[^;]{0,200}"
+            r"(>=|>|<|<=)|"
+            r"(unix_timestamp|block_time|timestamp)[^;]{0,120}-"
+            r"[^;]{0,80}(last_claim|cooldown)", body, re.I)) and \
+            not re.search(r"amount\s*:\s*u(64|128)", f.params)
+        if _faucet and is_withdraw:
+            is_withdraw = False
+            f.actions.discard("withdraw")
         if f.guarded:
             continue
         ev = f.header
@@ -3301,7 +3339,8 @@ def _deep_audit_move_impl(src, aptos=False):
             or bool(re.match(r"burn", f.name))
         transfer_out = bool(re.search(
             r"transfer::(public_)?transfer|coin::extract|"
-            r"balance::(split|take)|coin::split", body))
+            r"balance::(split|take)|coin::split|coin::take|"
+            r"coin::from_balance", body))
         shared = bool(re.search(
             r"&\s*mut\s+\w*(Pool|Vault|Treasury(?!Cap)|Config|State|Registry)",
             f.params))
@@ -3319,9 +3358,42 @@ def _deep_audit_move_impl(src, aptos=False):
         if re.search(r"coin::withdraw\s*\(\s*[A-Za-z_]\w*\s*,",
                      body) and not shared:
             _own_source = True
-        is_withdraw = (bool(re.match(r"withdraw|sweep|drain|rescue",
-                                     f.name))
-                       or (transfer_out and shared)) \
+        # Aptos global resource: borrow_global_mut<Vault>(@addr)
+        # at a constant/module address + extract/deposit to signer
+        # is pooled funds; at the signer's own address it is own.
+        _signer_alias = set(re.findall(
+            r"let\s+(?:mut\s+)?([A-Za-z_]\w*)\s*(?::[^=]+)?=\s*"
+            r"signer::address_of\s*\(", body))
+        _global_pooled = False
+        _global_own = False
+        for _gm in re.finditer(
+                r"borrow_global(?:_mut)?\s*<[^>]+>\s*\(\s*"
+                r"([^)]+)\)", body):
+            _addr = _gm.group(1).strip()
+            if "signer::address_of" in _addr or _addr in _signer_alias:
+                _global_own = True
+            elif _addr.startswith("@") or re.search(
+                    r"admin|owner|vault|module|treasury", _addr, re.I):
+                _global_pooled = True
+        if _global_own and not _global_pooled:
+            _own_source = True
+        # Sui owned object passed by value: caller must own it to
+        # pass it, so withdrawing its balance is own-balance.
+        _by_value_obj = any(
+            re.search(r"^[A-Z]\w*(<[^>]+>)?$", t.strip())
+            and not re.search(r"TxContext|Coin|Balance", t)
+            for t in _ptypes.values())
+        if _by_value_obj and re.search(
+                r"coin::from_balance|balance::|object::delete", body):
+            _own_source = True
+        is_withdraw = (bool(re.match(
+            r"withdraw|sweep|drain|rescue|claim|take_all|take",
+            f.name))
+                       or (transfer_out and shared)
+                       or (_global_pooled and transfer_out)
+                       or (transfer_out and re.search(
+                           r"&\s*mut\s+\w*(Vault|Pool|Treasury|Bank)",
+                           f.params))) \
             and not _own_source
         if is_mint:
             f.actions.add("mint")
@@ -3471,16 +3543,31 @@ def _ton_body_guarded(body, params="", local_names=()):
         fake_alias.add("sender_address")
     cleaned = re.sub(r"\b(?!ctx\b)[A-Za-z_]\w*\.sender\b",
                      "FAKE_SENDER", body)
+    # sender compared to a message field (msg.admin/owner) binds
+    # nobody: the attacker chooses the field value.
+    cleaned = re.sub(
+        r"((?:ctx\.sender|sender\s*\(\s*\))\s*==\s*)"
+        r"(?!self\.)[A-Za-z_]\w*\.(?:admin|owner|authority)\b",
+        r"\1FAKE_IDENTITY", cleaned)
+    cleaned = re.sub(
+        r"(?!self\.)[A-Za-z_]\w*\.(?:admin|owner|authority)\b"
+        r"(\s*==\s*(?:ctx\.sender|sender\s*\(\s*\)))",
+        r"FAKE_IDENTITY\1", cleaned)
     patterns = [
-        r"ctx\.sender\s*==|==\s*ctx\.sender",
-        r"context\(\)\.sender\s*==|==\s*context\(\)\.sender",
-        r"\bsender\s*\(\s*\)\s*==|==\s*sender\s*\(\s*\)",
+        r"ctx\.sender\s*==(?!\s*FAKE)|(?<!FAKE_IDENTITY\s)==\s*ctx\.sender",
+        r"context\(\)\.sender\s*==(?!\s*FAKE)|==\s*context\(\)\.sender",
+        r"\bsender\s*\(\s*\)\s*==(?!\s*FAKE)|(?<!FAKE_IDENTITY\s)==\s*sender\s*\(\s*\)",
         r"sender_address\s*==|==\s*sender_address",
         r"equal_slices\s*\([^)]*sender_address",
         r"throw_unless\s*\([^;]*equal_slices\s*\([^)]*"
         r"sender_address",
         r"nativeThrowUnless\s*\([^)]*ctx\.sender",
         r"require\s*\([^)]*ctx\.sender\s*==",
+        r"if\s*\(\s*(?:ctx\.sender|sender\s*\(\s*\))\s*!="
+        r"\s*self\.(?:admin|owner|authority)\s*\)\s*\{?\s*"
+        r"(?:throw|nativeThrow)",
+        r"require\s*\(\s*(?:ctx\.sender|sender\s*\(\s*\))"
+        r"\s*==\s*self\.(?:admin|owner|authority)",
     ]
     if "sender_address" in fake_alias:
         patterns = [p for p in patterns if "sender_address" not in p]

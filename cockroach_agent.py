@@ -104,7 +104,9 @@ _SCENARIOS = {
 }
 
 _ID_FAMILY = [
-    ("allowance", "allowance"), ("transferfrom", "allowance"),
+    ("burnfrom", "allowance"), ("flashloan-callback", "withdraw"),
+    ("merkle-claim", "withdraw"), ("reset-initializer", "initialize"),
+    ("empty-pause", "pause"), ("allowance", "allowance"), ("transferfrom", "allowance"),
     ("pause-bypass", "pause"), ("pause-var-mismatch", "pause"),
     ("blacklist", "blacklist"), ("vrf-callback", "auth"),
     ("close-recipient", "withdraw"),
@@ -367,6 +369,10 @@ def _gate_burn(c, f):
                       "against msg.sender's allowance")
     if _has(body, r"_burn\s*\(\s*msg\.sender"):
         return True, "burn is limited to the caller's own balance"
+    if _has(body, r"allowances?\s*\[[^\]]+\]\s*\[\s*"
+                   r"(?:msg\.sender|_msgSender\(\))\s*\]|"
+                   r"_spendAllowance\s*\("):
+        return True, "burnFrom spends allowance[from][msg.sender]"
     return False, "burn targets another account with no guard/allowance"
 
 
@@ -431,6 +437,12 @@ def _gate_allowance(c, f):
     if spends and checks:
         return True, "allowance[from][msg.sender] is checked " \
                      "against amount and spent"
+    if spends and not checks:
+        # allowance[from][msg.sender] -= amount reverts on
+        # underflow in Solidity >=0.8: the subtraction IS the check.
+        return True, ("allowance[from][msg.sender] is decremented "
+                      "directly; underflow reverts (>=0.8), so an "
+                      "unapproved spend cannot pass")
     if wrong and not correct:
         a, b = wrong[0]
         return False, (f"allowance checked/spent under wrong key "
@@ -560,6 +572,15 @@ def _gate_alt_path(kind):
                     f"pause check reads '{sorted(checked_vars)[0]}' "
                     f"but pause() sets '{sorted(setter_vars)[0]}': "
                     "pausing never stops this path")
+        if kind == "pause" and c is not None:
+            for mname in f.modifiers:
+                if re.search(r"paus", mname, re.I) and \
+                        mname in c.modifiers and not re.search(
+                        r"paused|revert|require",
+                        c.modifiers[mname], re.I):
+                    return False, (f"pause modifier {mname}() is "
+                                   "empty: it checks nothing, so "
+                                   "this path is never paused")
         if _has(body, patterns[kind]) or any(
                 re.search(patterns[kind], m, re.I) for m in f.modifiers):
             return True, f"{kind} check present on this path"
@@ -809,12 +830,19 @@ def _chain_phase(model, memory, results, seen):
         for c, f in model.functions:
             if added >= 5 or len(results) >= MAX_PROBES:
                 break
-            if not f.public or not f.guarded:
+            if not f.public:
                 continue
             mods = " ".join(f.modifiers)
-            if not re.search(guard_rx, mods) and not (
-                    cap == "role" and _has(f.body_all or f.body,
-                                           r"hasRole|_checkRole")):
+            _body_guard = _has(
+                f.body_all or f.body,
+                r"hasRole|_checkRole|"
+                r"\w*(?:minters?|roles?|admins?)\w*\s*\[\s*"
+                r"msg\.sender\s*\]|"
+                r"msg\.sender\s*==\s*\w*(?:minter|owner|admin)\w*|"
+                r"\w*(?:minter|owner|admin)\w*\s*==\s*msg\.sender")
+            if not re.search(guard_rx, mods) and not _body_guard:
+                continue
+            if not f.guarded and not _body_guard:
                 continue
             fam = None
             for cand, (name_rx, body_rx) in _EFFECT.items():
@@ -1284,15 +1312,27 @@ def _rust_guard_eval(f, structs, local_names, dialect):
         if authed and stored and not bare_param:
             supplementary = ("authenticated sender compared to the "
                              "stored admin/owner")
-    if supplementary is None and re.search(
-            r"(?:predecessor_account_id\(\)|info\.sender)\s*"
-            r"(?:==|!=)\s*&?\s*(?:self|cfg|config|state)\."
-            r"\w*(?:owner|admin|authority)\w*|"
-            r"(?:self|cfg|config|state)\.\w*(?:owner|admin|"
-            r"authority)\w*\s*(?:==|!=)\s*&?\s*"
-            r"(?:predecessor_account_id\(\)|info\.sender)", body):
-        supplementary = ("authenticated sender compared to the "
-                         "stored admin/owner field")
+    if supplementary is None:
+        for _cm in re.finditer(
+                r"(?:predecessor_account_id\(\)|info\.sender)\s*"
+                r"(==|!=)\s*&?\s*(?:self|cfg|config|state)\."
+                r"\w*(?:owner|admin|authority)\w*|"
+                r"(?:self|cfg|config|state)\.\w*(?:owner|admin|"
+                r"authority)\w*\s*(==|!=)\s*&?\s*"
+                r"(?:predecessor_account_id\(\)|info\.sender)", body):
+            _op = _cm.group(1) or _cm.group(2)
+            _tail = body[_cm.start():_cm.start() + 300]
+            _head = body[max(0, _cm.start() - 120):_cm.start()]
+            if _op == "==" and re.search(
+                    r"require!|assert|ensure", _head + _tail[:80]):
+                supplementary = ("authenticated sender compared to "
+                                 "the stored admin/owner field")
+                break
+            if _op == "!=" and re.search(
+                    r"return\s+Err|Err\s*\(|panic!|bail!", _tail):
+                supplementary = ("authenticated sender compared to "
+                                 "the stored admin/owner field")
+                break
     guarded = bool(f.guarded) or supplementary is not None
     if shadow_constraint and not real_bound and supplementary is None \
             and not _da._rust_guarded(f, local_names):
@@ -1647,7 +1687,8 @@ def _mint_action(e):
 def _outflow_action(e):
     return bool(re.search(
         r"token::transfer|transfer_checked|coin::extract|"
-        r"coin::split|balance::(split|take)|public_transfer|"
+        r"coin::split|coin::take|coin::from_balance|"
+        r"balance::(split|take)|public_transfer|"
         r"transfer::(public_)?transfer|Promise::new|BankMsg::Send|"
         r"send_raw_message|nativeSendMessage|\bsend\s*\(|"
         r"lamports\(\)\.borrow_mut|try_borrow_mut_lamports|"
@@ -1704,6 +1745,33 @@ def _own_balance(e):
         return True
     if re.search(r"self\.balances?\s*\.\s*get\s*\(\s*"
                  r"(ctx\.sender|sender\s*\(\))", body):
+        return True
+    # Aptos: resource borrowed at the signer's own address
+    _alias = set(re.findall(
+        r"let\s+(?:mut\s+)?([A-Za-z_]\w*)\s*(?::[^=]+)?=\s*"
+        r"signer::address_of\s*\(", body))
+    for _gm in re.finditer(
+            r"borrow_global(?:_mut)?\s*<[^>]+>\s*\(\s*([^)]+)\)",
+            body):
+        _addr = _gm.group(1).strip()
+        if "signer::address_of" in _addr or _addr in _alias:
+            return True
+        if _addr.startswith("@"):
+            return False
+    # Sui owned object by value
+    _pt = {}
+    for seg in _da._split_top(e.f.params or ""):
+        mm = re.match(r"\s*([A-Za-z_]\w*)\s*:\s*(.+)$", seg, re.S)
+        if mm:
+            _pt[mm.group(1)] = mm.group(2)
+    if any(re.search(r"^[A-Z]\w*(<[^>]+>)?$", t.strip())
+           and not re.search(r"TxContext|Coin|Balance", t)
+           for t in _pt.values()) and re.search(
+            r"coin::from_balance|object::delete", body):
+        return True
+    # rate-limited fixed faucet
+    if re.search(r"(last_claim|cooldown)", body, re.I) and \
+            re.search(r"unix_timestamp|timestamp", body, re.I):
         return True
     # Soroban/Aptos: debited account itself authorizes
     for p in _param_names(e.f.params):
@@ -1880,7 +1948,8 @@ def _probe_family(e, lang):
         return "upgrade"
     if "mint" in name or name in ("create_coin", "issue"):
         return "mint"
-    if re.match(r"(withdraw|sweep|drain|rescue|claim_fees)", name) \
+    if re.match(r"(withdraw|sweep|drain|rescue|claim_fees|claim|"
+                r"take_all|take)", name) \
             or "withdraw" in name:
         return "withdraw"
     if "burn" in name:

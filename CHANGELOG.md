@@ -1,6 +1,23 @@
 # Changelog
 
 ## Unreleased
+- Audit-6 remaining findings fixed (478 tests): Solidity FN
+  burnFrom without allowance, unguarded flash-loan callback,
+  merkle claim replay/unbound account, initializer-flag reset,
+  open grant/set-minter -> guarded mint chain (cockroach learns
+  body-guard minter capability), ERC721-hook reentrancy, empty
+  whenNotPaused modifier, oracle staleness bound > 7 days.
+  Move/Tact FN: Aptos pooled-vault claim at a constant address,
+  Sui composable take_all, Tact sender() == msg.admin (message
+  field binds nobody). Own-balance FPs removed: Aptos signer-
+  address resource, Sui owned-object withdraw, NEAR predecessor
+  alias, rate-limited fixed faucet, Anchor init_if_needed on a
+  signer-seeded own PDA. Cockroach: CosmWasm log-only sender
+  check no longer blocks, direct allowance decrement (>=0.8
+  underflow revert) no longer confirms, shared TreasuryCap mint
+  confirms. Each fix has positive + negative tests
+  (tests/test_audit6_fixes.py, 31 tests); corpus103 unchanged
+  50/50 vulnerable, 53/53 safe.
 - Cockroach agent logic + strong validation: Hermes-style logic
   embedded in cockroach_agent.py (Hermes itself is not installed
   and is never claimed as used) -- persistent attack memory across
