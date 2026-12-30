@@ -12,6 +12,7 @@ and a fix for each one.**
 [![Dependencies: none](https://img.shields.io/badge/dependencies-none%20(stdlib%20only)-brightgreen.svg)](#quick-start)
 [![Tests: 408](https://img.shields.io/badge/tests-408%20passing-brightgreen.svg)](#testing)
 [![Version 1.7.4](https://img.shields.io/badge/version-1.7.4-orange.svg)](CHANGELOG.md)
+[![M8ven Score](https://m8ven.ai/badge/mcp/wadezigh96-habitscanner-tgnmg8?v=33fc27894c7df19784f651fb508e92ff)](https://m8ven.ai/mcp/wadezigh96-habitscanner-tgnmg8?s=readme)
 
 **[Live demo](https://habitscanner.onrender.com)** ·
 **[MCP endpoint](https://habitscanner.onrender.com/mcp)** ·
