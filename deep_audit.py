@@ -390,6 +390,22 @@ def _sender_check(body, params=(), state_vars=None,
             r"\s*\)\s*(?:\{\s*)?(revert|throw)", body):
         if bound(m.group(1)) and ok(m.start()):
             return True
+    # EnumerableSet membership: require(_minters.contains(msg.sender))
+    # / if (!_minters.contains(msg.sender)) revert NotMinter();
+    # The set must be stored state, not a caller-supplied parameter:
+    # a set the caller passes in binds nobody.
+    for m in re.finditer(
+            r"(?:require\s*\(\s*|if\s*\(\s*!\s*)"
+            r"([A-Za-z_]\w*)\s*\.\s*contains\s*\(\s*"
+            r"(?:msg\.sender|_msgSender\s*\(\s*\))\s*\)", body):
+        base = m.group(1)
+        if base in params or base in sender_alias \
+                or base in param_alias:
+            continue
+        if state_vars is not None and base not in state_vars:
+            continue
+        if ok(m.start()):
+            return True
     return False
 
 
@@ -2161,10 +2177,20 @@ def _deep_audit_impl(src):
             var = rec.group(1) if rec else None
             bound = False
             if var:
+                v = re.escape(var)
                 bound = bool(re.search(
-                    r"\b" + re.escape(var) + r"\s*==\s*(?!address\s*\(\s*0)"
-                    r"\w+|\w+\s*==\s*" + re.escape(var) + r"\b|"
-                    r"\w+\s*\[\s*" + re.escape(var) + r"\s*\]", body_all))
+                    r"\b" + v + r"\s*==\s*(?!address\s*\(\s*0)"
+                    r"\w+|\w+\s*==\s*" + v + r"\b|"
+                    r"\w+\s*\[\s*" + v + r"\s*\]|"
+                    # if (signer != owner) revert ...; — the
+                    # OpenZeppelin ERC20Permit shape binds the
+                    # signer just as == does (address(0) excluded).
+                    r"if\s*\(\s*" + v + r"\s*!=\s*"
+                    r"(?!address\s*\(\s*0)[A-Za-z_]\w*\s*\)\s*"
+                    r"(?:\{\s*)?(?:revert|throw)|"
+                    r"if\s*\(\s*(?!address\s*\(\s*0)[A-Za-z_]\w*\s*!=\s*"
+                    + v + r"\s*\)\s*(?:\{\s*)?(?:revert|throw)",
+                    body_all))
             else:
                 bound = bool(re.search(
                     r"(?:ecrecover|ECDSA\.recover)\s*\([^;]*\)\s*==\s*"

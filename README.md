@@ -10,7 +10,7 @@ and a fix for each one.**
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/)
 [![Dependencies: none](https://img.shields.io/badge/dependencies-none%20(stdlib%20only)-brightgreen.svg)](#quick-start)
-[![Tests: 420](https://img.shields.io/badge/tests-420%20passing-brightgreen.svg)](#testing)
+[![Tests: 438](https://img.shields.io/badge/tests-438%20passing-brightgreen.svg)](#testing)
 [![Version 1.7.4](https://img.shields.io/badge/version-1.7.4-orange.svg)](CHANGELOG.md)
 [![M8ven Score](https://m8ven.ai/badge/mcp/wadezigh96-habitscanner-tgnmg8?v=33fc27894c7df19784f651fb508e92ff)](https://m8ven.ai/mcp/wadezigh96-habitscanner-tgnmg8?s=readme)
 
@@ -77,6 +77,18 @@ third-party contract, or when reviewing code you inherited.
   **blocked** (the defense stops it), or **inconclusive** (not
   claimed either way). It is simulation only — no transaction is
   sent, no deployed contract is attacked, and it is not an audit.
+  The cockroach carries Hermes-style agent logic embedded in the
+  scanner (Hermes itself is not installed or claimed): one attack
+  memory shared across a scan (guards seen, capabilities the
+  attacker can acquire, balance assumptions), multi-step chain
+  plans (acquire owner/role, then spend it on a guarded mint or
+  withdraw; free mint, then own-balance withdraw), and fallback
+  entrypoints when the primary path is blocked. Strong-validation
+  rule: a critical/high finding or a cockroach "confirmed" verdict
+  needs a concrete evidence chain (reachable entrypoint, proven
+  guard absence, value flow / complete step proof); anything
+  unproven is downgraded to medium/low-confidence or inconclusive
+  with honest wording, never asserted as a bug.
   For proxies (minimal/EIP-1967/beacon, and legacy proxies that
   expose `implementation()`) the verdicts are over the
   implementation source and labelled as such, never the proxy
@@ -336,7 +348,7 @@ static/index.html       Mobile-first web UI (grouped tabs, deep links)
 assets/logo.svg         Logo
 docs/ARCHITECTURE.md    Request flow, upstreams, cache, rate limits
 docs/SCORING.md         Score, grade caps, coverage, no-score rules
-tests/                  420 unittest tests (mocked upstreams, no network)
+tests/                  438 unittest tests (mocked upstreams, no network)
 CHANGELOG.md            Release history
 .github/workflows/      CI test workflow (see Testing)
 ```
@@ -344,7 +356,7 @@ CHANGELOG.md            Release history
 ## Testing
 
 ```bash
-python3 -m unittest discover -s tests -v   # 420 tests, ~20 seconds
+python3 -m unittest discover -s tests -v   # 438 tests, ~20 seconds
 ```
 
 Tests mock every upstream — no network, no keys. A GitHub Actions

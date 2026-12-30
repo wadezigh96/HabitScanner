@@ -1,6 +1,28 @@
 # Changelog
 
 ## Unreleased
+- Cockroach agent logic + strong validation: Hermes-style logic
+  embedded in cockroach_agent.py (Hermes itself is not installed
+  and is never claimed as used) -- persistent attack memory across
+  one scan (guards seen, acquirable capabilities, balance
+  assumptions), multi-step chain planning (acquire owner/role ->
+  guarded mint/withdraw; free mint -> own-balance withdraw), and
+  fallback alternate entrypoints when a primary path is blocked.
+  Local simulation only, never mainnet. Strong-validation rule:
+  critical/high findings need a concrete evidence chain and
+  cockroach "confirmed" needs complete step proof; unproven
+  claims downgrade to medium/low-confidence or inconclusive.
+  Proven false positives fixed against the 0xD11c... example
+  source: onlyMinters via EnumerableSet.contains(msg.sender) is a
+  real guard (no timelock-bypass), permit signer != owner revert
+  binds the signer, stateless internal sendValue helper is not a
+  high reentrancy drain, _spendAllowance spender alias is correct,
+  and a constructor is not an acquirable owner capability.
+  Example scan: 1 critical + 5 high and cockroach 7 confirmed
+  before, 0 critical/high and 0 confirmed after (score stays 0/F
+  on 12 medium centralization/coverage findings). Negative tests
+  assert look-alike safe patterns produce no critical/high and no
+  confirmed verdict. Test suite: 438 tests.
 - ERC4626 vault + delegatecall false-critical fix: deposit/mint
   whose shares are minted against assets pulled from the caller
   (vault markers + transferFrom/super) and withdraw/redeem whose

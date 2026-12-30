@@ -135,7 +135,27 @@ def _coverage(findings, meta):
     return "full for this scanner's checks"
 
 
+def _validate_findings(findings):
+    """Strong-validation rule: a critical/high claim needs a concrete
+    evidence chain (evidence line + reasoning). Without both, it is
+    unproven -- downgrade to medium/low-confidence with honest
+    inconclusive wording instead of asserting a bug exists."""
+    for f in findings:
+        if f.get("severity") in ("critical", "high") and not (
+                (f.get("evidence") or "").strip()
+                and (f.get("why") or "").strip()):
+            f["severity"] = "medium"
+            f["confidence"] = "low"
+            f["why"] = ("Unproven (inconclusive): this pattern was "
+                        "matched without a concrete evidence chain "
+                        "(reachable entrypoint, proven guard absence, "
+                        "value flow), so no bug is claimed. "
+                        + (f.get("why") or ""))
+    return findings
+
+
 def summarize(kind, findings, meta=None):
+    findings = _validate_findings(list(findings))
     findings = sorted(findings, key=lambda f: (SEV_ORDER[f["severity"]], f["line"] or 0))
     meta = dict(meta or {})
     # Score/caps/counts from ALL findings, then truncate for display.
@@ -702,17 +722,47 @@ def scan_solidity(src):
         _cei = bool(re.search(_write, _before)) and \
             not re.search(r"balances?\[[^\]]{0,80}\]\s*[-+]?=(?!=)|"
                           r"totalSupply\s*[-+]?=(?!=)", _after)
+        # Stateless internal helper (OpenZeppelin Address.sendValue
+        # shape): the helper itself writes no state around the call,
+        # so there is nothing here to re-enter against -- the CEI /
+        # guard duty sits in its callers. Medium, not a high drain.
+        _head = _enclosing_header(_lines, i - 1) + " " + \
+            " ".join(_lines[max(0, i - 7):i])
+        _helper = bool(re.search(
+            r"function\s+\w+\s*\([^)]*\)[^,{]*"
+            r"\b(internal|private)\b", _head)) \
+            and not re.search(_write, _after) \
+            and not re.search(r"balances?\[[^\]]{0,80}\]", _before)
+        # High requires proven state interaction around the call
+        # (balance read before / state write after). A bare public
+        # call with no state touched is unproven, not a drain claim.
+        _proven = bool(re.search(_write, _after)) or bool(
+            re.search(r"balances?\[[^\]]{0,80}\]", _before))
         _cand = finding(
             "reentrancy-risk",
             "External call / value transfer without reentrancy guard"
-            + (" (CEI order looks safe)" if _cei else ""),
-            "medium" if _cei else "high", "medium", ln,
+            + (" (CEI order looks safe)" if _cei else
+               " (internal helper; guard belongs in caller)"
+               if _helper else
+               "" if _proven else
+               " (unproven: no state write around the call)"),
+            "high" if (_proven and not _cei and not _helper)
+            else "medium", "medium", ln,
             ("State is written before this call (CEI), so the classic "
              "same-function drain looks blocked; cross-function "
              "reentrancy through other entry points is still possible "
              "without a guard." if _cei else
-             "If state is updated after this call, a malicious receiver "
-             "can re-enter and drain funds."),
+             "This call sits in an internal/private helper that "
+             "writes no state around it (library sendValue shape), "
+             "so the helper itself cannot be drained by re-entry; "
+             "each caller must still follow CEI / use a reentrancy "
+             "guard before calling it." if _helper else
+             "State is read/written around this call with no guard, "
+             "so a malicious receiver can re-enter before the "
+             "update lands and drain funds." if _proven else
+             "Unproven (inconclusive): no state read/write around "
+             "this call was located, so a reentrancy drain is not "
+             "claimed; check callers for CEI/guard."),
             "// Checks-Effects-Interactions + guard:\n"
             "function withdraw() external nonReentrant {\n"
             "    uint256 amt = balances[msg.sender];\n"

@@ -20,6 +20,16 @@ Verdicts:
   inconclusive the target function or defense could not be located in
                the source, so nothing is claimed either way.
 
+Agent logic (Hermes-style, embedded -- Hermes itself is not
+installed here and is never claimed as used): one persistent attack
+memory is shared across every finding in a scan (guards seen,
+capabilities the attacker can acquire, balance assumptions), proven
+capabilities are spent in multi-step chain plans (acquire owner/role
+-> guarded mint/withdraw; free mint -> own-balance withdraw), and a
+blocked primary path falls back to alternate entrypoints with the
+same effect. Chains/fallbacks are confirmed only when every step's
+gate is re-derived from the source.
+
 This is a simulation over a structural model, NOT EVM execution and
 NOT an audit. A "confirmed" verdict means the code as written contains
 no defense on the modelled path; a "blocked" verdict means the
@@ -319,6 +329,14 @@ def _gate_reentrancy(c, f):
     if f.non_reentrant:
         return True, "nonReentrant lock present (real lock body)"
     body = f.body_all or f.body
+    if not f.public and not getattr(f, "writes", None) and not _has(
+            f.body, r"balances?\s*\["):
+        # Library helper (Address.sendValue shape): writes no state
+        # around the call, so re-entering it drains nothing; the
+        # CEI/guard duty sits in its callers.
+        return True, ("internal helper writes no state around the "
+                      "call (sendValue shape); re-entry against it "
+                      "drains nothing, callers must guard/CEI")
     if not f.calls:
         # maybe transfer via helper; fall back to textual order
         if not _has(body, r"\.(call|transfer|send)\s*(\{|\()"):
@@ -331,6 +349,12 @@ def _gate_reentrancy(c, f):
         return False, "external call happens before any state write"
     if _has(body, r"nonReentrant|_status|locked"):
         return True, "reentrancy lock pattern present"
+    if not getattr(f, "writes", None) and not _has(
+            f.body, r"balances?\s*\["):
+        # Bare call with no state interaction located: a drain is
+        # unproven, never confirmed on pattern alone.
+        return None, ("no state read/write around the call located; "
+                      "reentrancy drain unproven (inconclusive)")
     return False, "no lock and no CEI write-before-call found"
 
 
@@ -375,8 +399,15 @@ def _gate_allowance(c, f):
     params = _da._sol_param_names(f.params)
     frm = params[0] if params else "from"
     amt = params[2] if len(params) > 2 else "amount"
+    # spender may be a local alias: address spender = _msgSender();
+    spender_alias = bool(re.search(
+        r"\bspender\s*=\s*(?:msg\.sender|_msgSender\s*\(\s*\))",
+        body))
     if _has(body, r"_spendAllowance\s*\(\s*" + re.escape(frm) +
-            r"\s*,\s*msg\.sender|super\.transferFrom"):
+            r"\s*,\s*(?:msg\.sender|_msgSender\s*\(\s*\))|"
+            r"super\.transferFrom") or (spender_alias and _has(
+                body, r"_spendAllowance\s*\(\s*" + re.escape(frm) +
+                r"\s*,\s*spender\b")):
         return True, "allowance spent via _spendAllowance/super " \
                      "for msg.sender"
     keys = re.findall(
@@ -473,10 +504,13 @@ def _gate_signature(c, f):
     bound = _has(body, r"(signer|recovered|ecrecover\([^)]*\))\s*"
                        r"(==|!=)\s*(owner|admin|address\(0\)|\w+)") and \
         _has(body, r"signer\s*(==|!=)|require\([^)]*signer")
-    # signer bound only to address(0) is not identity binding
+    # signer bound only to address(0) is not identity binding;
+    # if (signer != owner) revert binds identity (ERC20Permit shape)
     if bound and not _has(
             body, r"signer\s*==\s*(?!address\s*\(\s*0\))\w+|"
-                  r"\w+\s*==\s*signer\b|\w+\s*\[\s*signer\s*\]"):
+                  r"\w+\s*==\s*signer\b|\w+\s*\[\s*signer\s*\]|"
+                  r"if\s*\(\s*signer\s*!=\s*(?!address\s*\(\s*0\))"
+                  r"[A-Za-z_]\w*\s*\)\s*(?:\{\s*)?(?:revert|throw)"):
         bound = False
     nonce = _has(body, r"nonce")
     if bound and nonce:
@@ -628,7 +662,8 @@ def _simulate(family, fname, defense, evidence):
     return "confirmed", steps
 
 
-def _result(finding, family, fname, verdict, steps, evidence):
+def _result(finding, family, fname, verdict, steps, evidence,
+            chain=None, fallback_of=None):
     title, pre, impact = _SCENARIOS[family]
     return {
         "finding_id": finding.get("id") if finding else None,
@@ -645,7 +680,280 @@ def _result(finding, family, fname, verdict, steps, evidence):
         "source_line": finding.get("line") if finding else None,
         "remediation": (finding.get("fix") if finding else "") or "",
         "mode": "local-simulation",
+        "chain": chain or [],
+        "fallback_of": fallback_of,
     }
+
+
+# ------------------------------------------- Hermes-style agent logic
+# Embedded agent logic (memory / planning / fallback), NOT Hermes
+# itself: Hermes is not installed in this environment and is never
+# claimed as used. The cockroach keeps a persistent attack memory
+# across every finding in one scan, plans multi-step chains from
+# what earlier probes proved (acquire a capability, then spend it),
+# and tries alternate entrypoints when the primary path is blocked.
+# Still local simulation only: no transaction, no mainnet, no live
+# target. A chain is only "confirmed" when every step's gate was
+# re-derived from the source; anything unlocated stays inconclusive.
+class _AttackMemory:
+    """Shared state across all probes in one scan."""
+
+    def __init__(self):
+        self.guards_seen = {}       # "Contract.fn" -> guard evidence
+        self.verdicts = []          # {family, function, verdict}
+        self.capabilities = {}      # cap -> how attacker acquires it
+        self.balances = {           # modelled balance assumptions
+            "attacker_balance": "0 (unprivileged, no role)",
+            "contract_holds": "user funds (assumed for withdraw "
+                              "scenarios)",
+        }
+        self.blocked_paths = []
+        self.confirmed_paths = []
+        self.chains = []
+        self.fallbacks_tried = []
+
+    def record(self, c, f, family, verdict, evidence):
+        name = f.name if f else None
+        self.verdicts.append({"family": family, "function": name,
+                              "verdict": verdict})
+        if f is not None and getattr(f, "guarded", False):
+            key = f"{c.name}.{f.name}" if c else f.name
+            self.guards_seen[key] = evidence
+        path = f"{family}:{name}"
+        if verdict == "blocked":
+            self.blocked_paths.append(path)
+        elif verdict == "confirmed":
+            self.confirmed_paths.append(path)
+
+    def summary(self):
+        return {
+            "guards_seen": dict(self.guards_seen),
+            "capabilities_acquirable": dict(self.capabilities),
+            "balance_assumptions": dict(self.balances),
+            "blocked_paths": list(self.blocked_paths),
+            "confirmed_paths": list(self.confirmed_paths),
+            "chains": list(self.chains),
+            "fallbacks_tried": list(self.fallbacks_tried),
+            "probes_recorded": len(self.verdicts),
+        }
+
+
+def _learn_capabilities(model, memory, results):
+    """What can the attacker acquire, per source structure + probes?
+    Only proven paths count: a confirmed initialize / unguarded
+    ownership or role write, or a confirmed free mint."""
+    for c, f in model.functions:
+        if not f.public or f.guarded or f.name == "constructor":
+            continue
+        # A flag-guarded initialize writes owner but cannot be
+        # re-run: its gate, not the write alone, decides.
+        if re.match(r"initialize|reinitialize|init|setup", f.name) \
+                and _gate_initialize(c, f)[0] is True:
+            continue
+        cats = {cat[1] for _v, _p, cat in getattr(f, "writes_all", [])
+                if cat}
+        if "ownership/admin" in cats and \
+                "owner" not in memory.capabilities:
+            memory.capabilities["owner"] = (
+                f"{f.name}() writes ownership/admin state with no "
+                "access guard")
+        if "role/admin membership" in cats and \
+                "role" not in memory.capabilities:
+            memory.capabilities["role"] = (
+                f"{f.name}() writes role/admin membership with no "
+                "access guard")
+    for r in results:
+        if r["verdict"] != "confirmed":
+            continue
+        if r["family"] == "initialize" and \
+                "owner" not in memory.capabilities:
+            memory.capabilities["owner"] = (
+                f"{r['target_function']}() can be re-run to take "
+                "ownership (confirmed in simulation)")
+        if r["family"] == "mint" and \
+                "minted-balance" not in memory.capabilities:
+            memory.capabilities["minted-balance"] = (
+                f"{r['target_function']}() mints without authority "
+                "(confirmed in simulation)")
+            memory.balances["attacker_balance"] = (
+                "can be inflated via the confirmed free mint")
+
+
+_CAP_GUARD = {
+    # capability -> guard shapes it satisfies (conservative)
+    "owner": r"onlyOwner\b",
+    "role": r"onlyRole\b|onlyMinters?\b|onlyAdmin\b|hasRole|_checkRole",
+}
+
+_EFFECT = {
+    "mint": (r"^(mint|mintTo|issue|createTokens?)$",
+             r"_mint\s*\(|totalSupply\s*\+=|total\s*\+=|"
+             r"bal\w*\[[^\]]+\]\s*\+="),
+    "withdraw": (r"^(withdraw|sweep|drain|rescue|claimFees|redeem)$",
+                 r"\.call\s*(\{|\()|\.transfer\s*\(|"
+                 r"safeTransfer|_burn\s*\("),
+    "burn": (r"^(burn|burnFrom)$", r"_burn\s*\("),
+    "upgrade": (r"^(upgradeTo|upgrade|setImplementation)$",
+                r"implementation\s*=|delegatecall"),
+}
+
+
+def _chain_phase(model, memory, results, seen):
+    """Multi-step plans: spend a proven capability on a guarded
+    target, or mint-then-withdraw. Every step gate re-derived."""
+    added = 0
+    # 1) acquire owner/role -> guarded sensitive function
+    for cap, guard_rx in _CAP_GUARD.items():
+        if cap not in memory.capabilities:
+            continue
+        for c, f in model.functions:
+            if added >= 5 or len(results) >= MAX_PROBES:
+                break
+            if not f.public or not f.guarded:
+                continue
+            mods = " ".join(f.modifiers)
+            if not re.search(guard_rx, mods) and not (
+                    cap == "role" and _has(f.body_all or f.body,
+                                           r"hasRole|_checkRole")):
+                continue
+            fam = None
+            for cand, (name_rx, body_rx) in _EFFECT.items():
+                if re.match(name_rx, f.name) and _has(
+                        f.body_all or f.body, body_rx):
+                    fam = cand
+                    break
+            if fam is None and re.match(r"set|pause|unpause", f.name):
+                fam = "auth"
+            if fam is None:
+                continue
+            key = ("chain", cap, c.name, f.name, f.line)
+            if key in seen:
+                continue
+            seen.add(key)
+            acquire = memory.capabilities[cap]
+            steps = [
+                {"step": 1, "action": f"acquire {cap}: {acquire}",
+                 "state": f"attacker capability: none -> {cap}"},
+                {"step": 2, "action": f"call {f.name}(); its guard "
+                 f"({mods or 'role check'}) now passes for the "
+                 "attacker",
+                 "state": f"guard on {f.name}(): satisfied via "
+                          f"acquired {cap}"},
+                {"step": 3, "action": "privileged state transition "
+                 "executes at the attacker's command",
+                 "state": _STATE[fam][0] + ": " + _STATE[fam][1] +
+                          " -> " + _STATE[fam][2]},
+            ]
+            chain = [f"acquire {cap}", f"{f.name}()"]
+            memory.chains.append(" -> ".join(chain))
+            r = _result(None, fam, f.name, "confirmed", steps,
+                        f"chain: {acquire}; {f.name}() is guarded "
+                        f"only by the {cap} the attacker acquires",
+                        chain=chain)
+            r["scenario"] = "Multi-step chain: " + r["scenario"]
+            results.append(r)
+            memory.record(c, f, fam, "confirmed", r["evidence"])
+            added += 1
+    # 2) free mint -> own-balance withdraw/redeem (same contract)
+    if "minted-balance" in memory.capabilities:
+        mint_contracts = set()
+        for r in results:
+            if r["family"] == "mint" and r["verdict"] == "confirmed" \
+                    and not r.get("chain"):
+                for c, f in model.functions:
+                    if f.name == r["target_function"]:
+                        mint_contracts.add(c.name)
+        for c, f in model.functions:
+            if added >= 7 or len(results) >= MAX_PROBES:
+                break
+            if c.name not in mint_contracts or not f.public:
+                continue
+            if not re.match(r"^(withdraw|redeem)$", f.name):
+                continue
+            key = ("chain", "minted-balance", c.name, f.name, f.line)
+            if key in seen:
+                continue
+            defense, evidence = _GATES["withdraw"](c, f)
+            if defense is not True:
+                continue  # direct withdraw already its own verdict
+            seen.add(key)
+            steps = [
+                {"step": 1, "action": "mint shares/balance for free: "
+                 + memory.capabilities["minted-balance"],
+                 "state": "attacker balance: 0 -> inflated"},
+                {"step": 2, "action": f"call {f.name}(); accounting "
+                 "defense passes because the balance is now the "
+                 "attacker's own on paper",
+                 "state": "own-balance check: satisfied by minted "
+                          "balance"},
+                {"step": 3, "action": "assets paid out against "
+                 "shares that were never paid for",
+                 "state": _STATE["withdraw"][0] + ": " +
+                          _STATE["withdraw"][1] + " -> " +
+                          _STATE["withdraw"][2]},
+            ]
+            chain = ["free mint", f"{f.name}()"]
+            memory.chains.append(" -> ".join(chain))
+            r = _result(None, "withdraw", f.name, "confirmed", steps,
+                        "chain: confirmed free mint feeds the "
+                        "own-balance withdraw; " + evidence,
+                        chain=chain)
+            r["scenario"] = "Multi-step chain: " + r["scenario"]
+            results.append(r)
+            memory.record(c, f, "withdraw", "confirmed",
+                          r["evidence"])
+            added += 1
+    return added
+
+
+def _fallback_phase(model, memory, results, seen):
+    """Primary path blocked -> try alternate entrypoints with the
+    same effect. Only a proven-open alternate is emitted; blocked
+    alternates are recorded in memory, not dressed up as findings."""
+    added = 0
+    blocked = [r for r in list(results)
+               if r["verdict"] == "blocked" and not r.get("chain")
+               and r["family"] in _EFFECT]
+    for primary in blocked:
+        if added >= 5 or len(results) >= MAX_PROBES:
+            break
+        fam = primary["family"]
+        name_rx, body_rx = _EFFECT[fam]
+        for c, f in model.functions:
+            if added >= 5 or len(results) >= MAX_PROBES:
+                break
+            if not f.public or f.name == primary["target_function"]:
+                continue
+            if not re.match(name_rx, f.name):
+                continue
+            if not _has(f.body_all or f.body, body_rx):
+                continue
+            key = (fam, c.name, f.name, f.line)
+            if key in seen:
+                continue
+            seen.add(key)
+            defense, evidence = _GATES[fam](c, f)
+            memory.fallbacks_tried.append(
+                f"{primary['target_function']}() blocked -> tried "
+                f"{f.name}(): "
+                + ("blocked" if defense else
+                   "open" if defense is False else "inconclusive"))
+            if defense is not False:
+                continue
+            verdict, steps = _simulate(fam, f.name, defense, evidence)
+            steps = [{"step": 1, "action": "primary path "
+                      f"{primary['target_function']}() is blocked; "
+                      "fall back to alternate entrypoint",
+                      "state": "primary defense holds"}] + [
+                dict(s, step=s["step"] + 1) for s in steps]
+            r = _result(None, fam, f.name, verdict, steps,
+                        "fallback alternate entrypoint: " + evidence,
+                        fallback_of=primary["target_function"])
+            r["scenario"] = "Fallback path: " + r["scenario"]
+            results.append(r)
+            memory.record(c, f, fam, verdict, evidence)
+            added += 1
+    return added
 
 
 # --------------------------------------------------------------- probing
@@ -717,6 +1025,13 @@ def probe_source(source, findings=None, language="solidity",
 
 def _probe_solidity(source, findings, results, seen):
     model = _Model(source)
+    memory = _AttackMemory()
+
+    def emit(fd, fam, c, f, defense, evidence):
+        verdict, steps = _simulate(fam, f.name, defense, evidence)
+        results.append(_result(fd, fam, f.name, verdict, steps,
+                               evidence))
+        memory.record(c, f, fam, verdict, evidence)
 
     # 1) one simulated attack per relevant finding
     for fd in findings:
@@ -731,14 +1046,14 @@ def _probe_solidity(source, findings, results, seen):
                                        None, "target not located")
             results.append(_result(fd, fam, None, verdict, steps,
                                    fd.get("evidence") or ""))
+            memory.record(None, None, fam, verdict, "")
             continue
         key = (fam, c.name if c else None, f.name, f.line)
         if key in seen:
             continue
         seen.add(key)
         defense, evidence = _GATES[fam](c, f)
-        verdict, steps = _simulate(fam, f.name, defense, evidence)
-        results.append(_result(fd, fam, f.name, verdict, steps, evidence))
+        emit(fd, fam, c, f, defense, evidence)
 
     # 2) defense probes on sensitive entry points (safe code -> blocked)
     for body_pattern, fam in ((r"latestRoundData|getPrice|oracle", "oracle"),
@@ -753,9 +1068,7 @@ def _probe_solidity(source, findings, results, seen):
                 continue
             seen.add(key)
             defense, evidence = _GATES[fam](c, f)
-            verdict, steps = _simulate(fam, f.name, defense, evidence)
-            results.append(_result(None, fam, f.name, verdict, steps,
-                                   evidence))
+            emit(None, fam, c, f, defense, evidence)
     for pattern, fam in _PROBE_POINTS:
         for c, f in model.by_name(pattern):
             if len(results) >= MAX_PROBES:
@@ -765,13 +1078,29 @@ def _probe_solidity(source, findings, results, seen):
                 continue
             seen.add(key)
             defense, evidence = _GATES[fam](c, f)
-            verdict, steps = _simulate(fam, f.name, defense, evidence)
-            results.append(_result(None, fam, f.name, verdict, steps,
-                                   evidence))
-    return _pack(results, partial=model.partial)
+            emit(None, fam, c, f, defense, evidence)
+
+    # 3) Hermes-style agent logic over the shared memory: learn what
+    # the attacker can acquire, plan multi-step chains, and fall
+    # back to alternate entrypoints when a primary path is blocked.
+    _learn_capabilities(model, memory, results)
+    _chain_phase(model, memory, results, seen)
+    _fallback_phase(model, memory, results, seen)
+    return _pack(results, partial=model.partial, memory=memory)
 
 
-def _pack(results, partial=False):
+def _pack(results, partial=False, memory=None):
+    # Strong-validation rule: "confirmed" needs complete step proof
+    # (plan steps + gate evidence). Anything less is inconclusive,
+    # never a claimed bug.
+    for r in results:
+        if r.get("verdict") == "confirmed" and not (
+                len(r.get("steps") or []) >= 3
+                and (r.get("evidence") or "").strip()):
+            r["verdict"] = "inconclusive"
+            r["evidence"] = ("Unproven (inconclusive): step proof "
+                             "incomplete, so no bug is claimed. "
+                             + (r.get("evidence") or ""))
     summary = {"confirmed": 0, "blocked": 0, "inconclusive": 0}
     for r in results:
         summary[r["verdict"]] = summary.get(r["verdict"], 0) + 1
@@ -784,6 +1113,7 @@ def _pack(results, partial=False):
                 "source. No transaction was sent and no deployed "
                 "contract was touched. Not an audit.",
         "summary": summary,
+        "memory": memory.summary() if memory is not None else None,
         "results": results,
     }
 

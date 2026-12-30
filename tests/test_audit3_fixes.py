@@ -13,7 +13,10 @@ def ids(r):
 
 
 def F(fid, sev, conf="high"):
-    return app.finding(fid, fid, sev, conf, "", "why", "fix")
+    # Proven finding shape: evidence chain present (strong-validation
+    # rule downgrades critical/high without one).
+    return app.finding(fid, fid, sev, conf, "evidence line", "why",
+                       "fix")
 
 
 class ScoreCalibration(unittest.TestCase):
