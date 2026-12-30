@@ -38,7 +38,7 @@ DISCLAIMER = ("Pattern + structural scanner only — not an audit. It flags "
               "a clean result does NOT guarantee the contract is safe. "
               "Get a professional audit before holding real funds.")
 
-VERSION = "1.7.3"
+VERSION = "1.7.4"
 SEV_WEIGHT = {"critical": 45, "high": 30, "medium": 14, "low": 5, "info": 0}
 CONF_FACTOR = {"high": 1.0, "medium": 0.75, "low": 0.45}
 SCAN_DEADLINE_SECONDS = 45.0

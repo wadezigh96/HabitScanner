@@ -9,6 +9,23 @@ VULN_RUST = ("use anchor_lang::prelude::*;\n#[program]\npub mod v {"
              " pub fn f(ctx: Context<F>) -> Result<()> {"
              " let x = ctx.accounts.a.try_borrow_data().unwrap(); Ok(()) } }")
 
+SOURCE_TOOLS = {"scan_solidity_source", "scan_rust_source",
+                "scan_move_source", "scan_ton_source"}
+
+def assert_complete_hints(case, tools):
+    case.assertEqual(len(tools), 14)
+    for t in tools:
+        ann = t["annotations"]
+        case.assertEqual(set(ann), {"readOnlyHint", "destructiveHint",
+                                    "idempotentHint", "openWorldHint"}, t["name"])
+        for key, value in ann.items():
+            case.assertIs(type(value), bool, (t["name"], key))
+        case.assertIs(ann["readOnlyHint"], True, t["name"])
+        case.assertIs(ann["destructiveHint"], False, t["name"])
+        case.assertIs(ann["idempotentHint"], True, t["name"])
+        case.assertIs(ann["openWorldHint"],
+                      t["name"] not in SOURCE_TOOLS, t["name"])
+
 def rpc(method, params=None, req_id=1):
     msg = {"jsonrpc": "2.0", "method": method}
     if req_id is not None:
@@ -48,7 +65,7 @@ class Protocol(unittest.TestCase):
         for t in tools:
             self.assertEqual(t["inputSchema"]["type"], "object")
             self.assertTrue(t["inputSchema"]["required"])
-            self.assertTrue(t["annotations"]["readOnlyHint"])
+        assert_complete_hints(self, tools)
         evm = tools[0]["inputSchema"]["properties"]["chain"]
         self.assertIn("ethereum", evm["enum"])
         self.assertIn("xlayer", evm["enum"])
@@ -118,7 +135,7 @@ class StdioClaudeHandshake(unittest.TestCase):
         # Notification gets no reply; ids come back in order.
         self.assertEqual([l["id"] for l in lines], [0, 1, 2])
         self.assertEqual(lines[0]["result"]["protocolVersion"], "2024-11-05")
-        self.assertEqual(len(lines[1]["result"]["tools"]), 14)
+        assert_complete_hints(self, lines[1]["result"]["tools"])
         self.assertFalse(lines[2]["result"]["isError"])
 
 class HttpMcp(unittest.TestCase):
@@ -150,7 +167,7 @@ class HttpMcp(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(r["result"]["protocolVersion"], "2025-03-26")
         _, r = self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
-        self.assertEqual(len(r["result"]["tools"]), 14)
+        assert_complete_hints(self, r["result"]["tools"])
         _, r = self.post({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
                           "params": {"name": "scan_rust_source",
                                      "arguments": {"source": VULN_RUST}}})

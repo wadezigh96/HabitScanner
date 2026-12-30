@@ -1,6 +1,13 @@
 # Changelog
 
 ## Unreleased
+- MCP tool hints (v1.7.4): all 14 tools now declare explicit
+  boolean annotations on both stdio and remote /mcp —
+  readOnlyHint true, destructiveHint false, idempotentHint
+  true, and openWorldHint true for address scans that read
+  public chains / false for pasted-source scans. Regression
+  tests assert the complete hint set on tools/list over the
+  shared handler, stdio, and HTTP. Test suite: 408 tests.
 - POST watchdog + queue observability (v1.7.3): live diagnosis
   29 Dec 2026 — health GET 0.95s, small Solidity paste POST no
   TTFB at 60s (TLS done in 0.39s), past handle_scan's own 46s

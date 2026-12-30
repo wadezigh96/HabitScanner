@@ -2,7 +2,7 @@
 
 HabitScanner scores are designed to be hard to game and honest about
 what was actually checked. This document describes the rules as
-implemented in `app.py` (v1.1.0 calibration, current in v1.7.3).
+implemented in `app.py` (v1.1.0 calibration, current in v1.7.4).
 
 ## The score
 

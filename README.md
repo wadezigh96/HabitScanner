@@ -11,7 +11,7 @@ and a fix for each one.**
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/)
 [![Dependencies: none](https://img.shields.io/badge/dependencies-none%20(stdlib%20only)-brightgreen.svg)](#quick-start)
 [![Tests: 408](https://img.shields.io/badge/tests-408%20passing-brightgreen.svg)](#testing)
-[![Version 1.7.3](https://img.shields.io/badge/version-1.7.3-orange.svg)](CHANGELOG.md)
+[![Version 1.7.4](https://img.shields.io/badge/version-1.7.4-orange.svg)](CHANGELOG.md)
 
 **[Live demo](https://habitscanner.onrender.com)** ·
 **[MCP endpoint](https://habitscanner.onrender.com/mcp)** ·

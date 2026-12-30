@@ -67,7 +67,8 @@ TOOLS = [
             "meta": {"type": "object"},
             "disclaimer": {"type": "string"}},
             "required": ["kind", "score", "grade", "counts", "findings"]},
-        "annotations": {"readOnlyHint": True, "openWorldHint": True},
+        "annotations": {"readOnlyHint": True, "destructiveHint": False,
+                        "idempotentHint": True, "openWorldHint": True},
     },
     {
         "name": "scan_solana_program",
@@ -96,7 +97,8 @@ TOOLS = [
             "meta": {"type": "object"},
             "disclaimer": {"type": "string"}},
             "required": ["kind", "score", "grade", "counts", "findings"]},
-        "annotations": {"readOnlyHint": True, "openWorldHint": True},
+        "annotations": {"readOnlyHint": True, "destructiveHint": False,
+                        "idempotentHint": True, "openWorldHint": True},
     },
     {
         "name": "scan_solidity_source",
@@ -125,7 +127,8 @@ TOOLS = [
             "meta": {"type": "object"},
             "disclaimer": {"type": "string"}},
             "required": ["kind", "score", "grade", "counts", "findings"]},
-        "annotations": {"readOnlyHint": True, "openWorldHint": False},
+        "annotations": {"readOnlyHint": True, "destructiveHint": False,
+                        "idempotentHint": True, "openWorldHint": False},
     },
     {
         "name": "scan_rust_source",
@@ -157,7 +160,8 @@ TOOLS = [
             "meta": {"type": "object"},
             "disclaimer": {"type": "string"}},
             "required": ["kind", "score", "grade", "counts", "findings"]},
-        "annotations": {"readOnlyHint": True, "openWorldHint": False},
+        "annotations": {"readOnlyHint": True, "destructiveHint": False,
+                        "idempotentHint": True, "openWorldHint": False},
     },
     {
         "name": "scan_near_contract",
@@ -188,7 +192,8 @@ TOOLS = [
             "meta": {"type": "object"},
             "disclaimer": {"type": "string"}},
             "required": ["kind", "score", "grade", "counts", "findings"]},
-        "annotations": {"readOnlyHint": True, "openWorldHint": True},
+        "annotations": {"readOnlyHint": True, "destructiveHint": False,
+                        "idempotentHint": True, "openWorldHint": True},
     },
     {
         "name": "scan_sui_package",
@@ -219,7 +224,8 @@ TOOLS = [
             "meta": {"type": "object"},
             "disclaimer": {"type": "string"}},
             "required": ["kind", "score", "grade", "counts", "findings"]},
-        "annotations": {"readOnlyHint": True, "openWorldHint": True},
+        "annotations": {"readOnlyHint": True, "destructiveHint": False,
+                        "idempotentHint": True, "openWorldHint": True},
     },
     {
         "name": "scan_move_source",
@@ -251,7 +257,8 @@ TOOLS = [
             "meta": {"type": "object"},
             "disclaimer": {"type": "string"}},
             "required": ["kind", "score", "grade", "counts", "findings"]},
-        "annotations": {"readOnlyHint": True, "openWorldHint": False},
+        "annotations": {"readOnlyHint": True, "destructiveHint": False,
+                        "idempotentHint": True, "openWorldHint": False},
     },
     {
         "name": "scan_zcash_address",
@@ -283,7 +290,8 @@ TOOLS = [
             "meta": {"type": "object"},
             "disclaimer": {"type": "string"}},
             "required": ["kind", "score", "grade", "counts", "findings"]},
-        "annotations": {"readOnlyHint": True, "openWorldHint": True},
+        "annotations": {"readOnlyHint": True, "destructiveHint": False,
+                        "idempotentHint": True, "openWorldHint": True},
     },
     {
         "name": "scan_stellar_contract",
@@ -317,7 +325,8 @@ TOOLS = [
             "meta": {"type": "object"},
             "disclaimer": {"type": "string"}},
             "required": ["kind", "score", "grade", "counts", "findings"]},
-        "annotations": {"readOnlyHint": True, "openWorldHint": True},
+        "annotations": {"readOnlyHint": True, "destructiveHint": False,
+                        "idempotentHint": True, "openWorldHint": True},
     },
     {
         "name": "scan_injective_contract",
@@ -351,7 +360,8 @@ TOOLS = [
             "meta": {"type": "object"},
             "disclaimer": {"type": "string"}},
             "required": ["kind", "score", "grade", "counts", "findings"]},
-        "annotations": {"readOnlyHint": True, "openWorldHint": True},
+        "annotations": {"readOnlyHint": True, "destructiveHint": False,
+                        "idempotentHint": True, "openWorldHint": True},
     },
     {
         "name": "scan_ton_contract",
@@ -384,7 +394,8 @@ TOOLS = [
             "meta": {"type": "object"},
             "disclaimer": {"type": "string"}},
             "required": ["kind", "score", "grade", "counts", "findings"]},
-        "annotations": {"readOnlyHint": True, "openWorldHint": True},
+        "annotations": {"readOnlyHint": True, "destructiveHint": False,
+                        "idempotentHint": True, "openWorldHint": True},
     },
     {
         "name": "scan_ton_source",
@@ -414,7 +425,8 @@ TOOLS = [
             "meta": {"type": "object"},
             "disclaimer": {"type": "string"}},
             "required": ["kind", "score", "grade", "counts", "findings"]},
-        "annotations": {"readOnlyHint": True, "openWorldHint": False},
+        "annotations": {"readOnlyHint": True, "destructiveHint": False,
+                        "idempotentHint": True, "openWorldHint": False},
     },
     {
         "name": "scan_aptos_contract",
@@ -446,7 +458,8 @@ TOOLS = [
             "meta": {"type": "object"},
             "disclaimer": {"type": "string"}},
             "required": ["kind", "score", "grade", "counts", "findings"]},
-        "annotations": {"readOnlyHint": True, "openWorldHint": True},
+        "annotations": {"readOnlyHint": True, "destructiveHint": False,
+                        "idempotentHint": True, "openWorldHint": True},
     },
     {
         "name": "scan_tron_contract",
@@ -479,7 +492,8 @@ TOOLS = [
             "meta": {"type": "object"},
             "disclaimer": {"type": "string"}},
             "required": ["kind", "score", "grade", "counts", "findings"]},
-        "annotations": {"readOnlyHint": True, "openWorldHint": True},
+        "annotations": {"readOnlyHint": True, "destructiveHint": False,
+                        "idempotentHint": True, "openWorldHint": True},
     },
 ]
 
