@@ -157,6 +157,9 @@ textarea{min-height:190px;line-height:1.65}
 .f p{margin:0;font-size:17px;line-height:1.55;max-width:72ch}
 .f p.cock{font-size:14.5px;font-weight:600;color:var(--muted)}
 .f p.cock b{color:var(--ink)}
+.f details.cockplan{font-size:14px;color:var(--muted);margin:6px 0}
+.f details.cockplan summary{cursor:pointer;font-weight:600}
+.f details.cockplan ol{margin:6px 0 6px 20px;padding:0}
 .evwrap{} .ev{border:1px solid var(--line);border-radius:6px}
 .evhead{color:var(--ink);font-size:13.5px;font-weight:800;
  letter-spacing:.05em;text-transform:uppercase;padding:0 0 6px}
@@ -214,7 +217,7 @@ footer .reg{display:inline-block;width:11px;height:11px;margin-right:8px;
 <span class="brand">HabitScanner</span><span class="tag">Contract Inspector</span>
 <span class="sp"></span>
 <a href="https://github.com/wadezigh96/HabitScanner">GitHub</a>
-<a href="https://github.com/wadezigh96/HabitScanner#mcp-claude-codex-grok-">MCP</a>
+<a href="https://github.com/wadezigh96/HabitScanner#use-it-from-your-ai-agent-mcp">MCP</a>
 <a href="https://github.com/wadezigh96/HabitScanner#command-line-cli">CLI</a>
 </div></header>
 <main class="wrap">
@@ -322,7 +325,7 @@ const EMPTY=`<div class="empty"><div class="mark" aria-hidden="true">⌖</div>
 <h2>Ready for inspection</h2>
 <p>Enter a contract address or paste source code to begin.</p>
 <ul class="what">
-<li><b>Safety score</b> with grade and scan coverage.</li>
+<li><b>Risk score</b> (0–100, higher = fewer risky patterns) with grade and scan coverage. Not a safety guarantee.</li>
 <li><b>Findings</b> ranked by severity, each with evidence.</li>
 <li><b>A fix</b> for every finding, ready to copy and adapt (fill in any { ... } placeholders).</li>
 </ul></div>`;
@@ -421,9 +424,9 @@ function render(d){
  const cockById={};
  ((cr&&cr.results)||[]).forEach(r=>{
   if(r&&r.finding_id&&r.verdict&&!(r.finding_id in cockById))
-   cockById[r.finding_id]=r.verdict});
+   cockById[r.finding_id]=r});
  const meta=Object.entries(d.meta||{})
-  .filter(([k])=>k!=='untrusted_data_note'&&k!=='deep_audit'&&k!=='cockroach')
+  .filter(([k])=>k!=='untrusted_data_note'&&k!=='deep_audit'&&k!=='cockroach'&&k!=='scoring')
   .map(([k,v])=>`${esc(k)}: ${esc(Array.isArray(v)?v.join(', '):typeof v==='object'?JSON.stringify(v):v)}`).join('<br>')
   +(da&&da.functions_analyzed!=null?`<br>Deep audit (${esc(da.language||'source')}): ${esc(da.functions_analyzed)} functions analyzed · ${esc(da.contracts)} ${esc(da.units_label||'contract(s)')} · ${esc(da.guarded_functions)} guarded · ${esc(da.access_matrix_total||0)} sensitive public · ${esc(da.fund_flow_total||0)} fund-outflow`:'')
   +(cr&&(cr.summary||cr.scope_note)?`<br>Cockroach agent (local simulation, no live attack): ${cr.summary?`${esc(cr.summary.confirmed||0)} confirmed · ${esc(cr.summary.blocked||0)} blocked · ${esc(cr.summary.inconclusive||0)} inconclusive`:''}${cr.scope_note?(cr.summary?' — ':'')+esc(cr.scope_note):''}`:'');
@@ -444,9 +447,9 @@ function render(d){
  let h=`<div class="verdict"><span class="reg" aria-hidden="true"></span>
   <span class="rid">INSPECTION REPORT · ${esc(kind.toUpperCase())}</span>
   <div class="verdict-grid"><div>
-   <div class="score-label">Safety score</div>
+   <div class="score-label">Risk score — not a safety guarantee</div>
    <div class="risk">${esc(risk)}</div>
-   <div class="num" role="img" aria-label="Safety score ${d.score??'none'} of 100">${d.score??'—'}<small> /100</small></div>
+   <div class="num" role="img" aria-label="Risk score ${d.score??'none'} of 100, higher means fewer risky patterns">${d.score??'—'}<small> /100</small></div>
   </div><div>
    <h2>${esc(verdict)}${d.score==null?'':' · Grade '+esc(d.grade)}</h2>
    <p class="vsub">${esc(vsub)}</p>
@@ -467,7 +470,7 @@ function render(d){
    <span class="fsub">confidence ${esc(f.confidence)}${f.line?` · line ${f.line}`:''}</span></div>
    <h3>${esc(f.title)}</h3>
    <p>${esc(f.why)}</p>
-   ${cockById[f.id]?`<p class="cock">Cockroach verdict (local simulation): <b>${esc(cockById[f.id])}</b></p>`:''}
+   ${cockById[f.id]?`<p class="cock">Cockroach verdict (local simulation): <b>${esc(cockById[f.id].verdict)}</b>${cockById[f.id].second_pass?` · second pass: ${esc(cockById[f.id].second_pass)}`:''}</p>${(cockById[f.id].plan||[]).length?`<details class="cockplan"><summary>Attack plan replayed in simulation</summary><ol>${cockById[f.id].plan.map(p=>`<li>${esc(p)}</li>`).join('')}</ol>${cockById[f.id].expected_impact?`<p>Expected impact if unblocked: ${esc(cockById[f.id].expected_impact)}</p>`:''}</details>`:''}`:''}
    ${f.evidence?`<div class="evwrap"><div class="evhead">EVIDENCE</div><p class="ev">${esc(f.evidence)}</p></div>`:''}
    <div class="fixhead"><span>Recommended fix</span>
    <button type="button" class="copyfix" data-fix="${i}">Copy fix</button></div>

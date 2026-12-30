@@ -590,6 +590,13 @@ def _gate_alt_path(kind):
 
 def _gate_fee_bound(c, f):
     body = f.body_all or f.body
+    if getattr(f, "guarded", False):
+        # Unbounded fee behind a guard is owner centralization (the
+        # finding stands), not an unprivileged attack: the modelled
+        # attacker cannot reach the setter.
+        return True, ("fee setter is guarded; unbounded fee is "
+                      "owner centralization, not reachable by the "
+                      "unprivileged attacker")
     if _has(body, r"require\s*\([^)]*(<=|<)\s*\d|MAX_FEE|_MAX|cap"):
         return True, "fee setter enforces an upper bound"
     # Timelock execute shape: setFee() takes no value argument and
@@ -1114,10 +1121,244 @@ def _probe_solidity(source, findings, results, seen):
     _learn_capabilities(model, memory, results)
     _chain_phase(model, memory, results, seen)
     _fallback_phase(model, memory, results, seen)
-    return _pack(results, partial=model.partial, memory=memory)
+    # 4) independent second pass (different reader): veto unproven
+    # confirmed claims, add narrow discoveries.
+    sp_info = _second_pass_phase(source, results, memory)
+    return _pack(results, partial=model.partial, memory=memory,
+                 second_pass_info=sp_info)
+
+# ------------------------------------------- independent second pass
+# The primary cockroach model reuses deep_audit's parser, so a parser
+# blind spot is shared with the scanner. This second pass is a
+# deliberately different, simpler reader: its own comment/string
+# stripper (state machine), its own brace-matching function slicer,
+# and token-pattern guard/sink classification. It cross-checks every
+# Solidity verdict and can only *veto* a "confirmed" claim (downgrade
+# to inconclusive when it independently finds a bound guard) or add a
+# narrow, fully-evidenced discovery the primary pass missed. It
+# never upgrades a verdict: disagreement about "blocked" is recorded,
+# not asserted, because blocked is not a bug claim.
+_SP_SINKS = [
+    ("mint", re.compile(r"\b_?mint(?:To)?\s*\(")),
+    ("burn", re.compile(r"\b_?burn(?:From)?\s*\(")),
+    ("withdraw", re.compile(r"\.call\s*\{\s*value|\.transfer\s*\(|"
+                             r"sendValue\s*\(|\.send\s*\(")),
+    ("upgrade", re.compile(r"\.delegatecall\s*\(|selfdestruct\s*\(")),
+    ("auth", re.compile(r"\b(?:owner|admin|_owner)\s*=(?!=)")),
+]
+_SP_GUARD_FAMILIES = {"mint", "burn", "withdraw", "auth", "upgrade"}
 
 
-def _pack(results, partial=False, memory=None):
+def _sp_strip(src):
+    """Blank comments/strings, preserving length and newlines."""
+    out, i, n = list(src), 0, len(src)
+    state = None  # None | '//' | '/*' | quote char
+    while i < n:
+        c, nxt = src[i], src[i + 1] if i + 1 < n else ""
+        if state is None:
+            if c == "/" and nxt == "/":
+                state = "//"; out[i] = out[i + 1] = " "; i += 2; continue
+            if c == "/" and nxt == "*":
+                state = "/*"; out[i] = out[i + 1] = " "; i += 2; continue
+            if c in "\"'":
+                state = c; out[i] = " "; i += 1; continue
+            i += 1; continue
+        if c == "\n":
+            if state == "//":
+                state = None
+            i += 1; continue
+        if state == "/*" and c == "*" and nxt == "/":
+            out[i] = out[i + 1] = " "; state = None; i += 2; continue
+        if state in "\"'" and c == "\\":
+            out[i] = " "
+            if nxt and nxt != "\n":
+                out[i + 1] = " "
+            i += 2; continue
+        if state in "\"'" and c == state:
+            out[i] = " "; state = None; i += 1; continue
+        out[i] = " "; i += 1
+    return "".join(out)
+
+
+def _sp_functions(src):
+    """Slice function bodies by brace matching. Independent of
+    deep_audit.parse: header regex + depth count only."""
+    clean = _sp_strip(src[:MAX_SOURCE])
+    fns = []
+    for m in re.finditer(r"\bfunction\s+([A-Za-z_]\w*)\s*\(", clean):
+        # parameter list (balanced parens)
+        i, depth = m.end(), 1
+        while i < len(clean) and depth:
+            depth += (clean[i] == "(") - (clean[i] == ")")
+            i += 1
+        params = clean[m.end():i - 1]
+        brace = clean.find("{", i)
+        semi = clean.find(";", i)
+        if brace < 0 or (0 <= semi < brace):
+            continue  # declaration without body (interface/abstract)
+        header = clean[i:brace]
+        depth, j = 0, brace
+        while j < len(clean):
+            depth += (clean[j] == "{") - (clean[j] == "}")
+            j += 1
+            if depth == 0:
+                break
+        body = clean[brace:j]
+        fns.append({
+            "name": m.group(1),
+            "line": clean.count("\n", 0, m.start()) + 1,
+            "end_line": clean.count("\n", 0, j) + 1,
+            "params": [p.strip().split()[-1] for p in params.split(",")
+                       if p.strip() and p.strip().split()],
+            "header": header, "body": body,
+            "public": bool(re.search(r"\b(?:public|external)\b", header))
+                      and not re.search(r"\b(?:internal|private)\b", header),
+        })
+    return fns
+
+
+def _sp_depth_at(body, pos):
+    return body[:pos].count("{") - body[:pos].count("}")
+
+
+def _sp_guard(fn):
+    """(guarded, evidence): a caller check bound to stored state or a
+    role, by token patterns only. A check against a caller-supplied
+    parameter binds nobody and is not a guard."""
+    header, body, params = fn["header"], fn["body"], set(fn["params"])
+    # Strong (veto-grade) guards first: unconditional bound checks in
+    # the body. A bare onlyX modifier is NOT veto-grade -- it may be
+    # empty or bind nobody (onlyOwner(msg.sender)); it still counts
+    # as guarded for discovery exclusion.
+    for m in re.finditer(r"_checkRole|_checkOwner|checkOwner", body):
+        if _sp_depth_at(body, m.start()) == 1:
+            return True, "unconditional role/owner check call in body"
+    m = re.search(r"require\s*\([^;]*hasRole\s*\(", body)
+    if m and _sp_depth_at(body, m.start()) == 1:
+        return True, "require(hasRole(...)) in body"
+    for pat in (r"msg\.sender\s*==\s*([A-Za-z_]\w*)",
+                r"([A-Za-z_]\w*)\s*==\s*msg\.sender",
+                r"msg\.sender\s*!=\s*([A-Za-z_]\w*)",
+                r"([A-Za-z_]\w*)\s*!=\s*msg\.sender"):
+        for mm in re.finditer(pat, body):
+            if mm.group(1) not in params and mm.group(1) != "msg" \
+                    and _sp_depth_at(body, mm.start()) == 1:
+                return True, f"msg.sender bound to {mm.group(1)}"
+    m = re.search(r"require\s*\([^;]*\b\w+\s*\[\s*msg\.sender\s*\]", body)
+    if m:
+        return True, "require(role[msg.sender]) in body"
+    if re.search(r"if\s*\(\s*!\s*\w+\s*\[\s*msg\.sender\s*\]\s*\)\s*"
+                 r"(?:\{[^}]*\})?\s*(?:revert|return)", body):
+        return True, "role[msg.sender] revert guard in body"
+    if re.search(r"\bnonReentrant\b", header):
+        return True, "nonReentrant modifier in header"
+    m = re.search(r"\bonly[A-Z]\w*|\bonly_\w+", header)
+    if m:
+        return True, f"modifier {m.group(0)} in header (weak: body " \
+                     "not verified by second pass)"
+    return False, "no bound caller guard found by second pass"
+
+
+def second_pass(source):
+    """Independent guard/sink view of Solidity source."""
+    out = []
+    for fn in _sp_functions(source or ""):
+        guarded, evidence = _sp_guard(fn)
+        sinks = [fam for fam, pat in _SP_SINKS if pat.search(fn["body"])]
+        out.append({"function": fn["name"], "line": fn["line"],
+                    "end_line": fn["end_line"], "public": fn["public"],
+                    "guarded": guarded, "guard_evidence": evidence,
+                    "sinks": sinks, "_body": fn["body"],
+                    "_header": fn["header"]})
+    return out
+
+
+def _second_pass_phase(source, results, memory):
+    """Cross-check verdicts + narrow discoveries. Mutates results."""
+    try:
+        sp = second_pass(source)
+    except Exception:
+        return {"checked": 0, "vetoed": 0, "discoveries": 0,
+                "error": "second pass failed"}
+    by_name = {}
+    for e in sp:
+        by_name.setdefault(e["function"], []).append(e)
+    vetoed = 0
+    covered = set()
+    for r in results:
+        name, fam = r.get("target_function"), r.get("family")
+        cands = by_name.get(name) or []
+        line = r.get("source_line")
+        if line and len(cands) > 1:
+            in_range = [e for e in cands
+                        if e["line"] <= line <= e["end_line"]]
+            if len(in_range) == 1:
+                cands = in_range
+        if len(cands) != 1 or fam not in _SP_GUARD_FAMILIES:
+            r["second_pass"] = "not-applicable"
+            continue
+        e = cands[0]
+        covered.add((e["function"], e["line"]))
+        if r["verdict"] == "confirmed" and e["guarded"] \
+                and "weak:" not in e["guard_evidence"] \
+                and not r.get("chain"):
+            # Independent reader found a bound guard the primary
+            # model missed: the bug claim is unproven, not asserted.
+            r["verdict"] = "inconclusive"
+            r["second_pass"] = "disagree-veto"
+            r["evidence"] = ("Unproven (inconclusive): independent "
+                             "second pass found a guard ("
+                             + e["guard_evidence"] + ") the primary "
+                             "model did not credit, so no bug is "
+                             "claimed. " + (r.get("evidence") or ""))
+            vetoed += 1
+        elif r["verdict"] == "blocked" and not e["guarded"] \
+                and fam in e["sinks"]:
+            r["second_pass"] = "disagree-recorded"
+        else:
+            r["second_pass"] = "agree"
+    # Narrow discoveries: public, unguarded, clear value sink, not
+    # covered by any primary verdict, not a vault (assets pulled in)
+    # and not a name the primary probes already own.
+    discoveries = 0
+    for e in sp:
+        if discoveries >= 5 or len(results) >= MAX_PROBES:
+            break
+        if not e["public"] or e["guarded"] or not e["sinks"]:
+            continue
+        if (e["function"], e["line"]) in covered:
+            continue
+        fam = e["sinks"][0]
+        if fam not in ("mint", "upgrade"):
+            continue
+        if "transferFrom" in e["_body"] or "super." in e["_body"]:
+            continue  # vault-shaped: shares backed by pulled assets
+        steps = [
+            {"step": 1, "action": f"attacker calls {e['function']}() "
+                                  "with no role or key",
+             "state": "no guard stops the call (second pass)"},
+            {"step": 2, "action": f"{fam} sink executes in "
+                                  f"{e['function']}()",
+             "state": "value/supply moves at attacker's command"},
+            {"step": 3, "action": "attacker repeats or exits with "
+                                  "the proceeds",
+             "state": "loss is realised"}]
+        r = _result(None, fam, e["function"], "confirmed", steps,
+                    f"second pass: public {e['function']}() at line "
+                    f"{e['line']} has a {fam} sink and "
+                    + e["guard_evidence"])
+        r["second_pass"] = "discovery"
+        r["second_pass_discovery"] = True
+        r["source_line"] = e["line"]
+        results.append(r)
+        discoveries += 1
+    return {"checked": len(sp), "vetoed": vetoed,
+            "discoveries": discoveries,
+            "method": "independent token/brace reader (not the "
+                      "deep-audit parser)"}
+
+
+def _pack(results, partial=False, memory=None, second_pass_info=None):
     # Strong-validation rule: "confirmed" needs complete step proof
     # (plan steps + gate evidence). Anything less is inconclusive,
     # never a claimed bug.
@@ -1142,6 +1383,7 @@ def _pack(results, partial=False, memory=None):
                 "contract was touched. Not an audit.",
         "summary": summary,
         "memory": memory.summary() if memory is not None else None,
+        "second_pass": second_pass_info,
         "results": results,
     }
 

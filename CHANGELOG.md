@@ -1,6 +1,29 @@
 # Changelog
 
 ## Unreleased
+- Audit-7 remaining gaps closed (490 tests): cockroach verdicts now
+  move the score (confirmed 1.5x finding penalty, blocked 0.5x,
+  inconclusive neutral, confirmed chain/fallback/second-pass
+  discovery without a finding +8 capped at 24; grade caps still
+  apply; documented in docs/SCORING.md). Independent cockroach
+  second pass for Solidity (own comment/string stripper, brace-
+  matching slicer, token-pattern guard/sink classification -- not
+  the deep-audit parser): vetoes a "confirmed" verdict when it
+  independently finds a bound guard (downgrade to inconclusive,
+  never upgrades), records blocked disagreements, and adds narrow
+  discoveries (public unguarded mint/delegatecall sink, vault-
+  shaped excluded). Server hardening: total 10s header deadline
+  (slowloris drip), malformed/duplicate Host rejected, optional
+  HABIT_ALLOWED_HOSTS allowlist, Origin must be http(s) without
+  userinfo and match Host, fee-bound cockroach gate no longer
+  confirms an unprivileged attack on a guarded setter (owner
+  centralization finding stands, verdict blocked), strict MCP
+  JSON-RPC envelope (jsonrpc
+  2.0, string method, string/integer id, tools/call params shape;
+  batches and notifications unchanged). UI: "Safety score" renamed
+  to risk score with not-a-guarantee wording, cockroach attack plan
+  shown per finding, MCP header link anchor fixed. README honesty:
+  evidence-line and key-material claims qualified.
 - Audit-6 remaining findings fixed (478 tests): Solidity FN
   burnFrom without allowance, unguarded flash-loan callback,
   merkle claim replay/unbound account, initializer-flag reset,
@@ -52,6 +75,7 @@
   Cockroach gates mirror this (vault mint/exit and guarded
   delegatecall blocked, proxy inconclusive, fake vault confirmed).
   Test suite: 420 tests.
+## 1.7.4
 - MCP tool hints (v1.7.4): all 14 tools now declare explicit
   boolean annotations on both stdio and remote /mcp —
   readOnlyHint true, destructiveHint false, idempotentHint
@@ -59,6 +83,7 @@
   public chains / false for pasted-source scans. Regression
   tests assert the complete hint set on tools/list over the
   shared handler, stdio, and HTTP. Test suite: 408 tests.
+## 1.7.3
 - POST watchdog + queue observability (v1.7.3): live diagnosis
   29 Dec 2026 — health GET 0.95s, small Solidity paste POST no
   TTFB at 60s (TLS done in 0.39s), past handle_scan's own 46s
@@ -73,6 +98,7 @@
   /api/health, and lowers straggler worker caps (address
   24->12, source 12->6) for the small instance. Test suite:
   408 tests.
+## 1.7.2
 - HTTP connection-layer fix (v1.7.2): live evidence 29 Dec 2026
   showed a small pasted-source scan timing out client-side at
   100.5s with no response (its own pool idle) while an address
@@ -91,6 +117,7 @@
   immediately during 30 hanging connections and during slow
   address scans. Render free-tier cold start / single-instance
   CPU limits remain outside this fix. Test suite: 404 tests.
+## 1.7.1
 - Scan queue clog fix (v1.7.1): live evidence 29 Dec 2026 showed
   health answering in 1.2s while scans timed out client-side at
   100-150s and a small scan waited 35s in the queue — the
@@ -106,6 +133,7 @@
   (10 concurrent slow scans, 0.5s deadline): pasted-source scan
   during the clog went from ScanBusyError to 0.02s, and a new scan
   after the deadline from busy to accepted. Test suite: 400 tests.
+## 1.7.0
 - Cockroach everywhere + corpus103 (v1.7.0): the cockroach agent now
   simulates Rust (Anchor/NEAR/Soroban/CosmWasm), Move (Sui/Aptos)
   and TON (Tact/FunC) source, not only Solidity — cap/signer/admin

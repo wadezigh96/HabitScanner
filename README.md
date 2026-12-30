@@ -10,7 +10,7 @@ and a fix for each one.**
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/)
 [![Dependencies: none](https://img.shields.io/badge/dependencies-none%20(stdlib%20only)-brightgreen.svg)](#quick-start)
-[![Tests: 478](https://img.shields.io/badge/tests-478%20passing-brightgreen.svg)](#testing)
+[![Tests: 490](https://img.shields.io/badge/tests-490%20passing-brightgreen.svg)](#testing)
 [![Version 1.7.4](https://img.shields.io/badge/version-1.7.4-orange.svg)](CHANGELOG.md)
 [![M8ven Score](https://m8ven.ai/badge/mcp/wadezigh96-habitscanner-tgnmg8?v=33fc27894c7df19784f651fb508e92ff)](https://m8ven.ai/mcp/wadezigh96-habitscanner-tgnmg8?s=readme)
 
@@ -27,8 +27,9 @@ kinds** (EVM across **9 chains**, plus Solana, NEAR, Sui, Zcash,
 Stellar, Injective, TON, Aptos and Tron) plus **pasted source**
 (Solidity, Rust incl. NEAR/Zcash flavors, Move, TON) — 16 scan kinds
 in total. Every
-finding carries a severity, a confidence, the evidence line, a plain
-explanation, and a concrete fix snippet. Results get a 0–100 score
+finding carries a severity, a confidence, a plain explanation, and
+a concrete fix snippet; source findings cite the evidence line,
+address-only findings cite the on-chain fact they rest on. Results get a 0–100 score
 with a grade — and when a scan cannot actually check anything (wallet
 pasted instead of a contract, upstream API down, shielded address),
 it says so and returns **no score** instead of a fake "safe" grade.
@@ -95,9 +96,11 @@ third-party contract, or when reviewing code you inherited.
   shell; diamond facets are probed individually (up to 10 verified
   facet sources, labelled per facet). An unverified implementation
   or facet returns an explicit inconclusive verdict, not silence.
-- **Evidence, not guesses.** Every finding shows its severity and
-  confidence, the evidence behind it (the exact source line when
-  source is scanned), and a plain explanation of why it matters.
+- **Evidence, not guesses.** Findings show severity and confidence
+  and the evidence behind them — the exact source line when source
+  is scanned, the on-chain fact for address-only checks. A
+  critical/high claim without a concrete evidence chain is
+  downgraded to medium/low-confidence and labelled unproven.
 - **A fix for every finding.** Each finding carries a concrete
   remediation snippet, ready to copy and adapt — placeholders such
   as `{ ... }` mark the parts you must fill in for your contract, so
@@ -328,10 +331,15 @@ notification `tools/call`, which does not run a scan.
 
 ## Scoring, briefly
 
-0–100, higher = fewer known risky patterns. Severity weights
+0–100, higher = fewer known risky patterns (a risk score, not a
+safety guarantee). Severity weights
 (critical 45 / high 30 / medium 14 / low 5 / info 0) are scaled by
 finding confidence, and repeat findings of the same class deduct at
-0.34× after the first; info findings never deduct. Grade caps: any
+0.34× after the first; info findings never deduct. Cockroach
+verdicts move the score too: a confirmed simulated attack makes
+that finding's penalty 1.5×, a blocked one 0.5×, inconclusive is
+neutral, and a confirmed chain/fallback/second-pass discovery with
+no finding of its own adds 8 points of penalty each (cap 24). Grade caps: any
 critical → at most D (≤54); any high, missing/unverified source, or
 partial coverage → at most C (≤74). Every result carries a separate
 `coverage` label (full / address-only / partial). Wrong-paste paths,
@@ -348,7 +356,7 @@ static/index.html       Mobile-first web UI (grouped tabs, deep links)
 assets/logo.svg         Logo
 docs/ARCHITECTURE.md    Request flow, upstreams, cache, rate limits
 docs/SCORING.md         Score, grade caps, coverage, no-score rules
-tests/                  478 unittest tests (mocked upstreams, no network)
+tests/                  490 unittest tests (mocked upstreams, no network)
 CHANGELOG.md            Release history
 .github/workflows/      CI test workflow (see Testing)
 ```
@@ -356,7 +364,7 @@ CHANGELOG.md            Release history
 ## Testing
 
 ```bash
-python3 -m unittest discover -s tests -v   # 478 tests, ~20 seconds
+python3 -m unittest discover -s tests -v   # 490 tests, ~20 seconds
 ```
 
 Tests mock every upstream — no network, no keys. A GitHub Actions
@@ -373,8 +381,11 @@ all upstreams are keyless. Optional tuning via environment:
 `HABIT_MAX_CONCURRENT_SCANS` (default 8).
 
 Abuse bounds on the public deployment: per-IP rate limit (client IP
-from `CF-Connecting-IP`, else `X-Forwarded-For` second-from-right —
-the first entry is spoofable), browser `Origin` must match the host,
+from `CF-Connecting-IP` only when `HABIT_TRUST_PROXY=1` is set,
+else the socket peer), a total 10s deadline for the request line +
+headers (slowloris drip cannot hold a thread), malformed/duplicate
+`Host` rejected and an optional `HABIT_ALLOWED_HOSTS` allowlist,
+browser `Origin` must be http(s) and match the host,
 `Content-Type: application/json` required, 1 MB request body,
 400k-char source cap, 8 MB upstream cap, https-only upstreams with
 same-host redirects, a hard 45s scan deadline (a scan that overruns
@@ -392,7 +403,11 @@ COOP). Details:
   compiler ASTs, and macros are read as written, not expanded.
   Inheritance/imports outside the scanned source are recognised only
   by common guard/capability names; inline assembly is not analysed;
-  conditional helper calls can hide or invent paths. Checks can
+  conditional helper calls can hide or invent paths. The cockroach
+  now cross-checks Solidity verdicts with an independent second
+  reader (own stripper/brace slicer, token-pattern guards) that can
+  veto an unproven "confirmed" and add narrow discoveries, but both
+  readers are still structural heuristics, not execution. Checks can
   false-positive and miss logic bugs. A clean score does not
   guarantee safety. Accuracy is regression-tested against a
   vulnerable-vs-safe corpus (`tests/test_corpus.py`); passing that

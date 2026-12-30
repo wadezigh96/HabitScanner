@@ -2,7 +2,7 @@
 
 HabitScanner scores are designed to be hard to game and honest about
 what was actually checked. This document describes the rules as
-implemented in `app.py` (v1.1.0 calibration, current in v1.7.4).
+implemented in `app.py` (v1.1.0 calibration, cockroach factors added after v1.7.4).
 
 ## The score
 
@@ -26,6 +26,21 @@ implemented in `app.py` (v1.1.0 calibration, current in v1.7.4).
   "owner renounced" are reported as facts, not penalties.
 - Score and finding counts are computed from **all** findings before
   any display truncation.
+- **Cockroach verdict factor:** when a source scan carries cockroach
+  simulation verdicts, each matched finding's deduction is scaled —
+  **confirmed ×1.5** (the simulated attack got through), **blocked
+  ×0.5** (a modelled defense stopped it), **inconclusive ×1.0**
+  (neutral; nothing was proven either way). The worst verdict wins
+  when several results map to one finding. A confirmed chain,
+  fallback, or second-pass discovery with no finding of its own adds
+  a flat **8-point** deduction each, capped at 24, so an
+  acquire-role → mint chain cannot hide behind the guarded mint
+  finding's blocked discount. Plain defense probes do not add this
+  (they duplicate a finding's own verdict). Grade caps below still
+  apply on top: a blocked critical still caps at D, because the
+  risky pattern is present even if this modelled attack was stopped.
+  Each finding is annotated `cockroach_verdict` and the result
+  carries `meta.scoring` with the factors used.
 
 ## Grade caps
 

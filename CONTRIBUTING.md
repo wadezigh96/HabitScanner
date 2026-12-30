@@ -23,7 +23,7 @@ project; contributions that keep it that way are the easiest to merge.
 git clone https://github.com/wadezigh96/HabitScanner.git
 cd HabitScanner
 python3 app.py                              # http://127.0.0.1:8788
-python3 -m unittest discover -s tests -v    # 478 tests, no network
+python3 -m unittest discover -s tests -v    # 490 tests, no network
 ```
 
 Python 3.11+. There is nothing to install.

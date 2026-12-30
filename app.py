@@ -41,6 +41,16 @@ DISCLAIMER = ("Pattern + structural scanner only — not an audit. It flags "
 VERSION = "1.7.4"
 SEV_WEIGHT = {"critical": 45, "high": 30, "medium": 14, "low": 5, "info": 0}
 CONF_FACTOR = {"high": 1.0, "medium": 0.75, "low": 0.45}
+# Cockroach verdicts move the score (docs/SCORING.md): a simulated
+# attack that got through (confirmed) makes the finding's penalty
+# heavier; one stopped by a modelled defense (blocked) lightens it;
+# inconclusive is neutral. Confirmed chain/fallback/second-pass
+# results with no finding of their own add a flat penalty each
+# (capped), so an acquire-role -> mint chain cannot hide behind the
+# guarded mint finding's blocked discount.
+COCKROACH_FACTOR = {"confirmed": 1.5, "blocked": 0.5, "inconclusive": 1.0}
+COCKROACH_UNMATCHED_CONFIRMED_PENALTY = 8.0
+COCKROACH_UNMATCHED_CONFIRMED_CAP = 24.0
 SCAN_DEADLINE_SECONDS = 45.0
 MAX_BODY_BYTES = 1_000_000        # HTTP request body cap
 MAX_SOURCE_CHARS = 400_000        # pasted-source cap (regex CPU bound)
@@ -104,16 +114,52 @@ def finding(fid, title, severity, confidence, evidence, why, fix, line=None):
             "why": why, "fix": fix}
 
 
-def score(findings):
+def _cockroach_verdicts(cockroach):
+    """Map cockroach results to findings: {(id, line): verdict} plus
+    {id: verdict} fallback, worst verdict wins per key (confirmed >
+    inconclusive > blocked), and the count of confirmed results with
+    no finding_id (chains / fallbacks / second-pass discoveries)."""
+    rank = {"blocked": 0, "inconclusive": 1, "confirmed": 2}
+    by_key, by_id, unmatched = {}, {}, 0
+    for r in (cockroach or {}).get("results") or []:
+        if not isinstance(r, dict):
+            continue
+        verdict = r.get("verdict")
+        if verdict not in COCKROACH_FACTOR:
+            continue
+        fid = r.get("finding_id")
+        if not fid:
+            # Only chain / fallback / second-pass discoveries count:
+            # plain defense probes duplicate a finding's own verdict.
+            if verdict == "confirmed" and (r.get("chain")
+                    or r.get("fallback_of")
+                    or r.get("second_pass_discovery")):
+                unmatched += 1
+            continue
+        for store, key in ((by_key, (fid, r.get("source_line"))),
+                           (by_id, fid)):
+            if rank[verdict] > rank.get(store.get(key), -1):
+                store[key] = verdict
+    return by_key, by_id, unmatched
+
+
+def score(findings, cockroach=None):
     # Info findings (often good news: immutable, fixed supply) never deduct.
     # Confidence scales the penalty; repeats of one class count less.
+    # Cockroach verdict factor scales each matched finding (see
+    # COCKROACH_FACTOR); grade caps in summarize still apply on top.
+    by_key, by_id, unmatched = _cockroach_verdicts(cockroach)
     seen, penalty = {}, 0.0
     for f in findings:
         n = seen.get(f["id"], 0)
         seen[f["id"]] = n + 1
+        verdict = by_key.get((f["id"], f.get("line"))) or by_id.get(f["id"])
         penalty += (SEV_WEIGHT.get(f["severity"], 0)
                     * CONF_FACTOR.get(f.get("confidence"), 0.75)
-                    * (1.0 if n == 0 else 0.34))
+                    * (1.0 if n == 0 else 0.34)
+                    * COCKROACH_FACTOR.get(verdict, 1.0))
+    penalty += min(COCKROACH_UNMATCHED_CONFIRMED_CAP,
+                   unmatched * COCKROACH_UNMATCHED_CONFIRMED_PENALTY)
     return max(0, round(100 - penalty))
 
 
@@ -184,7 +230,18 @@ def summarize(kind, findings, meta=None):
     if any(f["id"] in UNSCORED_IDS for f in findings):
         return {"kind": kind, "score": None, "grade": "—", "counts": counts,
                 "findings": shown, "meta": meta, "disclaimer": DISCLAIMER}
-    s = score(findings)
+    _by_key, _by_id, _unmatched = _cockroach_verdicts(meta.get("cockroach"))
+    for f in findings:
+        _v = _by_key.get((f["id"], f.get("line"))) or _by_id.get(f["id"])
+        if _v:
+            f["cockroach_verdict"] = _v
+    meta["scoring"] = {
+        "cockroach_factor": dict(COCKROACH_FACTOR),
+        "cockroach_unmatched_confirmed": _unmatched,
+        "note": "confirmed verdict = 1.5x finding penalty, blocked = "
+                "0.5x, inconclusive = 1.0x; confirmed chains without "
+                "a finding add 8 each (cap 24). Grade caps still apply."}
+    s = score(findings, meta.get("cockroach"))
     ids = {f["id"] for f in findings}
     # Grade caps: a single critical can never look like a C-or-better
     # contract; high / missing source / partial coverage cap at C.
@@ -6953,10 +7010,95 @@ def _rate_limited(ip):
         return limited
 
 
+class _HeaderDeadlineReader:
+    """Wrap rfile during request-line/header parsing so the WHOLE
+    header phase has a total deadline, not a per-recv timeout: a
+    slowloris client dripping one byte just under the socket timeout
+    previously held a handler thread for up to `timeout` per byte.
+    After parse_request succeeds the wrapper disarms (body reads have
+    their own total deadline in Handler._read_body)."""
+
+    def __init__(self, raw, conn, deadline_seconds):
+        self._raw = raw
+        self._conn = conn
+        self._end = time.monotonic() + deadline_seconds
+        self.armed = True
+
+    def _arm(self):
+        if not self.armed:
+            return
+        left = self._end - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("request header deadline")
+        try:
+            self._conn.settimeout(left)
+        except OSError:
+            pass
+
+    def readline(self, size=-1):
+        self._arm()
+        return self._raw.readline(size)
+
+    def read(self, size=-1):
+        self._arm()
+        return self._raw.read(size)
+
+    def read1(self, size=-1):
+        self._arm()
+        return self._raw.read1(size) if hasattr(self._raw, "read1") \
+            else self._raw.read(size)
+
+    def __getattr__(self, name):
+        return getattr(self._raw, name)
+
+
+def _allowed_hosts():
+    """Optional Host allowlist (HABIT_ALLOWED_HOSTS, comma-separated,
+    port-insensitive). Unset = accept any well-formed Host, which is
+    what the public demo + MCP endpoint need (Render hostname is not
+    known at build time); set it to pin a deployment to its domain."""
+    raw = os.environ.get("HABIT_ALLOWED_HOSTS", "")
+    return {h.strip().lower().split(":")[0] for h in raw.split(",")
+            if h.strip()}
+
+
+
 class Handler(BaseHTTPRequestHandler):
-    timeout = 30  # slow-loris bound per connection
+    timeout = 30  # per-recv bound; header phase has a total deadline
+    header_deadline_seconds = 10.0  # total request-line+headers budget
     server_version = "HabitScanner"
     sys_version = ""
+
+    def setup(self):
+        super().setup()
+        self._header_reader = _HeaderDeadlineReader(
+            self.rfile, self.connection,
+            float(os.environ.get("HABIT_HEADER_DEADLINE_SECONDS")
+                  or self.header_deadline_seconds))
+        self.rfile = self._header_reader
+
+    def parse_request(self):
+        ok = super().parse_request()
+        # Headers are in (or the request was rejected): disarm so the
+        # body deadline in _read_body governs from here.
+        self._header_reader.armed = False
+        return ok
+
+    def _host_error(self):
+        """Reject malformed/duplicate Host and, when the operator set
+        HABIT_ALLOWED_HOSTS, any Host outside the allowlist. Returns
+        an error string or None. Applies to GET and POST alike."""
+        hosts = self.headers.get_all("Host") or []
+        if len(hosts) > 1:
+            return "Duplicate Host header."
+        host = (hosts[0] if hosts else "").strip()
+        if host and (any(c in host for c in " \t\r\n/@\\")
+                     or len(host) > 255):
+            return "Malformed Host header."
+        allowed = _allowed_hosts()
+        if allowed and host.lower().split(":")[0] not in allowed:
+            return "Host not allowed."
+        return None
 
     def log_message(self, *a):
         pass
@@ -7070,6 +7212,9 @@ class Handler(BaseHTTPRequestHandler):
         self.do_GET()
 
     def do_GET(self):
+        _host_err = self._host_error()
+        if _host_err:
+            return self._send(421, json.dumps({"error": _host_err}))
         if self._path in ("/", "/index.html"):
             with open(os.path.join(ROOT, "static", "index.html"), "rb") as fh:
                 self._send(200, fh.read(), "text/html; charset=utf-8")
@@ -7148,6 +7293,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         _post_t0 = time.monotonic()
+        _host_err = self._host_error()
+        if _host_err:
+            return self._send(421, json.dumps({"error": _host_err}))
         _frame = self._framing_error()
         if _frame:
             return self._send(400, json.dumps({"error": _frame}))
@@ -7164,8 +7312,11 @@ class Handler(BaseHTTPRequestHandler):
         # burn a visitor's rate-limit/upstream quota).
         origin = self.headers.get("Origin")
         if origin:
-            ohost = urllib.parse.urlparse(origin).netloc
-            if ohost != self.headers.get("Host", ""):
+            _parsed = urllib.parse.urlparse(origin)
+            ohost = _parsed.netloc
+            if _parsed.scheme not in ("http", "https") or not ohost \
+                    or _parsed.username or _parsed.password \
+                    or ohost != self.headers.get("Host", ""):
                 return self._reject(403, json.dumps(
                     {"error": "Origin not allowed."}), length)
         ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip()

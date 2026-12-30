@@ -580,15 +580,41 @@ def handle_mcp(message):
     notifications (no response, per JSON-RPC / MCP)."""
     if not isinstance(message, dict):
         return _error(None, -32600, "Invalid Request: expected a JSON object.")
+    # Strict JSON-RPC 2.0 envelope: version tag, string method, and
+    # an id that is a string or integer (never bool/float/null/object
+    # -- those break client correlation and smuggle ambiguous
+    # request/notification shapes). Batch arrays are rejected above
+    # (not a dict): MCP Streamable HTTP does not use batches here.
+    if message.get("jsonrpc") != "2.0":
+        return _error(None, -32600,
+                      'Invalid Request: jsonrpc must be "2.0".')
     method = message.get("method")
+    if not isinstance(method, str) or not method:
+        return _error(None, -32600,
+                      "Invalid Request: method must be a string.")
     req_id = message.get("id")
     if "id" not in message:
         # Notification (JSON-RPC: no id): never execute it and never
         # reply — including tools/call, which must not run a scan.
         return None
-    params = message.get("params") or {}
+    if isinstance(req_id, bool) or not isinstance(req_id, (str, int)) \
+            or (isinstance(req_id, str) and len(req_id) > 128):
+        return _error(None, -32600,
+                      "Invalid Request: id must be a string or integer.")
+    params = message.get("params")
+    if params is None:
+        params = {}
     if not isinstance(params, dict):
         return _error(req_id, -32602, "Invalid params: expected an object.")
+    if method == "tools/call":
+        if not isinstance(params.get("name"), str) \
+                or not params.get("name"):
+            return _error(req_id, -32602,
+                          "Invalid params: tools/call needs a tool name.")
+        _args = params.get("arguments")
+        if _args is not None and not isinstance(_args, dict):
+            return _error(req_id, -32602,
+                          "Invalid params: arguments must be an object.")
 
     if method == "initialize":
         requested = params.get("protocolVersion")
