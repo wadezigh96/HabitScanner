@@ -7827,6 +7827,7 @@ class Handler(BaseHTTPRequestHandler):
                 "ok": True, "version": VERSION, "chains": list(CHAINS),
                 "kinds": sorted(_ADDRESS_KINDS | _SOURCE_KINDS),
                 "mcp": "/mcp",
+                "solc_ast": _solc_ast.compiler_status(),
                 "queues": {
                     "scan_slots_free": getattr(_SCAN_SLOTS, "_value", None),
                     "scan_workers_free": getattr(_SCAN_WORKERS, "_value", None),
@@ -8082,6 +8083,13 @@ class HabitHTTPServer(ThreadingHTTPServer):
 
 
 if __name__ == "__main__":
+    # Hosted demo: provision pinned solc in the background (Render
+    # only / explicit opt-in; no-op locally) so the AST layer is up
+    # before the first Solidity scan. Failure stays honest fallback.
+    try:
+        _solc_ast.warm_compiler_async()
+    except Exception:
+        pass
     port = _env_int("PORT", 8788, 1, 65535)
     server = HabitHTTPServer(("0.0.0.0", port), Handler)
     print(f"HabitScanner on http://0.0.0.0:{port}")

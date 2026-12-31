@@ -1,0 +1,22 @@
+# Render Blueprint for the hosted demo (habitscanner.onrender.com).
+# The live service was created in the dashboard (start command
+# `python3 app.py`, auto-deploy on push to main) and keeps working
+# without this file: solc_ast.py provisions the pinned solc at
+# runtime when Render's RENDER=true platform variable is present.
+# This blueprint makes the same setup reproducible from the repo
+# and fetches solc at build time instead of first boot.
+services:
+  - type: web
+    name: habitscanner
+    runtime: python
+    plan: free
+    buildCommand: >-
+      python3 solc_ast.py --fetch .solc/solc ||
+      echo "WARNING: build-time solc fetch failed; runtime provisioning will retry, AST layer falls back honestly until then"
+    startCommand: python3 app.py
+    healthCheckPath: /api/health
+    envVars:
+      - key: HABITSCANNER_SOLC
+        value: /opt/render/project/src/.solc/solc
+      - key: HABITSCANNER_FETCH_SOLC
+        value: "1"

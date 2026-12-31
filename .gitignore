@@ -28,3 +28,6 @@ examples/soroban-vault-demo/test_snapshots/
 
 examples/tron-vault-demo/out/
 examples/tron-vault-demo/cache/
+
+# Pinned solc fetched at build/runtime (render.yaml / solc_ast.py)
+.solc/

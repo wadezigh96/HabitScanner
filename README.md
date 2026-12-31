@@ -404,7 +404,7 @@ CHANGELOG.md            Release history
 ## Testing
 
 ```bash
-python3 -m unittest discover -s tests -v   # 704 tests
+python3 -m unittest discover -s tests -v   # 737 tests
 ```
 
 Tests mock every upstream — no network, no keys. A GitHub Actions
@@ -415,10 +415,24 @@ suite on every push.
 
 The public instance runs on Render as a plain Python web service:
 start command `python3 app.py`, port from the `PORT` environment
-variable, auto-deploy on push to `main`. No build step, no secrets —
-all upstreams are keyless. Optional tuning via environment:
+variable, auto-deploy on push to `main`. No secrets — all upstreams
+are keyless. Optional tuning via environment:
 `HABIT_RATE_PER_MIN` (default 30 scans/min per client IP) and
 `HABIT_MAX_CONCURRENT_SCANS` (default 8).
+
+The solc AST layer runs on the hosted demo too. `render.yaml`
+(Blueprint) fetches the pinned solc 0.8.39 at build time into
+`.solc/solc` (SHA-256 verified, `HABITSCANNER_SOLC` wired to it);
+the existing dashboard-created service needs no settings change —
+when Render's `RENDER=true` platform variable is present,
+`solc_ast.py` downloads the same pinned, checksum-verified binary
+once at startup into `.solc/solc` (temp-cache fallback,
+background warm-up, 5-minute
+retry backoff on failure). Local/CI runs never download implicitly
+(opt in with `HABITSCANNER_FETCH_SOLC=1`, opt out with
+`HABITSCANNER_NO_SOLC=1`). If provisioning ever fails, scans keep
+working on the regex + structural layers and `meta.solc_ast` /
+`/api/health` report the honest unavailable status.
 
 Abuse bounds on the public deployment: per-IP rate limit (client IP
 from `CF-Connecting-IP` only when `HABIT_TRUST_PROXY=1` is set,

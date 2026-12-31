@@ -1,6 +1,27 @@
 # Changelog
 
 ## Unreleased
+- Hosted-demo solc AST provisioning (737 tests): pinned solc
+  0.8.39 (latest 0.8.x; 0.9.x would reject `^0.8.x` pragmas),
+  SHA-256-verified download from binaries.soliditylang.org.
+  `render.yaml` Blueprint fetches it at build time into
+  `.solc/solc` + `HABITSCANNER_SOLC` env; the existing
+  dashboard-created Render service provisions it at runtime with
+  no settings change (gated on Render's `RENDER=true`, background
+  warm-up at server start, `.solc/` + temp-cache fallback,
+  tampered cache never
+  executed, 5-min failure backoff). Local/CI never downloads
+  implicitly (`HABITSCANNER_FETCH_SOLC=1` opts in,
+  `HABITSCANNER_NO_SOLC=1` opts out). Provisioning failure =
+  honest `meta.solc_ast` unavailable status, demo unbroken;
+  `/api/health` now reports `solc_ast` availability. Verified in
+  a simulated hosted env (clean HOME/PATH, `RENDER=true`): real
+  download, health provisioning -> ok, scan meta `ok (solc)` with
+  `ast-fake-guard`; blocked-network sim: health ok, regex layers
+  answer, status honest. Bench Hermes+DeepSeek Flash reviewed
+  the design (project-dir cache + bundled-hash verify adopted;
+  build-verify/exact-filename already in place), measured spend
+  $0.005400946, box hibernated verified.
 - Phase-5 EVM logic/accounting recall (725 tests): fresh
   DeFiHackLabs holdout at 6a53462, 24 attempted / 17 scanned,
   EXACT 2 / PARTIAL 6 / MISS 9 as-is (yETH Vyper 82/B and

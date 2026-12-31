@@ -2,34 +2,109 @@
 """Optional solc/solar AST + taint layer (phase 5).
 
 When a Solidity compiler binary is available (env HABITSCANNER_SOLC,
-`solc`/`solar` on PATH, ~/.svm/*/solc-*, ~/.foundry/bin/solar), the
-source is compiled to a compiler AST and analysed with resolved
-identifiers: renaming `owner` to `x1` does not evade guard analysis,
-because state variables are tracked by declaration id, not name.
-Taint flows from function parameters through assignments to sinks
-(low-level call target/data, transferFrom source, address state
-writes, selfdestruct beneficiary).
+`solc`/`solar` on PATH, ~/.svm/*/solc-*, ~/.foundry/bin/solar, or a
+bundled `.solc/solc` fetched at build time), the source is compiled
+to a compiler AST and analysed with resolved identifiers: renaming
+`owner` to `x1` does not evade guard analysis, because state
+variables are tracked by declaration id, not name. Taint flows from
+function parameters through assignments to sinks (low-level call
+target/data, transferFrom source, address state writes,
+selfdestruct beneficiary).
 
-Zero-dependency fallback: no compiler, compile error, timeout, or
-HABITSCANNER_NO_SOLC=1 -> no findings, status recorded in meta, the
-regex + structural layers run unchanged. The hosted demo therefore
-never breaks; AST findings are evidence tier L1 (structural).
+Hosted demo (Render): the existing service has no build step in the
+repo, so provisioning is belt-and-braces. `render.yaml` fetches the
+pinned solc at build time into `.solc/solc` for blueprint deploys,
+and at runtime -- only when Render's own `RENDER=true` platform
+variable is present, or `HABITSCANNER_FETCH_SOLC=1` is set -- the
+same pinned, SHA-256-verified binary is downloaded once into
+`.solc/solc` (temp-dir cache fallback; warmed in a background
+thread at server start).
+Local/CI runs never download anything implicitly.
+
+Zero-dependency fallback: no compiler, download failure, checksum
+mismatch, compile error, timeout, or HABITSCANNER_NO_SOLC=1 -> no
+findings, honest status recorded in meta, the regex + structural
+layers run unchanged. The hosted demo therefore never breaks; AST
+findings are evidence tier L1 (structural).
+
+Build-time fetch (also used by render.yaml):
+    python3 solc_ast.py --fetch .solc/solc
 """
 import glob
+import hashlib
 import json
 import os
+import platform
 import shutil
 import subprocess
+import sys
+import tempfile
+import time
+import threading
+import urllib.request
 
 MAX_AST_SOURCE = 400_000
 TIMEOUT = 20
 
+# Pinned compiler for hosted provisioning. Latest 0.8.x on purpose:
+# 0.9.0 would reject the ubiquitous `pragma solidity ^0.8.x`.
+# Filename + SHA-256 from binaries.soliditylang.org/linux-amd64/list.json.
+PINNED_SOLC_VERSION = "0.8.39"
+PINNED_SOLC_FILE = "solc-linux-amd64-v0.8.39+commit.ce47f2c8"
+PINNED_SOLC_URL = ("https://binaries.soliditylang.org/linux-amd64/"
+                   + PINNED_SOLC_FILE)
+PINNED_SOLC_SHA256 = ("b8b0642d46838575d3177628b685564b52f51f2aee546cb4"
+                      "dce781951d23c666")
+FETCH_TIMEOUT = 30
+FETCH_MAX_BYTES = 32 * 1024 * 1024
+FETCH_RETRY_AFTER = 300  # s; a dead network must not tax every scan
 
-def find_compiler():
+_fetch_lock = threading.Lock()
+_provisioning = False
+_last_fetch_error = None
+_last_fetch_failed_at = 0.0
+
+
+def _is_exec(path):
+    return bool(path) and os.path.isfile(path) and os.access(path, os.X_OK)
+
+
+def _sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _cache_path():
+    base = os.environ.get("HABITSCANNER_SOLC_CACHE_DIR") or os.path.join(
+        tempfile.gettempdir(), f"habitscanner-solc-{PINNED_SOLC_VERSION}")
+    return os.path.join(base, "solc")
+
+
+def _fetch_dests():
+    """Where a runtime download may land, best first: explicit cache
+    dir, else the project `.solc/solc` (exec-allowed, same place the
+    build fetch puts it; may survive a spin-down), else temp cache
+    (always writable, but /tmp can be noexec on some hosts)."""
+    if os.environ.get("HABITSCANNER_SOLC_CACHE_DIR"):
+        return [_cache_path()]
+    return [_bundled_paths()[0], _cache_path()]
+
+
+def _bundled_paths():
+    here = os.path.dirname(os.path.abspath(__file__))
+    return [os.path.join(here, ".solc", "solc"),
+            os.path.join(here, "vendor", "solc")]
+
+
+def _local_compiler():
+    """Compiler already on disk; never downloads."""
     if os.environ.get("HABITSCANNER_NO_SOLC"):
         return None
     env = os.environ.get("HABITSCANNER_SOLC")
-    if env and os.path.isfile(env) and os.access(env, os.X_OK):
+    if _is_exec(env):
         return env
     for name in ("solc", "solar"):
         p = shutil.which(name)
@@ -38,16 +113,178 @@ def find_compiler():
     for pat in (os.path.expanduser("~/.svm/*/solc-*"),
                 os.path.expanduser("~/.foundry/bin/solar")):
         for p in sorted(glob.glob(pat)):
-            if os.path.isfile(p) and os.access(p, os.X_OK):
+            if _is_exec(p):
                 return p
+    bundled, vendor = _bundled_paths()
+    # Only trust our own provisioned locations (.solc/, cache) when
+    # they still match the pin; a tampered/truncated file is ignored
+    # (and re-fetched when fetching is allowed), never executed.
+    for p in (bundled, _cache_path()):
+        if _is_exec(p):
+            try:
+                if _sha256_file(p) == PINNED_SOLC_SHA256:
+                    return p
+            except OSError:
+                pass
+    if _is_exec(vendor):  # operator-supplied, like PATH/env
+        return vendor
     return None
+
+
+def _fetch_allowed():
+    if os.environ.get("HABITSCANNER_NO_SOLC"):
+        return False
+    flag = os.environ.get("HABITSCANNER_FETCH_SOLC", "").strip().lower()
+    if flag in ("1", "true", "yes"):
+        return True
+    if flag in ("0", "false", "no"):
+        return False
+    # Render sets RENDER=true on every service (build + runtime), so
+    # the existing dashboard-created service provisions solc with no
+    # dashboard change; everywhere else stays download-free.
+    return os.environ.get("RENDER", "").strip().lower() == "true"
+
+
+def _platform_supported():
+    return (sys.platform.startswith("linux")
+            and platform.machine().lower() in ("x86_64", "amd64"))
+
+
+def fetch_pinned_solc(dest=None):
+    """Download the pinned solc to dest (default: temp cache).
+
+    SHA-256 verified before an atomic rename into place; returns the
+    path, or None with the reason kept for honest status reporting.
+    An existing dest that already matches the pin is reused.
+    """
+    global _last_fetch_error, _last_fetch_failed_at
+    if dest is None:
+        for candidate in _fetch_dests():
+            got = fetch_pinned_solc(candidate)
+            if got:
+                return got
+            # Only a local write problem (read-only project dir,
+            # noexec mount) is worth trying the next dest for; a
+            # network/checksum failure would just repeat.
+            if not (_last_fetch_error or "").split(":")[0] in (
+                    "PermissionError", "OSError", "NotADirectoryError",
+                    "IsADirectoryError", "FileNotFoundError"):
+                break
+        return None
+    if _is_exec(dest):
+        try:
+            if _sha256_file(dest) == PINNED_SOLC_SHA256:
+                return dest
+        except OSError:
+            pass
+    if not _platform_supported():
+        _last_fetch_error = (f"unsupported platform "
+                             f"{sys.platform}/{platform.machine()}")
+        return None
+    tmp = None
+    try:
+        os.makedirs(os.path.dirname(os.path.abspath(dest)), exist_ok=True)
+        fd, tmp = tempfile.mkstemp(
+            dir=os.path.dirname(os.path.abspath(dest)),
+            prefix=".solc-download-")
+        h, total = hashlib.sha256(), 0
+        req = urllib.request.Request(
+            PINNED_SOLC_URL,
+            headers={"User-Agent": "HabitScanner solc provisioning"})
+        with urllib.request.urlopen(req, timeout=FETCH_TIMEOUT) as resp, \
+                os.fdopen(fd, "wb") as fh:
+            while True:
+                chunk = resp.read(1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > FETCH_MAX_BYTES:
+                    raise ValueError("download exceeds size cap")
+                h.update(chunk)
+                fh.write(chunk)
+        if h.hexdigest() != PINNED_SOLC_SHA256:
+            raise ValueError("SHA-256 mismatch for pinned solc")
+        os.chmod(tmp, 0o755)
+        os.replace(tmp, dest)
+        tmp = None
+        _last_fetch_error = None
+        return dest
+    except Exception as e:  # network, HTTP, checksum, disk: all fallback
+        _last_fetch_error = f"{type(e).__name__}: {e}"[:160]
+        _last_fetch_failed_at = time.monotonic()
+        return None
+    finally:
+        if tmp and os.path.exists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+def find_compiler():
+    """Local compiler if present; on Render (or explicit opt-in)
+    fetch the pinned solc once, under a lock, then reuse the cache."""
+    global _provisioning
+    local = _local_compiler()
+    if local or not _fetch_allowed():
+        return local
+    if (time.monotonic() - _last_fetch_failed_at) < FETCH_RETRY_AFTER \
+            and _last_fetch_error:
+        return None  # recent failure: honest fallback, retry later
+    with _fetch_lock:
+        local = _local_compiler()  # another thread may have fetched
+        if local:
+            return local
+        _provisioning = True
+        try:
+            return fetch_pinned_solc()
+        finally:
+            _provisioning = False
+
+
+def warm_compiler_async():
+    """Start provisioning in a daemon thread (server startup), so
+    the first Solidity scan does not pay the download. Returns the
+    thread, or None when no fetch is needed/allowed."""
+    if _local_compiler() or not _fetch_allowed():
+        return None
+    t = threading.Thread(target=find_compiler, name="solc-provision",
+                         daemon=True)
+    t.start()
+    return t
+
+
+def compiler_status():
+    """Non-blocking status for /api/health; never downloads."""
+    if os.environ.get("HABITSCANNER_NO_SOLC"):
+        return {"available": False, "status": "unavailable (disabled via "
+                "HABITSCANNER_NO_SOLC)", "pinned_solc": PINNED_SOLC_VERSION}
+    local = _local_compiler()
+    if local:
+        return {"available": True,
+                "status": f"ok ({os.path.basename(local)})",
+                "pinned_solc": PINNED_SOLC_VERSION}
+    if _provisioning:
+        status = f"provisioning pinned solc {PINNED_SOLC_VERSION}"
+    elif _last_fetch_error:
+        status = f"unavailable (solc fetch failed: {_last_fetch_error})"
+    elif _fetch_allowed():
+        status = f"provisioning pending (pinned solc {PINNED_SOLC_VERSION})"
+    else:
+        status = "unavailable (no solc/solar binary)"
+    return {"available": False, "status": status,
+            "pinned_solc": PINNED_SOLC_VERSION}
+
+
+def _unavailable_status():
+    return compiler_status()["status"]
 
 
 def compile_ast(src, compiler=None):
     """Returns (ast, status). ast None when unavailable/failed."""
     compiler = compiler or find_compiler()
     if not compiler:
-        return None, "unavailable (no solc/solar binary)"
+        return None, _unavailable_status()
     if len(src) > MAX_AST_SOURCE:
         return None, f"skipped (source > {MAX_AST_SOURCE} chars)"
     inp = {"language": "Solidity",
@@ -393,3 +630,16 @@ def analyze(src, compiler=None):
     meta["functions_analyzed"] = n_funcs
     meta["findings"] = len(findings)
     return findings, meta
+
+
+if __name__ == "__main__":
+    if len(sys.argv) >= 2 and sys.argv[1] == "--fetch":
+        _dest = sys.argv[2] if len(sys.argv) > 2 else None
+        _path = fetch_pinned_solc(_dest)
+        if _path:
+            print(f"solc {PINNED_SOLC_VERSION} ready: {_path}")
+            raise SystemExit(0)
+        print(f"solc fetch failed: {_last_fetch_error}", file=sys.stderr)
+        raise SystemExit(1)
+    print(__doc__)
+    raise SystemExit(2)
