@@ -267,7 +267,12 @@ present-day flaws (Q-Score capped at 49). It never claims safety
 against a future CRQC, and source cannot show the deployed
 authority metadata. Same scan via MCP tool `quantum_scan`;
 seeded pairs in `benchmark/quantum_benchmark.py` and
-`benchmark/evm_zcash_benchmark.py` (not holdout).
+`benchmark/evm_zcash_benchmark.py` (not holdout). Measured against
+real exploited source per chain (Wormhole, Cashio, Cetus, CometDEX,
+NEAR Intents, Butter, Orchard, EVAA), the scanner as-is named the
+root cause in 0 of 7 verified incidents — see
+[`docs/HOLDOUT-CHAINS.md`](docs/HOLDOUT-CHAINS.md) before trusting a
+score on non-EVM source.
 
 Human output shows score/grade, coverage, findings by severity with a
 fix for each, and the not-an-audit disclaimer; `--json` prints the
