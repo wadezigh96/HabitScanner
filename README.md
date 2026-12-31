@@ -272,7 +272,14 @@ real exploited source per chain (Wormhole, Cashio, Cetus, CometDEX,
 NEAR Intents, Butter, Orchard, EVAA), the scanner as-is named the
 root cause in 0 of 7 verified incidents — see
 [`docs/HOLDOUT-CHAINS.md`](docs/HOLDOUT-CHAINS.md) before trusting a
-score on non-EVM source.
+score on non-EVM source. On a fresh EVM logic/accounting holdout
+(17 scanned DeFiHackLabs incidents, none in prior sets) it named
+the root cause in 2 of 17 as-is; phase-5 detectors tuned on those
+misses name 9 of 17 on the same set (post-tuning, not recall) —
+see [`docs/HOLDOUT5-LOGIC.md`](docs/HOLDOUT5-LOGIC.md). A source
+scan that analyzes zero functions (e.g. Vyper pasted as Solidity)
+caps at C, and library/math-only source caps at B: absence of
+patterns is never a clean A.
 
 Human output shows score/grade, coverage, findings by severity with a
 fix for each, and the not-an-audit disclaimer; `--json` prints the

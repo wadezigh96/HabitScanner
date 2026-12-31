@@ -232,6 +232,90 @@ contract D { mapping(address => uint256) public nonces;
     require(holder == ecrecover(hash, v, r, s));
     allowance[holder][spender] = value;
   } }"""),
+    # --- phase 5: logic/accounting holdout (point 5) ---
+    ("accounting", "solvency-after-payout", True, HEAD + """
+interface T { function transfer(address, uint256) external
+  returns (bool); }
+interface Tr { function isSolvent(address, address, bool) external
+  view returns (bool, uint256); }
+contract M { T public lp; Tr public treasure;
+  mapping(address => uint256) public amount;
+  function emergencyWithdraw(uint256 pid) public {
+    lp.transfer(msg.sender, amount[msg.sender]);
+    amount[msg.sender] = 0;
+    (bool ok,) = treasure.isSolvent(msg.sender, address(lp), true);
+    require(ok);
+  } }"""),
+    ("accounting", "solvency-before-payout", False, HEAD + """
+interface T { function transfer(address, uint256) external
+  returns (bool); }
+interface Tr { function isSolvent(address, address, bool) external
+  view returns (bool, uint256); }
+contract M { T public lp; Tr public treasure;
+  mapping(address => uint256) public amount;
+  function emergencyWithdraw(uint256 pid) public {
+    (bool ok,) = treasure.isSolvent(msg.sender, address(lp), true);
+    require(ok);
+    uint256 amt = amount[msg.sender];
+    amount[msg.sender] = 0;
+    lp.transfer(msg.sender, amt);
+  } }"""),
+    ("accounting", "claim-epoch-repeat", True, HEAD + """
+interface T { function transfer(address, uint256) external
+  returns (bool); }
+contract R { T public token;
+  mapping(uint256 => uint256) public rewardPerEpoch;
+  function claimMultiple(uint256[] calldata epoches, address to)
+      external {
+    uint256 total;
+    for (uint i = 0; i < epoches.length; i++)
+      total += rewardPerEpoch[epoches[i]];
+    token.transfer(to, total);
+  } }"""),
+    ("accounting", "claim-epoch-marked", False, HEAD + """
+interface T { function transfer(address, uint256) external
+  returns (bool); }
+contract R { T public token;
+  mapping(uint256 => uint256) public rewardPerEpoch;
+  mapping(uint256 => mapping(address => bool)) public claimed;
+  function claimMultiple(uint256[] calldata epoches, address to)
+      external {
+    uint256 total;
+    for (uint i = 0; i < epoches.length; i++) {
+      require(!claimed[epoches[i]][msg.sender]);
+      claimed[epoches[i]][msg.sender] = true;
+      total += rewardPerEpoch[epoches[i]];
+    }
+    token.transfer(to, total);
+  } }"""),
+    ("logic", "unvalidated-otoken-liquidate", True, HEAD + """
+interface O { function underlying() external view returns (address);
+  function borrowBalanceCurrent(address) external returns (uint256);
+  function liquidateBorrow(address, uint256, address) external
+    returns (uint256); }
+contract L {
+  function liquidateWithSingleRepay(address borrower,
+      address oTokenCollateral, address oTokenRepay,
+      uint256 repayAmount) external {
+    uint256 borrowed = O(oTokenRepay).borrowBalanceCurrent(borrower);
+    O(oTokenRepay).liquidateBorrow(borrower, borrowed,
+                                   oTokenCollateral);
+  } }"""),
+    ("accounting", "internal-live-reserve-mismatch", True, HEAD + """
+interface T { function balanceOf(address) external view
+    returns (uint256);
+  function transfer(address, uint256) external returns (bool); }
+contract E { T public quoteToken;
+  struct Internal { uint256 quoteTokenReserveQty; uint256 kLast; }
+  Internal public internalBalances;
+  uint256 public totalSupplyOfLiquidityTokens;
+  function removeLiquidity(uint256 liquidity) external {
+    uint256 reserveQty = quoteToken.balanceOf(address(this));
+    uint256 toReturn = liquidity * reserveQty
+      / totalSupplyOfLiquidityTokens;
+    internalBalances.quoteTokenReserveQty -= toReturn;
+    quoteToken.transfer(msg.sender, toReturn);
+  } }"""),
     # --- phase 2: safe controls (precision) ---
     ("noise", "weth-like-old-solidity",
      False, "pragma solidity 0.4.19;\n" + """

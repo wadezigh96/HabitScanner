@@ -49,6 +49,14 @@ A single serious finding cannot hide behind an otherwise clean scan:
 - Any **critical** finding caps the score at **D (≤ 54)**.
 - Any **high** finding, **missing/unverified source**, or **partial
   coverage** caps the score at **C (≤ 74)**.
+- A source scan whose structural pass analyzed **0 functions**
+  (wrong language, e.g. Vyper pasted as Solidity) caps at **C
+  (≤ 74)** with partial coverage; Vyper source also emits an
+  explicit `coverage-unverified` finding.
+- **Library/math/circuit-only** source (≥3 functions analyzed, no
+  value-moving or sensitive entrypoint) caps at **B (≤ 89)** with
+  `meta.coverage_floor` set — zero findings in a math library is
+  not a clean A (Cetus/Orchard holdout class).
 
 So one critical is never a "C", and an address-only scan with no
 verified source can never grade above C, however clean it looks.

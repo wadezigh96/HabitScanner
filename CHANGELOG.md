@@ -1,6 +1,29 @@
 # Changelog
 
 ## Unreleased
+- Phase-5 EVM logic/accounting recall (725 tests): fresh
+  DeFiHackLabs holdout at 6a53462, 24 attempted / 17 scanned,
+  EXACT 2 / PARTIAL 6 / MISS 9 as-is (yETH Vyper 82/B and
+  Hedgey 78/B false-reassurance misses); post-tuning re-run of
+  the same set (not a holdout) EXACT 9 / PARTIAL 4 / MISS 4.
+  New deep detectors: solvency-check-after-payout /
+  emergency-withdraw-no-solvency (Platypus),
+  liquidity-index-inflation (Hopelend/MahaLend, medium),
+  pseudo-pool-share-inflation (Wise, medium),
+  claim-epoch-not-marked (Level), unvalidated-market-token
+  (Onyx fake oToken), same-token-swap-alias (CometDEX lever,
+  medium), rebalance-no-slippage (Jimbo shift, medium;
+  amount-min alone is not a price bound),
+  fee-multiplier-unbounded (Velocore lever, medium),
+  internal-live-balance-mismatch (ElasticSwap). Coverage score
+  floor (holdout-chains lever): 0 functions analyzed caps at C
+  with partial coverage (Vyper-as-Solidity emits
+  coverage-unverified, yETH 82/B→68/C); library/math/circuit-only
+  source caps at B (89), never 100/A. Safe controls unchanged
+  (WETH 70/C, LINK 80/B, DAI 80/B, no crit/high); benchmark seed
+  TP21/FN0/FP0/TN15. Bench Hermes+DeepSeek agreed all 17,
+  measured spend $0.00608089, box hibernated verified.
+  Detail: `docs/HOLDOUT5-LOGIC.md`.
 - Phase-16 Sui cockroach L3 (709 tests): `examples/sui-vault-demo`
   shared Vault + AdminCap, vulnerable `mint_vuln` vs guarded
   `mint_guarded` (AdminCap + sender check), 4 Move unit tests

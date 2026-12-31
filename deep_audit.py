@@ -2385,6 +2385,307 @@ def _phase3_issues(c, f, body_all):
                     "or guard the whole market entry."))
     return issues
 
+
+def _phase5_issues(c, f, body_all):
+    """Phase-5 detectors (fresh logic/accounting holdout
+    2026-12-31, point 5): solvency check after payout /
+    emergencyWithdraw without solvency, Aave-fork liquidity-index
+    inflation + rayDiv rounding, pseudo-pool share conversion,
+    epoch claim without claimed-marking, unvalidated caller-chosen
+    market/oToken in liquidation, same-token swap aliasing,
+    rebalance/shift without slippage bound, unbounded fee
+    multiplier in unchecked math, internal-vs-live reserve
+    mismatch on liquidity removal.
+    Returns [(id,title,sev,conf,why,fix)]."""
+    issues = []
+    if f.view or not f.public:
+        return issues
+    body = f.body or ""
+    typed = _typed_params(f)
+    params = [n for _t, n in typed]
+    addr_params = [n for t, n in typed if t.startswith("address")]
+    moves_value = bool(re.search(
+        r"\.\s*(safeTransfer|transfer|transferFrom|call)\s*\(|"
+        r"safeTransfer\w*\s*\(|_mint\s*\(", body_all))
+
+    # ---- solvency/health check AFTER payout (Platypus class):
+    # collateral leaves and the user record is zeroed before
+    # isSolvent() runs, so the check reads post-withdraw state.
+    if re.match(r"emergencyWithdraw|withdraw|redeem|unstake|"
+                r"removeLiquidity|exit", f.name):
+        pay = re.search(
+            r"\.\s*(safeTransfer|transfer)\s*\(|"
+            r"safeTransfer\w*\s*\(", body)
+        solv = re.search(
+            r"isSolvent|solvency|healthFactor|getAccountLiquidity|"
+            r"shortfall|isHealthy|checkSolvency", body)
+        if pay and solv and solv.start() > pay.start():
+            issues.append((
+                "deep-solvency-check-after-payout",
+                f"Deep audit: {f.name}() pays out collateral "
+                "before the solvency/health check runs",
+                "high", "medium",
+                "Phase-5 check: the transfer out (and usually the "
+                "zeroing of the user's staked amount) happens "
+                "before isSolvent/healthFactor is evaluated, so "
+                "the check reads post-withdraw accounting and "
+                "debt can be left unbacked (Platypus "
+                "emergencyWithdraw exploit class).",
+                "// Check solvency on the POST-withdraw position "
+                "BEFORE transferring:\n"
+                "require(treasure.isSolventAfter(msg.sender, "
+                "amount), \"insolvent\");\n"
+                "// then update accounting, then transfer."))
+        elif re.match(r"emergencyWithdraw", f.name) and moves_value \
+                and not solv and re.search(
+                    r"debt|borrow|solvent|collateral|treasure",
+                    body_all + " " + " ".join(c.state_vars), re.I):
+            issues.append((
+                "deep-emergency-withdraw-no-solvency",
+                f"Deep audit: {f.name}() withdraws collateral "
+                "with no solvency/debt check",
+                "high", "medium",
+                "Phase-5 check: emergencyWithdraw returns staked "
+                "collateral in a contract that also tracks "
+                "debt/borrowing, but never checks solvency, so "
+                "borrowed funds stay while the collateral leaves "
+                "(Platypus exploit class).",
+                "require(isSolvent(msg.sender), \"debt "
+                "outstanding\");  // before paying out"))
+
+    # ---- Aave-fork liquidity-index inflation + rounding
+    # (Hopelend/MahaLend/Radiant class): index cumulates by
+    # amount/totalLiquidity; in a near-empty reserve a donation /
+    # flash-loan deposit inflates the index and rayDiv truncation
+    # burns fewer scaled receipts than the value withdrawn.
+    _cumulate_helpers = _ALL_BY_NAME.get(
+        "cumulateToLiquidityIndex", [])
+    _index_shape = bool(re.search(
+        r"cumulateToLiquidityIndex|liquidityIndex\s*=[^;]*"
+        r"rayDiv\s*\(|rayDiv\s*\([^)]*totalLiquidity",
+        body_all)) or bool(
+        _cumulate_helpers and re.search(
+            r"Logic\.execute|executeSupply|executeWithdraw|"
+            r"executeBorrow|executeFlashLoan", body_all))
+    if re.match(r"supply|withdraw|borrow|repay|flashLoan|deposit|"
+                r"mint|burn|liquidate", f.name) and _index_shape \
+            and not re.search(
+            r"MINIMUM_LIQUIDITY|minimumLiquidity|deadShares|"
+            r"seedLiquidity|virtualShares|_decimalsOffset",
+            body_all + " ".join(g.body or ""
+                                 for g in _cumulate_helpers)):
+        issues.append((
+            "deep-liquidity-index-inflation",
+            f"Deep audit: {f.name}() cumulates the liquidity "
+            "index by amount/totalLiquidity with no "
+            "minimum-liquidity / dead-share guard",
+            "medium", "medium",
+            "Phase-5 check: Aave-style index accounting "
+            "((amount/totalLiquidity)+1)*liquidityIndex with "
+            "rayDiv truncation is donation/flash-loan inflatable "
+            "in a near-empty reserve: the index explodes, scaled "
+            "receipts burn for more than they cost, and borrows "
+            "pass against inflated collateral (Hopelend/"
+            "MahaLend/Radiant empty-market class).",
+            "// Seed every reserve with dead shares / minimum "
+            "liquidity that can never be withdrawn, enforce a "
+            "supply cap + minimum first deposit, and round "
+            "scaled burns UP (rayDivUp)."))
+
+    # ---- pseudo-pool share conversion (Wise Lending class):
+    # shares = totalDepositShares * amount / pseudoTotalPool with
+    # a 1-wei seed and token-amount solvency checks.
+    if re.match(r"deposit|withdraw|borrow|redeem|mint", f.name) \
+            and re.search(r"totalDepositShares|totalShares",
+                          body_all) and re.search(
+            r"pseudoTotalPool|pseudoTotal|totalPool\b", body_all) \
+            and not re.search(
+                r"_decimalsOffset|virtualShares|MINIMUM_LIQUIDITY|"
+                r"deadShares", body_all):
+        issues.append((
+            "deep-pseudo-pool-share-inflation",
+            f"Deep audit: {f.name}() converts amount<->shares "
+            "via totalDepositShares/pseudoTotalPool with no "
+            "virtual offset",
+            "medium", "medium",
+            "Phase-5 check: share price is the ratio of two "
+            "internal counters seeded near zero; deposit/withdraw "
+            "rounding (+1 share) plus donation inflates the "
+            "ratio until one share claims the pool, while "
+            "solvency checks in token amounts miss the share "
+            "rounding (Wise Lending exploit class).",
+            "// Virtual shares/assets offset (ERC4626 "
+            "_decimalsOffset), minimum first deposit burned to "
+            "dead address, and solvency checks computed in "
+            "shares, rounding against the user."))
+
+    # ---- epoch/period claim without claimed-marking (Level
+    # Finance class): same epoch claimed repeatedly.
+    if re.match(r"claim", f.name) and moves_value and re.search(
+            r"epoch|period|round", f.params, re.I) and not re.search(
+            r"claimed\s*\[[^\]]+\](\s*\[[^\]]+\])?\s*=\s*true|"
+            r"alreadyClaimed|isClaimed|hasClaimed|"
+            r"require\s*\(\s*!\s*\w*[Cc]laimed", body_all):
+        issues.append((
+            "deep-claim-epoch-not-marked",
+            f"Deep audit: {f.name}() pays an epoch/period claim "
+            "without marking it claimed",
+            "high", "medium",
+            "Phase-5 check: the claim takes an epoch/period id "
+            "and pays out, but nothing records that epoch as "
+            "claimed for the caller, so the same epoch can be "
+            "submitted repeatedly (Level Finance claimMultiple "
+            "exploit class).",
+            "require(!claimed[epoch][msg.sender], \"claimed\");\n"
+            "claimed[epoch][msg.sender] = true;  // before paying"))
+
+    # ---- unvalidated caller-chosen market/oToken in liquidation
+    # (OnyxDAO class): fake oToken/underlying accounting is
+    # trusted to seize real collateral.
+    if re.match(r"liquidate|seize|redeem|borrow", f.name):
+        for p in addr_params:
+            if not re.search(r"oToken|market|pool|collateral|"
+                             r"underlying|vault", p, re.I):
+                continue
+            pp = re.escape(p)
+            trusts = bool(re.search(
+                r"\b\w+\s*\(\s*" + pp + r"\s*\)\s*\.\s*"
+                r"(underlying|borrowBalance\w*|liquidateBorrow|"
+                r"mint|redeem|getAccountSnapshot|exchangeRate\w*)",
+                body_all))
+            validated = bool(re.search(
+                r"isListed|markets\s*\[\s*" + pp + r"\s*\]|"
+                r"isMarket\s*\(\s*" + pp + r"|allowed\w*\s*\[\s*"
+                + pp + r"\s*\]|require\s*\([^;]*\b" + pp +
+                r"\s*==|require\s*\([^;]*==\s*" + pp + r"\b",
+                body_all))
+            if trusts and not validated:
+                issues.append((
+                    "deep-unvalidated-market-token",
+                    f"Deep audit: {f.name}() trusts caller-chosen "
+                    f"market/token '{p}' without an allowlist/"
+                    "listed check",
+                    "high", "medium",
+                    "Phase-5 check: liquidation/seize accounting "
+                    "(underlying(), borrowBalance, liquidateBorrow, "
+                    "mint/redeem) is read from a caller-supplied "
+                    "contract that is never checked against the "
+                    "comptroller's listed markets, so a fake "
+                    "oToken/underlying can fabricate debt repaid "
+                    "and seize real collateral (OnyxDAO class).",
+                    "require(comptroller.markets(oToken).isListed,"
+                    " \"unlisted market\");\n"
+                    "// validate BOTH collateral and repay markets "
+                    "before trusting their accounting."))
+                break
+
+    # ---- same-token swap aliasing (CometDEX class, general):
+    # tokenIn == tokenOut overwrites the same reserve record.
+    if re.match(r"swap|exchange|trade", f.name):
+        ins = [p for p in params if re.search(
+            r"tokenIn|assetIn|fromToken|inputToken|token0In", p)]
+        outs = [p for p in params if re.search(
+            r"tokenOut|assetOut|toToken|outputToken|token1Out", p)]
+        if ins and outs:
+            a, b = re.escape(ins[0]), re.escape(outs[0])
+            distinct = bool(re.search(
+                r"\b" + a + r"\s*!=\s*" + b + r"\b|\b" + b +
+                r"\s*!=\s*" + a + r"\b", body_all))
+            writes_both = bool(re.search(
+                r"\w+\s*\[\s*" + a + r"\s*\][^;]*=[^;]*;[^}]*"
+                r"\w+\s*\[\s*" + b + r"\s*\][^;]*=", body_all,
+                re.S)) or bool(re.search(
+                r"reserve|balance", body_all, re.I))
+            if not distinct and writes_both and moves_value:
+                issues.append((
+                    "deep-same-token-swap-alias",
+                    f"Deep audit: {f.name}() never checks "
+                    f"{ins[0]} != {outs[0]} (aliased reserve "
+                    "record overwrite)",
+                    "medium", "medium",
+                    "Phase-5 check: swap accounting writes reserve/"
+                    "balance records keyed by both tokens; with "
+                    "tokenIn == tokenOut the second write "
+                    "overwrites the first and understates the "
+                    "reserve, letting later swaps drain the pool "
+                    "(CometDEX same-token class).",
+                    f"require({ins[0]} != {outs[0]}, "
+                    "\"same token\");"))
+
+    # ---- rebalance/shift at spot price, no slippage bound
+    # (Jimbo class): anyone can trigger protocol liquidity
+    # deployment into a flash-loan-manipulated pool.
+    if re.match(r"shift|rebalance|reset|reinvest|compound", f.name) \
+            and not f.guarded and re.search(
+                r"getActiveId|getReserves|slot0|activeBin|"
+                r"addLiquidity|removeLiquidity", body_all) \
+            and not re.search(
+                # amount-min slippage alone does not bound the
+                # PRICE the rebalance executes at (Jimbo had 1%
+                # amount slippage and was still drained)
+                r"priceDeviation|maxDeviation|twap|TWAP|"
+                r"oraclePrice|priceOracle", body_all, re.I):
+        issues.append((
+            "deep-rebalance-no-slippage",
+            f"Deep audit: {f.name}() rebalances protocol "
+            "liquidity at spot pool price with no slippage/"
+            "deviation bound",
+            "medium", "medium",
+            "Phase-5 check: a public shift/rebalance moves "
+            "protocol funds into pool bins/ranges priced by the "
+            "spot active bin/reserves, with no slippage, "
+            "price-deviation or TWAP check, so a flash-loan "
+            "price push makes the protocol deploy at the "
+            "attacker's price (Jimbo shift() exploit class).",
+            "// Bound execution: require spot within X% of TWAP/"
+            "oracle and min amounts out; or gate the trigger "
+            "behind a keeper + deviation check."))
+
+    # ---- unbounded fee multiplier in unchecked math (Velocore
+    # class): effectiveFee > 100% underflows growth accounting.
+    if re.search(r"feeMultiplier|effectiveFee", body_all) \
+            and "unchecked" in body_all and not re.search(
+                r"effectiveFee\w*\s*(<=|<)\s*(1e9|100|1_000_000_000)|"
+                r"require\s*\([^;]*fee\w*\s*(<=|<)", body_all, re.I):
+        issues.append((
+            "deep-fee-multiplier-unbounded",
+            f"Deep audit: {f.name}() fee multiplier/effective "
+            "fee has no upper bound inside unchecked math",
+            "medium", "medium",
+            "Phase-5 check: a feeMultiplier that grows per "
+            "withdrawal feeds effectiveFee with no cap; past "
+            "100% the unchecked growth subtraction underflows "
+            "and a withdrawal is accounted as a huge deposit/"
+            "LP mint (Velocore exploit class).",
+            "require(effectiveFee1e9 <= 1e9, \"fee > 100%\");\n"
+            "// cap feeMultiplier and keep fee math checked."))
+
+    # ---- internal-vs-live reserve mismatch on liquidity removal
+    # (ElasticSwap class): payout from live balanceOf while
+    # internal reserve accounting tracks a different number.
+    if re.match(r"removeLiquidity|burn|redeem|withdraw", f.name) \
+            and re.search(r"balanceOf\s*\(\s*address\s*\(\s*this",
+                          body) and re.search(
+                r"internalBalances|internalReserve|kLast",
+                body_all):
+        issues.append((
+            "deep-internal-live-balance-mismatch",
+            f"Deep audit: {f.name}() pays liquidity out from "
+            "live token balance while internal reserve "
+            "accounting tracks a different total",
+            "high", "medium",
+            "Phase-5 check: add-liquidity uses internal "
+            "constant-K accounting but removal computes payout "
+            "from IERC20.balanceOf(address(this)); donating/"
+            "transferring tokens in before removing returns "
+            "more than the internal accounting owes "
+            "(ElasticSwap exploit class).",
+            "// Compute removal payout from the SAME internal "
+            "reserve accounting used on deposit (or sync "
+            "internal reserves to balances before pricing, "
+            "with skim of excess)."))
+    return issues
+
 def _signature_issues(c, f, body_all):
     """[(id, title, severity, why, fix)] for signature binding gaps:
     nonce read but never consumed, amount not in the signed hash,
@@ -3241,6 +3542,10 @@ def _deep_audit_impl(src):
             add((_sid, c.name, f.name), _sid, _title, _sev, _conf,
                 ev, _why, _fix, f.line, f.end_line)
         for _sid, _title, _sev, _conf, _why, _fix in _phase3_issues(
+                c, f, body_all):
+            add((_sid, c.name, f.name), _sid, _title, _sev, _conf,
+                ev, _why, _fix, f.line, f.end_line)
+        for _sid, _title, _sev, _conf, _why, _fix in _phase5_issues(
                 c, f, body_all):
             add((_sid, c.name, f.name), _sid, _title, _sev, _conf,
                 ev, _why, _fix, f.line, f.end_line)
