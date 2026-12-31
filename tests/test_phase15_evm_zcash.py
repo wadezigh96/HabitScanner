@@ -10,7 +10,7 @@ HDR = ('pragma solidity 0.8.24;\ncontract Vault {\n'
 class Phase15EvmZcash(unittest.TestCase):
     def test_benchmark(self):
         r = run()
-        self.assertEqual((r["TP"], r["FN"], r["FP"]), (21, 0, 0))
+        self.assertEqual((r["TP"], r["FN"], r["FP"]), (22, 0, 0))
 
     def test_xlayer_dialect_and_chain_note(self):
         src = HDR + ' function upgradeTo(address i) public onlyOwner {} }\n'

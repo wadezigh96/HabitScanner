@@ -37,6 +37,12 @@ PAIRS = [
   FUNC + ' return (); }\n() recv_external(slice in_msg) impure { int seqno = in_msg~load_uint(32); slice signature = in_msg~load_bits(512); throw_unless(401, check_signature(slice_hash(begin_cell().store_slice(my_address()).store_slice(in_msg).end_cell().begin_parse()), signature, public_key)); throw_unless(402, seqno == stored_seqno); accept_message(); }\n'),
 ]
 
+PAIRS += [
+ ("sender-amount-unbound", "deep-ton-sender-amount-unbound",
+  FUNC + ' if (op == op::swap) { int amount_in = in_msg_body~load_coins(); var msg = begin_cell().store_uint(0x18, 6).store_slice(sender_address).store_coins(amount_in * 2); send_raw_message(msg.end_cell(), 1); } }\n',
+  FUNC + ' throw_unless(401, equal_slices(sender_address, jetton_wallet)); if (op == op::swap) { int amount_in = in_msg_body~load_coins(); throw_unless(402, amount_in <= msg_value); var msg = begin_cell().store_uint(0x18, 6).store_slice(sender_address).store_coins(amount_in); send_raw_message(msg.end_cell(), 1); } }\n'),
+]
+
 QPAIRS = [
  ("quantum-ton-upgrade-single-key",
   FUNC + ' throw_unless(401, equal_slices(sender_address, admin_address)); set_code(new_code); }\n'),

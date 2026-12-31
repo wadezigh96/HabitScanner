@@ -1,6 +1,27 @@
 # Changelog
 
 ## Unreleased
+- Holdout #6 miss-class fixes (769 tests): general detectors only,
+  no incident names/addresses. EVM phase-6: state-write-after-
+  external-call reentrancy (outbound transfer/call/safe-mint/
+  flash-loan/721-1155 hooks; 2300-gas send/ETH-transfer = medium)
+  + cross-function shared-state reentrancy incl. guard asymmetry,
+  claim amount unbound by proof/signature/recorded balance
+  (+ proof-not-binding-amount, bound-never-consumed), caller-
+  chosen router/facet approve/call target without allowlist
+  (struct fields, helper bodies; allowlist/codehash/factory
+  suppressors in deep + AST layers), spot-pool price in
+  borrow/liquidate path, share price off live unrealized PnL.
+  Chains: Move/TON/Soroban amount-or-sender unbound, Zcash
+  transparent value/value-balance unchecked; wrong-kind reroutes
+  in scan_rust (Move/Solidity-TVM/TON/Soroban-host pasted as Rust
+  now scanned as themselves); coverage floor — unknown kind caps
+  at C, pattern-only source caps at B, large Zcash node-shaped
+  source is partial coverage, never 100/A. Hermes (Simular Box,
+  DeepSeek Flash) FP kill-test adjudicated, valid holes fixed;
+  spend $0.003931694 estimated, box hibernated verified.
+  Benchmark seeds added (EVM/Move/TON/Soroban/Zcash), all FP=0.
+  Holdout #6 set is burned for tuning; no holdout #7 run.
 - PQ integration (748 tests): shared `quantum_pq` layer on all
   quantum dialects — old-key-still-live check (PQ key beside a
   live classical key = high, cap 59), per-chain scheme registry

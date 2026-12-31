@@ -9,7 +9,7 @@ HDR = ('use soroban_sdk::{contract, contractimpl, Address, Env};\n'
 class Phase13Soroban(unittest.TestCase):
     def test_benchmark(self):
         r = run()
-        self.assertEqual((r["TP"], r["FN"], r["FP"]), (12, 0, 0))
+        self.assertEqual((r["TP"], r["FN"], r["FP"]), (13, 0, 0))
 
     def test_fake_auth_via_app(self):
         src = HDR + ' pub fn withdraw(env: Env, admin: Address, amount: i128) { if amount <= 0 { panic!(); } admin.require_auth(); } }\n'

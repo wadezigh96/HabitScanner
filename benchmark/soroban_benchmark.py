@@ -37,6 +37,12 @@ PAIRS = [
   HDR + ' pub fn __check_auth(env: Env, sig: Bytes, nonce: i64) { let stored_nonce = 1; assert!(nonce == stored_nonce); env.crypto().ed25519_verify(&key, &payload, &sig); } }\n'),
 ]
 
+PAIRS += [
+ ("amount-unbound", "deep-soroban-amount-unbound",
+  HDR + ' pub fn claim(env: Env, recipient: Address, amount: i128) { recipient.require_auth(); token.transfer(&env.current_contract_address(), &recipient, &amount); } }\n',
+  HDR + ' pub fn claim(env: Env, recipient: Address, amount: i128) { recipient.require_auth(); let balance: i128 = env.storage().persistent().get(&recipient).unwrap_or(0); assert!(amount <= balance); token.transfer(&env.current_contract_address(), &recipient, &amount); } }\n'),
+]
+
 QPAIRS = [
  ("quantum-soroban-upgrade-single-key",
   HDR + ' pub fn upgrade(env: Env, hash: BytesN<32>) { let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap(); admin.require_auth(); env.deployer().update_current_contract_wasm(hash); } }\n'),

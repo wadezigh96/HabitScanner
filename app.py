@@ -308,6 +308,31 @@ def summarize(kind, findings, meta=None):
             "B cap: no value-moving/sensitive entrypoint "
             "analyzed (library/math/circuit-only source); "
             "caller integration not covered")
+    _known_kinds = {"solidity", "rust", "near_source", "move",
+                    "zcash_source", "ton_source", "tron_source",
+                    "soroban_source", "cosmwasm_source", "evm",
+                    "solana", "near", "sui", "zcash", "stellar",
+                    "injective", "ton", "aptos", "tron"}
+    if kind not in _known_kinds:
+        # Unscanned/unknown kind must never score 100/A: cap at C
+        # with partial coverage (the scan kind was not recognized,
+        # so coverage of its checks is unverified).
+        s = min(s, 74)
+        meta["coverage"] = "partial (unknown scan kind; coverage unverified)"
+        meta["coverage_floor"] = "C cap: unknown scan kind"
+    if kind in ("solidity", "rust", "near_source", "move",
+                "zcash_source", "ton_source", "tron_source",
+                "soroban_source", "cosmwasm_source") and \
+            not meta.get("deep_audit") and \
+            isinstance(meta.get("lines"), int) and \
+            meta["lines"] >= 40:
+        # A substantial source file that no structural pass
+        # analyzed (pattern checks only) cannot earn an A:
+        # absence of patterns is not coverage.
+        s = min(s, 89)
+        meta.setdefault("coverage_floor",
+                        "B cap: pattern checks only, no structural "
+                        "pass analyzed this source kind")
     grade = ("A" if s >= 90 else "B" if s >= 75 else "C" if s >= 55
              else "D" if s >= 35 else "F")
     for f in shown:
@@ -1797,6 +1822,12 @@ def scan_solidity(src):
                                         "erc721-hook-reentrancy"},
         "deep-admin-function-unguarded": {"unguarded-setter"},
         "deep-config-setter-unguarded": {"unguarded-setter"},
+        "deep-cross-function-reentrancy": {"reentrancy-risk",
+                                           "reentrancy-interface"},
+        "deep-claim-amount-unbound": {"merkle-claim-replay"},
+        "deep-claim-proof-not-bound": {"merkle-claim-replay"},
+        "deep-router-target-unvalidated": {"arbitrary-call"},
+        "deep-spot-oracle-in-borrow-path": {"spot-price-oracle"},
     }
     # Structural proof beats regex suspicion: if deep audit proved a
     # function guarded / nonReentrant, drop regex findings inside it
@@ -1886,6 +1917,30 @@ def scan_rust(src):
             r"cosmwasm_std|cosmwasm_schema|cw20|cw_storage_plus|"
             r"DepsMut|MessageInfo|#\[entry_point\]", src):
         return scan_cosmwasm_source(src)
+    if not is_anchor and re.search(
+            r"^\s*module\s+[\w:]+", src, re.M) and re.search(
+            r"public\s+(entry\s+)?fun\s+\w+|entry\s+fun\s+\w+|"
+            r"signer::|coin::|acquires\b", src):
+        # Move source pasted as Rust (holdout6 wrong-kind 86/B):
+        # scan it as Move, never as generic Rust.
+        return scan_move(src)
+    if not is_anchor and (re.search(r"pragma\s+solidity", src) or
+            (re.search(r"\bcontract\s+\w+", src) and re.search(
+                r"function\s+\w+\s*\([^)]*\)\s*"
+                r"(external|public)", src) and re.search(
+                r"msg\.sender|address\s+\w+", src))):
+        # Solidity/TVM source pasted as Rust (holdout6
+        # Tron-as-Rust 100/A zero findings).
+        return scan_solidity(src)
+    if not is_anchor and re.search(
+            r"recv_internal|send_raw_message|@stdlib|"
+            r"contract\s+\w+\s+with\b", src):
+        return scan_ton_source(src)
+    if not is_anchor and re.search(
+            r"soroban_env_host|soroban_sdk|soroban_token_sdk|"
+            r"require_auth\s*\(", src):
+        # Soroban host/contract Rust (holdout6 89/B).
+        return scan_soroban_source(src)
     _secret, _unrec = _source_gate("rust", src, "Rust/Anchor")
     if _unrec:
         return summarize("rust",
@@ -4922,9 +4977,73 @@ def scan_zcash_source(src):
                          "// Prefer safe librustzcash/zebra types; document every "
                          "unsafe invariant.", i))
         break
+    # transparent value construction / value-balance accounting:
+    # an unchecked transparent output value or value_balance sum
+    # creates money at the consensus layer.
+    for i, ln in find_lines(
+            src, r"(transparent|TxOut|tx_out|output)[^;\n]{0,140}"
+                 r"\b(value|amount)\b\s*[:=][^;\n]*"
+                 r"(\bas\s+(u64|i64)\b|\.unwrap\(\))"):
+        if not re.search(r"checked|MAX_MONEY|max_money|Amount::|"
+                         r"range|try_from", window(i, 3, 3)):
+            f.append(finding(
+                "deep-zec-transparent-value-unchecked",
+                "Deep audit: transparent output value built via "
+                "unchecked cast/unwrap with no range check",
+                "high", "medium", ln,
+                "Transparent output values are consensus money: a "
+                "value cast/unwrap without a MAX_MONEY/range check "
+                "lets an out-of-range amount wrap or panic into "
+                "created/destroyed value in transparent "
+                "accounting.",
+                "// Range-check every transparent value: "
+                "Amount::from_u64(value)? / "
+                "if value > MAX_MONEY { return Err(..) } with "
+                "checked_add on input/output sums."))
+            break
+    for i, ln in find_lines(
+            src, r"value_balance\w*\s*(\+=|-=|=(?![=>]))[^;\n]*"
+                 r"(value|amount|output|input)"):
+        if not re.search(r"checked_add|checked_sub|checked_|"
+                         r"MAX_MONEY|saturating", window(i, 3, 3)):
+            f.append(finding(
+                "deep-zec-transparent-value-unchecked",
+                "Deep audit: value_balance updated with unchecked "
+                "transparent input/output sum",
+                "high", "medium", ln,
+                "value_balance is the shielded/transparent "
+                "boundary: summing transparent inputs/outputs "
+                "into it without checked arithmetic or a sign/"
+                "range check unbalances the pool accounting "
+                "(created or destroyed value).",
+                "// value_balance = value_balance.checked_add("
+                "inputs)?.checked_sub(outputs)?; and verify the "
+                "sign matches the pool direction."))
+            break
+    _fn_count = len(re.findall(r"\bfn\s+\w+\s*\(", src))
+    if _fn_count >= 20:
+        # Node/consensus-shaped source: wallet/key/memo +
+        # transparent-value patterns are not consensus coverage.
+        f.append(finding(
+            "coverage-unverified",
+            "Large Rust/Zcash source: consensus validation not "
+            "covered by this scanner",
+            "medium", "high",
+            f"{_fn_count} functions",
+            "This scanner checks wallet/key/memo hygiene and "
+            "transparent-value patterns only; block/transaction "
+            "consensus validation, script and proof verification "
+            "in a node-sized source were not analyzed, so a "
+            "clean pattern result is partial coverage, never "
+            "proof of safety.",
+            "// Audit consensus validation with the upstream "
+            "test vectors / a dedicated review; treat this "
+            "score as pattern coverage only."))
     if _todo:
         f.append(_todo)
-    return summarize("zcash_source", f, {"lines": len(ls), "zcash": True})
+    return summarize("zcash_source", f,
+                     {"lines": len(ls), "zcash": True,
+                      "functions_seen": _fn_count})
 
 
 # ------------------------------------------------------------ Stellar/XLM

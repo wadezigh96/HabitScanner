@@ -31,6 +31,12 @@ PAIRS = [
   SUI + "public struct Pool has key { id: UID, funds: Balance<SUI>, version: u64, admin: address } fun init(ctx: &mut TxContext) { transfer::share_object(Pool { id: object::new(ctx), funds: balance::zero(), version: 1, admin: tx_context::sender(ctx) }); } }"),
 ]
 
+PAIRS += [
+ ("amount-unbound", "deep-move-amount-unbound",
+  SUI + "public struct Pool has key { id: UID, balance: Balance<SUI> } public entry fun claim(pool: &mut Pool, amount: u64, ctx: &mut TxContext) { let c = coin::take(&mut pool.balance, amount, ctx); transfer::public_transfer(c, tx_context::sender(ctx)); } }",
+  APT + "struct Vault has key { coins: Coin } public entry fun withdraw(account: &signer, amount: u64) acquires Vault { let addr = signer::address_of(account); let v = borrow_global_mut<Vault>(addr); let c = coin::extract(&mut v.coins, amount); coin::deposit(addr, c); } }"),
+]
+
 QPAIRS = [
  ("quantum-move-upgrade-cap-single-key",
   SUI + "public entry fun upgrade(cap: &mut sui::package::UpgradeCap) {} }"),

@@ -2003,12 +2003,14 @@ def _phase2_issues(c, f, body_all):
                 continue  # fixed stored target
             if recv_base in derived and data_base in derived:
                 if re.search(r"require\s*\(\s*\w+\s*\[\s*" +
-                             re.escape(recv_base) + r"\s*\]|"
+                             re.escape(recv_base) +
+                             r"(?:\s*\.\s*\w+)?\s*\]|"
                              r"require\s*\(\s*" +
                              re.escape(recv_base) +
-                             r"\s*==\s*[A-Za-z_]\w*|"
+                             r"(?:\s*\.\s*\w+)?\s*==\s*[A-Za-z_]\w*|"
                              r"require\s*\(\s*[A-Za-z_]\w*\s*==\s*" +
-                             re.escape(recv_base) + r"\b", body_all):
+                             re.escape(recv_base) +
+                             r"(?:\s*\.\s*\w+)?\b", body_all):
                     continue  # allowlisted / pinned target (a
                     # denylist revert on specific targets does not
                     # count: BeefyZap blocked permit2/tokenManager
@@ -2685,6 +2687,483 @@ def _phase5_issues(c, f, body_all):
             "internal reserves to balances before pricing, "
             "with skim of excess)."))
     return issues
+
+_ACCT_VAR = re.compile(
+    r"balance|share|total|reserve|debt|collateral|liquidity|pool|"
+    r"credit|stake|supply|index|price|amount|claim|reward|owed|"
+    r"deposit|borrow|principal|asset|fee|nonce|lock|order|position|"
+    r"health|solvency|accounting|ledger|vault|treasury", re.I)
+
+
+def _phase6_derived(f, body_all):
+    """Parameter names + locals derived from parameters (incl.
+    struct-field extraction: `address t = data.callTo;`)."""
+    typed = _typed_params(f)
+    params = [n for _t, n in typed]
+    derived = set(params)
+    for _ in range(3):
+        grew = False
+        for m in re.finditer(
+                r"(?:^|[;{}])\s*(?:address|bytes\w*|uint\d*|int\d*|"
+                r"bool|var|[A-Z]\w*)?\s*(?:payable\s+)?"
+                r"([A-Za-z_]\w*)\s*=\s*([^;]+);", body_all):
+            if m.group(1) not in derived and any(
+                    re.search(r"\b" + re.escape(p) + r"\b",
+                              m.group(2)) for p in list(derived)):
+                derived.add(m.group(1)); grew = True
+        if not grew:
+            break
+    return typed, params, derived
+
+
+def _phase6_allowlisted(body_all, base):
+    b = re.escape(base)
+    return bool(re.search(
+        r"\b(?:allowed|allowlist|whitelist|approved|isAllowed|"
+        r"isApproved|registered|isFacet|facets|targets|routers|"
+        r"dexes|exchanges)\w*\s*(?:\[[^\]]*\]\s*)?\[\s*" + b +
+        r"(?:\s*\.\s*\w+)?\s*\]|"
+        r"require\s*\([^;]*\b" + b + r"(?:\s*\.\s*\w+)?\s*==\s*"
+        r"(?!\s*address\s*\(\s*0)[A-Za-z_]\w*|"
+        r"require\s*\([^;]*(?<!\w)[A-Za-z_]\w*\s*==\s*" + b +
+        r"(?:\s*\.\s*\w+)?\b|"
+        r"\b(?:isAllowed|isApproved|isWhitelisted|isRegistered|"
+        r"isFacet)\w*\s*\(\s*" + b + r"\b|"
+        r"\b" + b + r"(?:\s*\.\s*\w+)?\.codehash\s*==", body_all))
+
+
+def _phase6_issues(c, f, body_all):
+    """Phase-6 detectors (fresh holdout #6 miss classes, general
+    shapes only): state write after an outbound/callback external
+    call incl. cross-function shared state, claim amount unbound by
+    proof/signature/recorded balance, caller-chosen router/facet
+    call-or-approval target without an allowlist, spot-pool price
+    in a borrow/liquidate path, share price off unrealized PnL.
+    Returns [(id,title,sev,conf,why,fix)]."""
+    issues = []
+    if f.view or not f.public:
+        return issues
+    body = f.body or ""
+    typed, params, derived = _phase6_derived(f, body_all)
+    addr_params = [n for t, n in typed if t.startswith("address")]
+    # A body check like require(!claimed[msg.sender]) makes
+    # f.guarded true but binds no entitlement; only a privileged
+    # modifier means an admin-only path.
+    _mod_guarded = any(_GUARD_MOD.search(m) for m in f.modifiers)
+
+    # ---------- reentrancy: outbound/callback call, then state write
+    # Inbound pulls (transferFrom(msg.sender, this)) are excluded:
+    # crediting after a pull is the normal deposit shape. Outbound
+    # value, safe-mint hooks, flash-loan callbacks and external
+    # withdraw/swap calls hand control to another contract.
+    _out_rx = re.compile(
+        r"\.\s*call\s*(?:\{[^}]*\})?\s*\(|"
+        r"\.\s*delegatecall\s*(?:\{[^}]*\})?\s*\(|"
+        r"\.\s*(?:safeTransfer|transfer)\s*\(\s*"
+        r"(?!address\s*\(\s*this\s*\))[^)]*,|"
+        r"\.\s*(?:safeTransferFrom|safeBatchTransferFrom)\s*\(|"
+        r"_mint\s*\([^)]*,[^)]*,[^)]*,|"
+        r"\bsafeTransfer\w*\s*\(\s*[A-Za-z_]\w*\s*,\s*"
+        r"(?!address\s*\(\s*this\s*\))|"
+        r"\.\s*safeMint\s*\(|"
+        r"\bflashLoan\w*\s*\(|"
+        r"\.\s*(?:withdraw|redeem|claim|swap|exchange|borrow|"
+        r"liquidate|take|fill)\s*\(")
+    _locals = set(params) | set(re.findall(
+        r"\b(?:address|uint\d*|int\d*|bool|bytes32|string|var|"
+        r"[A-Z]\w*)\s+(?:payable\s+)?(?:memory\s+|calldata\s+|"
+        r"storage\s+)?([A-Za-z_]\w*)\s*(?:=|;|,|\))", body))
+    _write_rx = re.compile(
+        r"(?<![\w.])([A-Za-z_]\w*)\s*"
+        r"(\[[^\]]*\]\s*)?(\.\s*[A-Za-z_]\w+\s*)?"
+        r"(\+\+|--|\+=|-=|\*=|/=|%=|=(?![=>]))")
+    def _writes_in(text):
+        out = []
+        for wm in _write_rx.finditer(text):
+            var = wm.group(1)
+            if var in _locals and var not in c.state_vars:
+                continue
+            if re.search(r"^(?:_status|_locked|locked|entered|"
+                         r"_reentrancy)", var):
+                continue
+            if var in c.state_vars or wm.group(2) or wm.group(3) \
+                    or _ACCT_VAR.search(var):
+                out.append((var, wm.start()))
+        for dm in re.finditer(r"\bdelete\s+([A-Za-z_]\w*)", text):
+            if dm.group(1) in c.state_vars:
+                out.append((dm.group(1), dm.start()))
+        return out
+    _events = [(m.start(), m.group(0).strip()[:60])
+               for m in _out_rx.finditer(body)]
+    # helper call sites: an internal helper that itself makes an
+    # outbound call is an event at the call site; a helper that
+    # writes state is a write at the call site.
+    _helper_writes = []
+    for g in f.reachable:
+        for hm in re.finditer(r"(?<![\w.])" + re.escape(g.name) +
+                              r"\s*\(", body):
+            if _out_rx.search(g.body or ""):
+                _events.append((hm.start(), g.name + "()"))
+            gw = _writes_in(g.body or "")
+            if gw:
+                _helper_writes.append((gw[0][0], hm.start()))
+    _events.sort()
+    _writes = sorted(_writes_in(body) + _helper_writes,
+                     key=lambda w: w[1])
+    _value_ctx = bool(re.match(
+        r"withdraw|claim|redeem|exit|unstake|borrow|liquidate|"
+        r"swap|sell|buy|deposit|stake|mint|burn|pay|send|execute|"
+        r"handle|take|fill|settle|harvest|collect|removeLiquidity|"
+        r"repay|seize|flashLoan|bridge|route", f.name))
+    _body_lock = bool(re.search(
+        r"require\s*\(\s*!\s*(?:locked|_locked|entered)|"
+        r"(?:locked|_locked|entered|_status)\s*==\s*"
+        r"(?:false|0|_NOT_ENTERED)", body)) and bool(re.search(
+        r"(?:locked|_locked|entered|_status)\s*=\s*"
+        r"(?:true|2|_ENTERED)", body))
+    if _body_lock:
+        f.non_reentrant = True
+    _later, _first_call = [], None
+    if _events and f.name not in ("constructor", "initialize"):
+        _first_call = _events[0]
+        _later = [w for w in _writes if w[1] > _first_call[0]]
+    if _later and not f.non_reentrant and (
+            _value_ctx or any(_ACCT_VAR.search(w[0])
+                              for w in _later)):
+        _vars = sorted({w[0] for w in _later})
+        _read_before = any(re.search(r"\b" + re.escape(v) + r"\b",
+                                     body[:_first_call[0]])
+                           for v in _vars)
+        _sev = "high" if (_read_before or any(
+            _ACCT_VAR.search(v) for v in _vars)) else "medium"
+        if _mod_guarded and _sev == "high" and not _read_before:
+            _sev = "medium"
+        issues.append((
+            "deep-reentrancy-cei",
+            f"Deep audit: {f.name}() writes state "
+            f"({', '.join(_vars[:4])}) after an external call "
+            f"({_first_call[1]}) with no nonReentrant guard — "
+            "state-write-after-external-call reentrancy",
+            _sev, "high",
+            "Phase-6 check: value/callback control leaves this "
+            "contract (outbound transfer/call, safe-mint hook, "
+            "flash-loan or external withdraw/swap) BEFORE the "
+            "accounting state above is updated, and no "
+            "nonReentrant guard covers the function, so the "
+            "receiver/callee can re-enter this or a sibling "
+            "function against stale balances/debt/reserves and "
+            "repeat the payout or borrow (CEI / cross-function "
+            "reentrancy class).",
+            "// Checks-Effects-Interactions + guard: write ALL "
+            "accounting state first, then make the external "
+            "call, and add nonReentrant (one shared lock across "
+            "every function touching the same state)."))
+    # cross-function: shared accounting state, guard asymmetry or
+    # read-before-call with a sibling writer that moves value.
+    if _events and f.name not in ("constructor", "initialize"):
+        _shared = {w[0] for w in _writes if _ACCT_VAR.search(w[0])}
+        _read_vars = {v for v in c.state_vars
+                      if _ACCT_VAR.search(v) and re.search(
+                          r"\b" + re.escape(v) + r"\b",
+                          body[:_events[0][0]])}
+        for g in c.functions:
+            if g is f or not g.public or g.name in (
+                    "constructor", "initialize"):
+                continue
+            g_body = g.body_all or g.body or ""
+            g_moves = bool(_out_rx.search(g_body)) or bool(re.search(
+                r"safeTransfer|_mint\s*\(|_burn\s*\(", g_body))
+            g_writes = {w[0] for w in _writes_in(g.body or "")}
+            _hit = None
+            if f.non_reentrant and not g.non_reentrant and _later:
+                _hit = sorted(_shared & (g_writes | {
+                    v for v in _shared
+                    if re.search(r"\b" + re.escape(v) + r"\b",
+                                 g_body)}))
+                _kind = ("this function is nonReentrant but "
+                         f"{g.name}() touching the same state is not")
+            elif not f.non_reentrant \
+                    and not g.non_reentrant and g_moves:
+                _hit = sorted((_read_vars & g_writes)
+                              - {w[0] for w in _later})
+                _kind = (f"state is read before the external call "
+                         f"and only written by sibling {g.name}()")
+            if _hit and (g_moves or g.view):
+                issues.append((
+                    "deep-cross-function-reentrancy",
+                    f"Deep audit: {f.name}() external call exposes "
+                    f"shared state ({', '.join(_hit[:3])}) to "
+                    f"re-entry via {g.name}() — cross-function "
+                    "reentrancy",
+                    "high" if g_moves else "medium", "medium",
+                    "Phase-6 check: " + _kind + ", so during the "
+                    "external call a receiver can re-enter the "
+                    "sibling function and act on stale shared "
+                    "accounting (balances/debt/reserves/price) "
+                    "before this call settles.",
+                    "// One shared nonReentrant lock on EVERY "
+                    "function reading/writing this state (incl. "
+                    "price views used for valuation), and finish "
+                    "all state writes before external calls."))
+                break
+
+    # ---------- claim amount unbound
+    if re.match(r"claim|redeemRewards|distribute|airdrop|vest|"
+                r"release", f.name) and not _mod_guarded:
+        _amt_params = [n for t, n in typed
+                       if t.startswith(("uint", "int")) and re.search(
+                           r"amount|value|qty|quantity|shares|reward",
+                           n, re.I)]
+        _pays = bool(re.search(
+            r"\.\s*(?:safeTransfer|transfer)\s*\(|safeTransfer\w*\s*\(|"
+            r"_mint\s*\(|\.\s*call\s*\{[^}]*value", body_all))
+        if _amt_params and _pays:
+            amt = _amt_params[0]
+            a = re.escape(amt)
+            _proof = bool(re.search(
+                r"MerkleProof|verifyProof|merkleRoot|merkle|"
+                r"ecrecover|ECDSA\.recover|tryRecover", body_all, re.I))
+            _admin_inline = bool(re.search(
+                r"hasRole|_checkRole|onlyRole", body_all)) or any(
+                re.search(r"msg\.sender\s*==\s*" + re.escape(v) +
+                          r"\b|" + re.escape(v) +
+                          r"\s*==\s*msg\.sender", body_all)
+                for v in c.state_vars)
+            _computed_bound = bool(re.search(
+                r"\b" + a + r"\s*(?:<=|<)\s*(?:[A-Z][A-Z0-9_]+|"
+                r"[A-Za-z_]\w*\s*\()", body_all))
+            _recorded = bool(re.search(
+                r"\b" + a + r"\s*(?:<=|<)\s*[A-Za-z_]\w*\s*\[|"
+                r"[A-Za-z_]\w*\s*\[[^\]]+\]\s*(?:>=|>)\s*" + a + r"\b|"
+                r"require\s*\([^;]*\b" + a + r"\b[^;]*"
+                r"(?:claimable|rewards?|balances?|entitlement|"
+                r"allocation|vested|earned|pending|owed)|"
+                r"[A-Za-z_]\w*\s*\[[^\]]+\]\s*-=\s*" + a + r"\b|"
+                r"_burn\s*\(\s*(?:msg\.sender|_msgSender)[^)]*\b" +
+                a + r"\b", body_all))
+            if _admin_inline or _computed_bound:
+                pass
+            elif _proof:
+                _leaves = re.findall(
+                    r"keccak256\s*\(\s*abi\.encode\w*\s*\(([^)]*)\)",
+                    body_all)
+                _leaf_bound = any(re.search(r"\b" + a + r"\b", lf)
+                                  for lf in _leaves) or bool(
+                    re.search(r"\w*[Ll]eaf\w*\s*\([^)]*\b" + a +
+                              r"\b|_hashTypedData\w*\s*\([^)]*\b"
+                              + a + r"\b", body_all))
+                if _leaves and not _leaf_bound and not _recorded:
+                    issues.append((
+                        "deep-claim-proof-not-bound",
+                        f"Deep audit: {f.name}() proof/signature "
+                        f"does not bind the claimed amount '{amt}'",
+                        "high", "medium",
+                        "Phase-6 check: a merkle/signature proof is "
+                        "verified, but the hashed leaf/payload "
+                        "never includes the amount parameter that "
+                        "is paid out, so one valid proof for a "
+                        "small entitlement can be replayed with an "
+                        "arbitrary amount (claim input-validation "
+                        "class).",
+                        "// Bind every payout field in the leaf: "
+                        "keccak256(abi.encodePacked(msg.sender, "
+                        "amount, index)) and mark the index "
+                        "claimed before paying."))
+            elif _recorded and not re.search(
+                    r"[A-Za-z_]\w*\s*\[[^\]]+\]\s*-=\s*" + a +
+                    r"\b|claimed\w*\s*\[[^\]]+\](?:\s*\[[^\]]+\])?"
+                    r"\s*=\s*true|_burn\s*\(", body_all):
+                issues.append((
+                    "deep-claim-amount-unbound",
+                    f"Deep audit: {f.name}() checks amount '{amt}' "
+                    "against a recorded balance but never consumes "
+                    "it — repeat claims",
+                    "medium", "medium",
+                    "Phase-6 check: the entitlement bound is "
+                    "checked but the recorded balance is never "
+                    "decremented nor the claim marked, so the same "
+                    "entitlement can be claimed repeatedly up to "
+                    "the bound each time.",
+                    "claimable[msg.sender] -= amount;  // consume "
+                    "before paying, or mark claimed[index] = true"))
+            elif not _recorded:
+                issues.append((
+                    "deep-claim-amount-unbound",
+                    f"Deep audit: {f.name}() pays caller-chosen "
+                    f"amount '{amt}' with no proof, signature or "
+                    "recorded-balance bound",
+                    "critical", "medium",
+                    "Phase-6 check: the payout amount is a caller "
+                    "parameter and nothing binds it — no merkle/"
+                    "signature proof over the amount, no check "
+                    "against a recorded claimable/reward balance, "
+                    "no decrement of such a balance, no share "
+                    "burn — so anyone can claim an arbitrary "
+                    "amount (claim input-validation class).",
+                    "require(amount <= claimable[msg.sender], "
+                    "\"exceeds entitlement\");\n"
+                    "claimable[msg.sender] -= amount;  // before "
+                    "paying\n// or verify a merkle/signature proof "
+                    "whose leaf binds (claimant, amount)."))
+
+    # ---------- caller-chosen router/facet target
+    if not f.guarded:
+        _router_ctx = bool(re.search(
+            r"swap|route|bridge|execute|facet|diamond|zap|"
+            r"aggregat|relay|forward|multicall|batch|permit2",
+            f.name + " " + c.name, re.I))
+        _approve_targets, _call_targets = [], []
+        for m in re.finditer(
+                r"\.\s*(?:approve|safeApprove|forceApprove|"
+                r"increaseAllowance)\s*\(\s*([A-Za-z_]\w*)"
+                r"(?:\s*\.\s*([A-Za-z_]\w*))?\s*,", body_all):
+            if m.group(1) in derived:
+                _approve_targets.append(m.group(1))
+        for m in re.finditer(
+                r"(?<![\w.])([A-Za-z_]\w*)(?:\s*\.\s*[A-Za-z_]\w*)?"
+                r"\s*\.\s*(call|delegatecall)\s*(?:\{[^}]*\})?\s*\(",
+                body_all):
+            if m.group(1) in derived and m.group(1) not in (
+                    "msg", "address", "payable"):
+                _call_targets.append((m.group(1), m.group(2)))
+        for m in re.finditer(
+                r"\b[A-Z]\w*\s*\(\s*([A-Za-z_]\w*)"
+                r"(?:\s*\.\s*[A-Za-z_]\w*)?\s*\)\s*\.\s*"
+                r"(transferFrom|approve|call|swap|deposit|withdraw|"
+                r"execute)\s*\(", body_all):
+            if m.group(1) in derived:
+                _call_targets.append((m.group(1), m.group(2)))
+        for m in re.finditer(
+                r"\.\s*(?:approve|safeApprove|forceApprove|"
+                r"increaseAllowance)\s*\(\s*([A-Za-z_]\w*)"
+                r"(?:\s*\.\s*([A-Za-z_]\w*))?\s*,", body_all):
+            _nm = m.group(2) or m.group(1)
+            if re.search(r"callTo|approveTo|target|spender|facet|"
+                         r"router|dex|exchange", _nm, re.I) and \
+                    m.group(1) not in c.state_vars:
+                _approve_targets.append(m.group(1))
+        for m in re.finditer(
+                r"(?<![\w.])([A-Za-z_]\w*)(?:\s*\.\s*"
+                r"([A-Za-z_]\w*))?\s*\.\s*(call|delegatecall)"
+                r"\s*(?:\{[^}]*\})?\s*\(", body_all):
+            _nm = m.group(2) or m.group(1)
+            if re.search(r"callTo|approveTo|target|spender|facet|"
+                         r"router|dex|exchange", _nm, re.I) and \
+                    m.group(1) not in c.state_vars:
+                _call_targets.append((m.group(1), m.group(3)))
+        _targets = sorted({t for t in _approve_targets} |
+                          {t for t, _k in _call_targets})
+        _delegate = any(k == "delegatecall"
+                        for _t, k in _call_targets)
+        # phase-2 arbitrary-call already names target+calldata both
+        # caller-chosen; do not double-report that exact shape.
+        _arb_m = re.search(
+            r"\.\s*call\s*(?:\{[^}]*\})?\s*\(\s*([A-Za-z_]\w*)"
+            r"(?:\s*\[[^\]]+\])?(?:\s*\.\s*\w+)?\s*\)", body_all)
+        _arb = bool(_arb_m and _arb_m.group(1) in derived
+                    and _call_targets)
+        if _targets and (_router_ctx or _delegate or
+                         (_approve_targets and _call_targets)) \
+                and not _arb:
+            for t in _targets:
+                if _phase6_allowlisted(body_all, t):
+                    continue
+                if re.search(r"\b" + re.escape(t) +
+                             r"\s*=\s*[^;]*(?:getPair|getPool|"
+                             r"createPair|factory)", body_all, re.I):
+                    continue  # factory-derived, not caller-chosen
+                _combo = bool(_approve_targets and _call_targets)
+                issues.append((
+                    "deep-router-target-unvalidated",
+                    f"Deep audit: {f.name}() "
+                    + ("approves and calls" if _combo else
+                       "delegatecalls" if _delegate else
+                       "approves/calls")
+                    + f" caller-supplied target '{t}' with no "
+                    "allowlist check (router/facet input "
+                    "validation)",
+                    "critical" if (_combo or _delegate) else "high",
+                    "medium",
+                    "Phase-6 check: the approval spender / call "
+                    "target comes from caller-supplied route/facet "
+                    "input (directly or via a struct field) and is "
+                    "never checked against an allowlist or pinned "
+                    "address. Anyone can point it at a token "
+                    "contract and execute transferFrom(victim, "
+                    "attacker, amount) spending allowances granted "
+                    "to this contract, or drain its balances "
+                    "(diamond-facet / router arbitrary-call class; "
+                    "a denylist of specific targets does not fix "
+                    "it).",
+                    "require(allowedTarget[target], \"target not "
+                    "allowlisted\");\n// allowlist (target, "
+                    "selector) pairs; approve the exact amount "
+                    "and reset allowance to 0 after the call."))
+                break
+
+    # ---------- spot-pool price in borrow/liquidate path
+    if re.match(r"borrow|liquidate|seize|leverage|mint|withdraw|"
+                r"redeem", f.name) or re.search(
+            r"healthFactor|isSolvent|accountLiquidity", body_all):
+        _spot = re.search(
+            r"getReserves\s*\(|slot0\s*\(|getAmountsOut\s*\(|"
+            r"\breserve[01]\b|getSpotPrice|spotPrice|"
+            r"balanceOf\s*\(\s*(?:pair|pool)\b", body_all)
+        _resistant = re.search(
+            r"\btwap\b|observe\s*\(|consult\s*\(|cumulative\w*|"
+            r"latestRoundData|Chainlink|"
+            r"deviation|maxDeviation|priceBound", body_all, re.I)
+        if _spot and not _resistant and re.search(
+                r"price|value|collateral|debt|health|liquidat",
+                body_all, re.I):
+            issues.append((
+                "deep-spot-oracle-in-borrow-path",
+                f"Deep audit: {f.name}() values collateral/debt "
+                "from spot pool reserves in a borrow/liquidate "
+                "path (oracle manipulation)",
+                "high", "medium",
+                "Phase-6 check: the price feeding this "
+                "borrow/liquidation/health decision is derived "
+                "from live pool reserves/spot quote in the same "
+                "transaction, with no TWAP, Chainlink feed or "
+                "deviation bound — a flash-loan swap moves the "
+                "price, borrows/liquidates against the forced "
+                "rate, and unwinds (oracle price-manipulation "
+                "class; staleness checks do not address this).",
+                "// Price from a manipulation-resistant source: "
+                "Chainlink with staleness + deviation bound, or "
+                "a TWAP window longer than one block; never spot "
+                "reserves for borrow/liquidate decisions."))
+
+    # ---------- share price off unrealized PnL
+    if re.match(r"buy|sell|mint|redeem|deposit|withdraw|"
+                r"addLiquidity|removeLiquidity", f.name) and \
+            re.search(r"getAum|\baum\b|totalAssets|sharePrice|"
+                      r"pricePerShare|getPrice", body_all, re.I) and \
+            re.search(r"getGlobalShortPnl|getPnl|unrealised|"
+                      r"unrealized|\bpnl\b|profitAndLoss|"
+                      r"globalShortAveragePrice", body_all, re.I) and \
+            not re.search(r"cooldown|lockPeriod|timelock|deviation",
+                          body_all + " " + " ".join(f.modifiers),
+                          re.I):
+        issues.append((
+            "deep-share-price-unrealized-pnl",
+            f"Deep audit: {f.name}() prices shares off AUM "
+            "including live unrealized PnL (share/PnL accounting)",
+            "medium", "medium",
+            "Phase-6 check: mint/redeem share price is computed "
+            "from assets-under-management that adds/subtracts "
+            "unrealized position PnL read live, with no cooldown, "
+            "lock or deviation bound — opening/closing positions "
+            "around a mint/redeem moves the share price in the "
+            "same block and extracts value from other holders "
+            "(GLP-style share-price/PnL accounting class).",
+            "// Settle/realize PnL before pricing shares, or "
+            "enforce a mint/redeem cooldown + max price-deviation "
+            "bound so position changes cannot move the entry/"
+            "exit price atomically."))
+    return issues
+
 
 def _signature_issues(c, f, body_all):
     """[(id, title, severity, why, fix)] for signature binding gaps:
@@ -3489,13 +3968,22 @@ def _deep_audit_impl(src):
                         f"{{ {var} = ...; }}",
                         f.line, f.end_line)
 
+        _p6 = _phase6_issues(c, f, body_all)
         # -- CEI / reentrancy: external call before later state write
-        if f.calls and f.writes and not f.non_reentrant:
-            first_call = f.calls[0]
+        # (phase-6's richer state-after-call finding supersedes it)
+        # send()/ETH transfer() forward a 2300-gas stipend: a
+        # state-changing reentrant call is largely (not
+        # absolutely) priced out, so stipend-only CEI is medium,
+        # not high (Hermes FP kill-test).
+        _eff_calls = [c for c in f.calls
+                      if c[0] not in ("send", "transfer")]
+        _cei_calls = _eff_calls or f.calls
+        if _cei_calls and f.writes and not f.non_reentrant and not any(
+                _i[0] == "deep-reentrancy-cei" for _i in _p6):
+            first_call = _cei_calls[0]
             later = [w for w in f.writes if w[1] > first_call[1]]
             if later:
-                sev = "high" if first_call[0] in ("call", "send",
-                                                   "transfer") else "medium"
+                sev = "high" if first_call[0] == "call" else "medium"
                 add(("cei", c.name, f.name),
                     "deep-reentrancy-cei",
                     f"Deep audit: {f.name}() makes an external call "
@@ -3547,6 +4035,9 @@ def _deep_audit_impl(src):
                 ev, _why, _fix, f.line, f.end_line)
         for _sid, _title, _sev, _conf, _why, _fix in _phase5_issues(
                 c, f, body_all):
+            add((_sid, c.name, f.name), _sid, _title, _sev, _conf,
+                ev, _why, _fix, f.line, f.end_line)
+        for _sid, _title, _sev, _conf, _why, _fix in _p6:
             add((_sid, c.name, f.name), _sid, _title, _sev, _conf,
                 ev, _why, _fix, f.line, f.end_line)
         if re.search(r"ecrecover\s*\(|ECDSA\.recover|tryRecover",
@@ -5852,6 +6343,63 @@ def _deep_audit_move_impl(src, aptos=False):
     for f in fns:
         body = f.body_all
         _pt = _move_param_types(f)
+        # amount/coin unbound: public entry takes an amount and
+        # splits/transfers/mints from shared/global state with no
+        # assert binding amount to a recorded balance/entitlement
+        # and no capability (Move amount-validation miss class).
+        if f.public and not f.guarded:
+            _amt = [n for n, ty in _pt.items()
+                    if re.search(r"amount|value|qty|quantity", n, re.I)
+                    and re.search(r"u64|u128|u256", ty)]
+            _shared_src = bool(re.search(
+                r"&\s*mut\s+\w*(Pool|Vault|State|Registry|Treasury"
+                r"(?!Cap)|Bank|Reserve)", f.params)) or bool(
+                re.search(r"borrow_global_mut|move_from", body))
+            _value_out = bool(re.search(
+                r"coin::(split|take|extract|mint|transfer)|"
+                r"balance::(split|take)|transfer::(public_)?transfer",
+                body))
+            _bound = bool(re.search(
+                r"assert!\s*\([^)]*(?:amount|value|qty)[^)]*"
+                r"(?:<=|<|==)[^)]*(?:balance|value\s*\(|shares|"
+                r"entitlement|claimable|owed|deposited|recorded)|"
+                r"assert!\s*\([^)]*(?:balance|shares|entitlement|"
+                r"claimable|owed|deposited)[^)]*(?:>=|>)",
+                body, re.I))
+            _own_coin_src = bool(re.search(
+                r"coin::split\s*\(\s*&?\s*(?:mut\s+)?(\w+)",
+                body)) and not _shared_src
+            # Aptos own-vault: borrow_global_mut at the signer's
+            # own address is the caller's own balance, not pooled.
+            _signer_alias2 = set(re.findall(
+                r"let\s+(?:mut\s+)?([A-Za-z_]\w*)\s*"
+                r"(?::[^=]+)?=\s*signer::address_of\s*\(", body))
+            if re.search(r"borrow_global(?:_mut)?\s*<[^>]+>\s*"
+                         r"\(\s*signer::address_of", body) or any(
+                    re.search(r"borrow_global(?:_mut)?\s*<[^>]+>"
+                              r"\s*\(\s*" + re.escape(_a) + r"\b",
+                              body) for _a in _signer_alias2):
+                _own_coin_src = True
+            if _amt and _shared_src and _value_out and not _bound \
+                    and not _own_coin_src:
+                add(("move-amount-unbound", f.name),
+                    "deep-move-amount-unbound",
+                    f"Deep audit: {f.name}() moves caller-chosen "
+                    f"amount '{_amt[0]}' from shared/global state "
+                    "with no balance/entitlement bound",
+                    "high", "medium", f.header,
+                    "Structural check: a public entry function "
+                    "takes the amount as a parameter and "
+                    "splits/transfers/mints it out of shared or "
+                    "global state, with no capability and no "
+                    "assert binding the amount to the caller's "
+                    "recorded balance/share/entitlement — the "
+                    "caller names their own payout (Move "
+                    "amount/coin input-validation class).",
+                    "assert!(amount <= recorded_balance(sender), "
+                    "EInsufficient);\n// decrement the recorded "
+                    "balance before splitting/transferring, or "
+                    "require a capability parameter.")
         # witness by reference / create_currency outside init
         if re.search(r"coin::create_currency|create_currency\s*<", body) \
                 and f.name != "init":
@@ -6514,6 +7062,50 @@ def _deep_audit_ton_impl(src):
             "every transfer.",
             "require(ctx.value >= forward_ton_amount + fees, \"value\");",
             _src_line(_fwd.start()), _src_line(_fwd.start()))
+    # sender/amount unbound: value handler credits/swaps/pays on a
+    # parsed amount/op without binding the sender to the expected
+    # jetton wallet/pool or the amount to value actually received
+    # (TON sender/amount miss class).
+    for f in fns:
+        if not f.public or f.guarded:
+            continue
+        _b = f.body_all
+        if not re.search(r"send_raw_message|nativeSendMessage|"
+                         r"\bsend\s*\(", _b):
+            continue
+        if not re.search(r"swap|transfer|claim|withdraw|pool|"
+                         r"liquidity|jetton|exchange", f.name + _b,
+                         re.I):
+            continue
+        if not re.search(r"amount|jetton_amount|amount_in|"
+                         r"msg_value|ctx\.value", _b, re.I):
+            continue
+        if re.search(r"(?:msg_value|ctx\.value|amount\w*)\s*"
+                     r"(?:>=|<=|>|<)\s*\w|throw_unless\s*\([^;]*"
+                     r"amount|require\s*\([^)]*amount|"
+                     r"equal_slices\s*\([^)]*sender|"
+                     r"throw_unless\s*\([^;]*(?:balance|reserve)|"
+                     r"require\s*\([^)]*(?:balance|reserve)", _b,
+                     re.I):
+            continue
+        add(("ton-sender-amount", f.name),
+            "deep-ton-sender-amount-unbound",
+            f"Deep audit: handler {f.name} sends value on a "
+            "parsed amount/op with no sender or amount binding",
+            "high", "medium", f.header,
+            "Structural check: this handler moves TON/jettons "
+            "based on amount/op fields parsed from the incoming "
+            "message, but never binds the sender to the expected "
+            "jetton wallet/pool address nor the credited amount "
+            "to value actually received — a forged transfer "
+            "notification from any sender can claim/swap against "
+            "the pool (TON sender/amount input-validation class).",
+            ";; verify sender == expected jetton wallet (derived "
+            "from master + owner) and amount <= value received "
+            "before crediting/swapping:\n"
+            "throw_unless(401, equal_slices(sender_address, "
+            "jetton_wallet));")
+        break
     # async class (bench phase 11): state updated after an outbound
     # send in the same handler — TON messages are asynchronous, a
     # bounced/queued reply can re-enter before the update is the
@@ -6958,6 +7550,37 @@ def _deep_audit_soroban_impl(src):
                 "if amount <= 0 { panic!(\"amount must be "
                 "positive\"); }",
                 f.line, f.end_line)
+        # 7b. claim/withdraw amount unbound: amount parameter paid
+        # out with auth only on the recipient/self and no recorded
+        # balance/entitlement bound (host auth-binding class).
+        if re.match(r"claim|withdraw|redeem|distribute", f.name) \
+                and re.search(r"\bamount\s*:\s*i128", f.params) \
+                and re.search(r"\.transfer\s*\(|\.mint\s*\(",
+                              body) and not re.search(
+                    r"amount\s*(?:<=|<)\s*\w|balance|entitlement|"
+                    r"claimable|storage\(\)[^;]*\.get", body, re.I):
+            _stored_admin = bool(re.search(
+                r"let\s+(\w+)\s*(?::[^=]+)?=[^;]*storage\(\)"
+                r"[^;]*\.get\b[^;]*;\s*\1\.require_auth\s*\(",
+                body, re.S))
+            if not _stored_admin:
+                add(("soroban-amount-unbound", f.name),
+                    "deep-soroban-amount-unbound",
+                    f"Deep audit: {f.name}() pays caller-chosen "
+                    "amount with no recorded-balance bound and no "
+                    "stored-admin auth",
+                    "high", "medium", f.header,
+                    "Structural check: the payout amount is a "
+                    "parameter, authorization (if any) binds only "
+                    "the recipient/caller, and nothing checks the "
+                    "amount against a recorded balance/entitlement "
+                    "— the caller names their own payout (Soroban "
+                    "auth/amount binding class).",
+                    "let bal: i128 = env.storage().persistent()"
+                    ".get(&DataKey::Balance(user.clone()))"
+                    ".unwrap_or(0);\n"
+                    "assert!(amount > 0 && amount <= bal);\n"
+                    "// decrement recorded balance before transfer")
         # 8. __check_auth without nonce/domain (custom account)
         if f.name == "__check_auth" and \
                 not re.search(r"nonce|domain|contract_address|"

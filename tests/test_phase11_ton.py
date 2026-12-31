@@ -18,7 +18,7 @@ class TestPhase11Ton(unittest.TestCase):
     def test_benchmark_pairs(self):
         r = ton_benchmark_run()
         self.assertEqual((r["TP"], r["FN"], r["FP"], r["TN"]),
-                         (11, 0, 0, 8))
+                         (12, 0, 0, 9))
 
     def test_quantum_unguarded_upgrade_active_cap(self):
         src = ("() recv_internal(int b, int v, cell f, slice body) "

@@ -93,6 +93,16 @@ PAIRS = [
   qzids),
 ]
 
+PAIRS += [
+ ("zec-transparent-value-unchecked",
+  "deep-zec-transparent-value-unchecked",
+  ZEC + 'fn f(mut value_balance: i64, amount: u64) -> i64 { '
+        'value_balance += amount as i64; value_balance }\n',
+  ZEC + 'fn f(value_balance: i64, amount: i64) -> Option<i64> { '
+        'value_balance.checked_add(amount) }\n',
+  zids),
+]
+
 QPAIRS = [
  ("quantum-evm-upgrade-single-key", "xlayer",
   HDR + ' function upgradeTo(address i) public onlyOwner {} }\n'),

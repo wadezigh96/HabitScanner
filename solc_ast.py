@@ -34,6 +34,7 @@ import glob
 import hashlib
 import json
 import os
+import re
 import platform
 import shutil
 import subprocess
@@ -521,6 +522,30 @@ def analyze(src, compiler=None):
             def is_tainted(n):
                 return bool(_refs(n or {}) & tainted)
 
+            # Allowlist gate: require(allowedTargets[target]) with a
+            # tainted index, before the call, pins the target even
+            # though no sender guard exists (router/facet shape).
+            allowlist_offsets = []
+            for n in nodes:
+                if n.get("nodeType") == "FunctionCall" and \
+                        (n.get("expression") or {}).get("name") in \
+                        ("require", "assert"):
+                    for a in n.get("arguments") or []:
+                        for x in _walk(a):
+                            if x.get("nodeType") != "IndexAccess":
+                                continue
+                            _base = _refs(x.get("baseExpression")
+                                          or {}) & set(state_vars)
+                            _names = " ".join(
+                                state_vars[i].get("name") or ""
+                                for i in _base)
+                            if _base and re.search(
+                                    r"allowed|allowlist|whitelist|"
+                                    r"approved|registered|facets|"
+                                    r"targets|routers", _names, re.I) \
+                                    and is_tainted(
+                                        x.get("indexExpression")):
+                                allowlist_offsets.append(_off(n))
             fname = fn.get("name") or fn.get("kind") or "function"
             for n in nodes:
                 # State writes (resolved declaration).
@@ -588,6 +613,8 @@ def analyze(src, compiler=None):
                                 a.get("nodeType") == "Literal" and
                                 not a.get("value") for a in args))
                         if not enforced and not empty_data and \
+                                not any(o < _off(n)
+                                        for o in allowlist_offsets) and \
                                 (is_tainted(target) or
                                  any(is_tainted(a) for a in args)):
                             add("ast-taint-arbitrary-call",

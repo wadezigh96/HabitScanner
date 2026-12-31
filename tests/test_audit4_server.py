@@ -299,8 +299,11 @@ class GarbageAndSecret(unittest.TestCase):
             self.assertIn("unrecognized-source", ids(r), fn.__name__)
 
     def test_wrong_language_unscored(self):
+        # Solidity pasted as Rust is rerouted to the Solidity
+        # scanner (holdout6 Tron-as-rust 100/A): scanned and
+        # labelled solidity, never a zero-finding Rust A.
         r = app.scan_rust(SOL + "function mint() public {} }")
-        self.assertIsNone(r["score"])
+        self.assertEqual(r["kind"], "solidity")
         r = app.scan_solidity("pub fn mint() { let x = 1; }")
         self.assertIsNone(r["score"])
 

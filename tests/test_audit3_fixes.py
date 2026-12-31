@@ -21,38 +21,38 @@ def F(fid, sev, conf="high"):
 
 class ScoreCalibration(unittest.TestCase):
     def test_critical_caps_grade_d(self):
-        r = app.summarize("x", [F("c", "critical", "low")])
+        r = app.summarize("evm", [F("c", "critical", "low")])
         self.assertLessEqual(r["score"], 54)
         self.assertIn(r["grade"], ("D", "F"))
 
     def test_high_caps_grade_c(self):
-        r = app.summarize("x", [F("h", "high", "low")])
+        r = app.summarize("evm", [F("h", "high", "low")])
         self.assertLessEqual(r["score"], 74)
 
     def test_info_never_deducts(self):
-        r = app.summarize("x", [F("immutable", "info"), F("fixed", "info")])
+        r = app.summarize("evm", [F("immutable", "info"), F("fixed", "info")])
         self.assertEqual(r["score"], 100)
 
     def test_confidence_weights_penalty(self):
-        hi = app.summarize("x", [F("h", "high", "high")])["score"]
-        lo = app.summarize("x", [F("h", "high", "low")])["score"]
+        hi = app.summarize("evm", [F("h", "high", "high")])["score"]
+        lo = app.summarize("evm", [F("h", "high", "low")])["score"]
         self.assertLess(hi, lo)
 
     def test_truncation_after_scoring(self):
         many = [F("c%d" % i, "critical") for i in range(300)]
-        r = app.summarize("x", many)
+        r = app.summarize("evm", many)
         self.assertEqual(r["counts"]["critical"], 300)
         self.assertEqual(len(r["findings"]), app.MAX_FINDINGS)
         self.assertEqual(r["meta"]["findings_total"], 300)
 
     def test_coverage_label_and_untrusted_note(self):
-        r = app.summarize("x", [F("source-unavailable", "medium")])
+        r = app.summarize("evm", [F("source-unavailable", "medium")])
         self.assertIn("address-only", r["meta"]["coverage"])
         self.assertIn("untrusted", r["meta"]["untrusted_data_note"])
         self.assertEqual(r["meta"]["version"], app.VERSION)
 
     def test_partial_caps_and_not_cached(self):
-        r = app.summarize("x", [F("coverage-unverified", "medium")])
+        r = app.summarize("evm", [F("coverage-unverified", "medium")])
         self.assertLessEqual(r["score"], 74)
         self.assertIn("coverage-unverified", app.PARTIAL_IDS)
 

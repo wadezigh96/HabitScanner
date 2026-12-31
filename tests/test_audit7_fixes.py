@@ -25,10 +25,10 @@ def CR(verdict, fid="x", line=1, **kw):
 
 class TestVerdictScoring(unittest.TestCase):
     def test_confirmed_heavier_blocked_lighter(self):
-        base = app.summarize("x", [F()])["score"]
-        conf = app.summarize("x", [F()], {"cockroach": CR("confirmed")})
-        blocked = app.summarize("x", [F()], {"cockroach": CR("blocked")})
-        incon = app.summarize("x", [F()],
+        base = app.summarize("evm", [F()])["score"]
+        conf = app.summarize("evm", [F()], {"cockroach": CR("confirmed")})
+        blocked = app.summarize("evm", [F()], {"cockroach": CR("blocked")})
+        incon = app.summarize("evm", [F()],
                               {"cockroach": CR("inconclusive")})
         self.assertLess(conf["score"], base)
         self.assertGreater(blocked["score"], base)
@@ -42,22 +42,22 @@ class TestVerdictScoring(unittest.TestCase):
             {"finding_id": "x", "source_line": 1, "verdict": "blocked"},
             {"finding_id": "x", "source_line": 1,
              "verdict": "confirmed"}]}
-        r = app.summarize("x", [F()], {"cockroach": cr})
+        r = app.summarize("evm", [F()], {"cockroach": cr})
         self.assertEqual(r["findings"][0]["cockroach_verdict"],
                          "confirmed")
 
     def test_unmatched_chain_confirmed_penalised_probe_not(self):
-        base = app.summarize("x", [F(sev="low")])["score"]
-        chain = app.summarize("x", [F(sev="low")], {"cockroach": {
+        base = app.summarize("evm", [F(sev="low")])["score"]
+        chain = app.summarize("evm", [F(sev="low")], {"cockroach": {
             "results": [{"finding_id": None, "verdict": "confirmed",
                          "chain": ["acquire", "mint"]}]}})
-        probe = app.summarize("x", [F(sev="low")], {"cockroach": {
+        probe = app.summarize("evm", [F(sev="low")], {"cockroach": {
             "results": [{"finding_id": None, "verdict": "confirmed"}]}})
         self.assertLess(chain["score"], base)
         self.assertEqual(probe["score"], base)
 
     def test_grade_cap_still_applies_when_blocked(self):
-        r = app.summarize("x", [F(sev="critical")],
+        r = app.summarize("evm", [F(sev="critical")],
                           {"cockroach": CR("blocked")})
         self.assertLessEqual(r["score"], 54)
 

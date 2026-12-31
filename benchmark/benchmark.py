@@ -328,6 +328,60 @@ contract W { mapping(address => uint256) public balanceOf;
     balanceOf[msg.sender] -= wad;
     msg.sender.transfer(wad);
   } }"""),
+    # --- holdout6 miss classes (general shapes) ---
+    ("reentrancy", "token-out-then-debt-write", True, HEAD + """
+contract V { mapping(address=>uint) public debt;
+  mapping(address=>uint) public collateral; IERC20 token;
+  function borrow(uint amount) external {
+    require(collateral[msg.sender] >= amount);
+    token.transfer(msg.sender, amount);
+    debt[msg.sender] += amount; } }
+interface IERC20 { function transfer(address,uint) external
+  returns (bool); }"""),
+    ("claim-unbound", "claim-amount-unbound", True, HEAD + """
+contract D { IERC20 token; mapping(address=>bool) claimed;
+  function claim(uint256 amount) external {
+    require(!claimed[msg.sender]); claimed[msg.sender] = true;
+    token.transfer(msg.sender, amount); } }
+interface IERC20 { function transfer(address,uint) external
+  returns (bool); }"""),
+    ("claim-unbound", "claim-recorded-safe", False, HEAD + """
+contract D { IERC20 token; mapping(address=>uint) claimable;
+  function claim(uint256 amount) external {
+    require(amount <= claimable[msg.sender]);
+    claimable[msg.sender] -= amount;
+    token.transfer(msg.sender, amount); } }
+interface IERC20 { function transfer(address,uint) external
+  returns (bool); }"""),
+    ("router-target", "facet-approve-call-unvalidated", True, HEAD + """
+contract Facet { struct SwapData { address callTo; address approveTo;
+    bytes callData; uint amount; } IERC20 token;
+  function swap(SwapData calldata d) external {
+    token.approve(d.approveTo, d.amount);
+    (bool ok,) = d.callTo.call(d.callData); require(ok); } }
+interface IERC20 { function approve(address,uint) external
+  returns (bool); }"""),
+    ("router-target", "facet-allowlisted-safe", False, HEAD + """
+contract Facet { struct SwapData { address callTo; address approveTo;
+    bytes callData; uint amount; } IERC20 token;
+  mapping(address=>bool) allowedTarget;
+  function swap(SwapData calldata d) external {
+    require(allowedTarget[d.callTo]);
+    require(allowedTarget[d.approveTo]);
+    token.approve(d.approveTo, d.amount);
+    (bool ok,) = d.callTo.call(d.callData); require(ok); } }
+interface IERC20 { function approve(address,uint) external
+  returns (bool); }"""),
+    ("spot-oracle", "spot-reserves-borrow", True, HEAD + """
+contract L { IPair pair; mapping(address=>uint) collateral;
+  mapping(address=>uint) debt;
+  function borrow(uint amount) external {
+    (uint r0, uint r1,) = pair.getReserves();
+    uint price = r1 * 1e18 / r0;
+    require(collateral[msg.sender] * price >= amount);
+    debt[msg.sender] += amount; } }
+interface IPair { function getReserves() external view
+  returns (uint,uint,uint); }"""),
 ]
 
 

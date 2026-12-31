@@ -12,7 +12,7 @@ class DeepMove(unittest.TestCase):
     def test_benchmark_pairs(self):
         r = _mb.run()
         self.assertEqual((r["FN"], r["FP"]), (0, 0), r["rows"])
-        self.assertEqual(r["TP"], 8)
+        self.assertEqual(r["TP"], 9)
 
 
 class QuantumMove(unittest.TestCase):
