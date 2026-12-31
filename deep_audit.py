@@ -4452,7 +4452,7 @@ def _deep_audit_impl(src):
                            for _v, _p, cat in f.writes) or bool(re.search(
             r"\b(total|supply|minted)\w*\s*\+=", body_all, re.I))
         proof = bool(re.search(
-            r"msg\.value|ecrecover|ECDSA|merkle|Merkle|proof|claimable|"
+            r"msg\.value|msg\.tokenvalue|ecrecover|ECDSA|merkle|Merkle|proof|claimable|"
             r"allowlist|whitelist|_spendAllowance|transferFrom|"
             r"safeTransferFrom", body_all))
         if (not f.guarded and id(f) not in bypass_replace
@@ -4478,6 +4478,8 @@ def _deep_audit_impl(src):
 
         # -- payable function that credits/mints but ignores msg.value
         if (f.payable and "msg.value" not in body_all
+                and "msg.tokenvalue" not in body_all
+                and "msg.tokenid" not in body_all
                 and (credits or is_mint or re.match(
                     r"buy|mint|purchase|claim", f.name))
                 and f.name not in ("receive", "fallback")):
@@ -6427,6 +6429,19 @@ def _deep_audit_rust_impl(src):
             is_withdraw = False
             f.actions.discard("mint")
             f.actions.discard("withdraw")
+        # Soroban debit-auth (phase-B): transfer(&from, ...) with
+        # from.require_auth() before it is the debited account
+        # consenting to its own debit -- self-service, not an
+        # unguarded withdraw. require_auth on a DIFFERENT party
+        # (recipient/admin param) does not suppress: the debited
+        # account never consented (debit-auth mismatch stays).
+        if is_withdraw:
+            _debit = re.search(r"\.transfer\s*\(\s*&(\w+)\s*,", body)
+            if _debit and re.search(
+                    rf"\b{_debit.group(1)}\.require_auth"
+                    r"(?:_for_args)?\s*\(", body[:_debit.start()]):
+                is_withdraw = False
+                f.actions.discard("withdraw")
         if f.guarded:
             continue
         ev = f.header
@@ -8158,6 +8173,21 @@ def _deep_audit_soroban_impl(src):
                                      "account", "owner_of") and \
                     not re.search(r"admin|upgrade|mint|clawback|"
                                   r"pause|set_\w+", f.name, re.I)
+                # Bounded own-claim (phase-B): recipient.require_auth
+                # + amount asserted <= stored balance keyed by that
+                # same recipient + transfer TO that recipient is
+                # genuine self-service, not a fake admin guard. The
+                # unbounded variant still fires (and amount-unbound).
+                if not self_service and p in ("recipient", "to",
+                                              "claimer", "beneficiary"):
+                    _bounded = bool(re.search(
+                        rf"get\s*\(\s*&{p}\b", body)) and bool(
+                        re.search(r"assert!?\s*\([^;]*amount\s*<=",
+                                  body)) and bool(re.search(
+                        rf"\.transfer\s*\([^;]*&{p}\s*,", body))
+                    self_service = _bounded and not re.search(
+                        r"admin|upgrade|mint|clawback|pause|set_\w+",
+                        f.name, re.I)
                 if not self_service:
                     add(("soroban-fake-auth", f.name),
                         "deep-soroban-fake-require-auth",

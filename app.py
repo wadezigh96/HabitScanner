@@ -79,6 +79,103 @@ PARTIAL_IDS = {"authority-unverified", "coverage-unverified",
                "proxy-impl-unverified", "proxy-initialize-unverified",
                "aptos-no-package-registry"}
 SEV_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
+CONF_ORDER = {"high": 0, "medium": 1, "low": 2}
+# Root-cause alias groups (phase-B precision): the same bug reported
+# by a chain-specific deep detector, a generic deep detector and/or a
+# regex detector at the same locus is ONE finding, not a stack.
+# First id is the primary (most specific); the rest are recorded on
+# the primary as "aliases" and in meta.alias_suppressed, never
+# silently lost. Locus-scoped: members must share a line (or carry
+# no line, the generic-marker shape) so distinct sites never merge.
+_ALIAS_GROUPS = (
+    ("deep-soroban-unguarded-upgrade", "soroban-unguarded-upgrade",
+     "deep-rust-unguarded-upgrade-authority",
+     "soroban-missing-require-auth"),
+    ("deep-soroban-transfer-from-unauthenticated",
+     "deep-rust-unguarded-withdraw", "soroban-missing-require-auth"),
+    ("deep-soroban-fake-require-auth", "deep-rust-unguarded-withdraw",
+     "soroban-missing-require-auth"),
+    ("deep-soroban-reinitialize", "deep-rust-reinitialize"),
+    ("deep-near-fake-predecessor-guard",
+     "deep-rust-unguarded-withdraw", "near-unchecked-predecessor",
+     "near-no-predecessor-check"),
+    ("deep-tron-block-randomness", "timestamp-randomness",
+     "weak-randomness"),
+    ("deep-tron-tx-origin-auth", "deep-auth-bypass-weak-guard",
+     "tx-origin"),
+    ("deep-tron-ecrecover-no-domain", "deep-signature-replay"),
+    ("deep-rust-close-recipient", "close-no-authority"),
+    ("deep-rust-authority-not-signer", "deep-rust-unguarded-withdraw"),
+    ("deep-unguarded-delegatecall", "deep-router-target-unvalidated",
+     "ast-taint-arbitrary-call"),
+    ("deep-unprotected-initialize", "ast-taint-config-write"),
+)
+
+
+def _rank_key(f):
+    """Severity, then confidence, then line, then id: a
+    high-confidence high outranks a low-confidence high at an
+    earlier line (phase-B rank hygiene)."""
+    return (SEV_ORDER.get(f["severity"], 9),
+            CONF_ORDER.get(f.get("confidence"), 1),
+            f.get("line") or 0, f["id"])
+
+
+def _alias_dedupe(findings):
+    """Collapse same-locus root-cause alias stacks. Returns
+    (kept, suppressed_ids)."""
+    suppressed, drop = [], set()
+    by_id = {}
+    for f in findings:
+        by_id.setdefault(f["id"], []).append(f)
+    for group in _ALIAS_GROUPS:
+        primaries = by_id.get(group[0]) or []
+        if not primaries:
+            continue
+        for alias_id in group[1:]:
+            for cand in by_id.get(alias_id) or []:
+                if id(cand) in drop:
+                    continue
+                for primary in primaries:
+                    if id(primary) in drop or primary is cand:
+                        continue
+                    pl, cl = primary.get("line"), cand.get("line")
+                    if pl and cl and pl != cl:
+                        continue
+                    drop.add(id(cand))
+                    suppressed.append(cand["id"])
+                    primary.setdefault("aliases", [])
+                    if cand["id"] not in primary["aliases"]:
+                        primary["aliases"].append(cand["id"])
+                    break
+    # Generic NEAR marker: near-no-predecessor-check (no line) adds
+    # nothing beside a specific deep-near critical/high.
+    if any(f["id"].startswith("deep-near-")
+           and f["severity"] in ("critical", "high")
+           for f in findings):
+        for cand in by_id.get("near-no-predecessor-check") or []:
+            if id(cand) not in drop and not cand.get("line"):
+                drop.add(id(cand))
+                suppressed.append(cand["id"])
+    # ast-fake-guard beside a specific deep-unguarded-* critical/
+    # high at the same line is the same fake guard, twice.
+    for cand in by_id.get("ast-fake-guard") or []:
+        if id(cand) in drop:
+            continue
+        for other in findings:
+            if (other is not cand and id(other) not in drop
+                    and other["id"].startswith("deep-unguarded-")
+                    and other["severity"] in ("critical", "high")
+                    and other.get("line")
+                    and other.get("line") == cand.get("line")):
+                drop.add(id(cand))
+                suppressed.append(cand["id"])
+                other.setdefault("aliases", [])
+                if "ast-fake-guard" not in other["aliases"]:
+                    other["aliases"].append("ast-fake-guard")
+                break
+    kept = [f for f in findings if id(f) not in drop]
+    return kept, suppressed
 
 
 _HEX64_RE = re.compile(r"\b(?:0x)?[0-9a-fA-F]{64}\b")
@@ -210,6 +307,21 @@ def _validate_findings(findings):
     return findings
 
 
+def _unwrap_severity(unwraps):
+    """Phase-B: unwrap on stored admin/config (written at init,
+    idiomatic Soroban/CosmWasm) is low; unwrap that can meet
+    attacker-influenced input stays medium. Id retained either way."""
+    def _stored(ln):
+        return bool(re.search(
+            r"get\s*\(\s*&DataKey::|storage\(\)[^;]*\.get\s*\(|"
+            r"\b(CONFIG|ADMIN|STATE|OWNER)\.load\s*\(|"
+            r"\.get\s*\(\s*&\w*(admin|config|owner)",
+            ln, re.I))
+    if unwraps and all(_stored(ln) for _i, ln in unwraps):
+        return "low"
+    return "medium"
+
+
 def summarize(kind, findings, meta=None):
     findings = _validate_findings(list(findings))
     # Exact-duplicate dedupe BEFORE counts/score: concatenated
@@ -222,9 +334,12 @@ def summarize(kind, findings, meta=None):
         if _k in _seen0:
             continue
         _seen0.add(_k); _uniq.append(_f)
-    findings = sorted(_uniq, key=lambda f: (SEV_ORDER[f["severity"]], f["line"] or 0))
+    _uniq, _alias_suppressed = _alias_dedupe(_uniq)
+    findings = sorted(_uniq, key=_rank_key)
     meta = dict(meta or {})
     meta["duplicates_removed"] = _orig_n - len(_uniq)
+    if _alias_suppressed:
+        meta["alias_suppressed"] = _alias_suppressed
     # Score/caps/counts from ALL findings, then truncate for display.
     counts = {}
     for f in findings:
@@ -257,7 +372,7 @@ def summarize(kind, findings, meta=None):
         shown = sorted(
             _must + [x for x in findings
                      if id(x) not in _must_ids][:MAX_FINDINGS - len(_must)],
-            key=lambda f: (SEV_ORDER[f["severity"]], f["line"] or 0))
+            key=_rank_key)
     if any(f["id"] in UNSCORED_IDS for f in findings):
         return {"kind": kind, "score": None, "grade": "—", "counts": counts,
                 "findings": shown, "meta": meta, "disclaimer": DISCLAIMER}
@@ -963,6 +1078,18 @@ def scan_solidity(src):
         # call with no state touched is unproven, not a drain claim.
         _proven = bool(re.search(_write, _after)) or bool(
             re.search(r"balances?\[[^\]]{0,80}\]", _before))
+        # Phase-B noise diet (id retained, severity honest): CEI +
+        # gas-stipend transfer/send, or an unproven call behind an
+        # owner/allowlist guard, is low -- not the same medium as an
+        # unguarded CEI .call (cross-function risk, test-locked).
+        _guarded_ctx = bool(re.search(
+            r"onlyOwner|onlyAdmin|onlyRole|_checkOwner|_checkRole",
+            _head)) or bool(re.search(
+            r"require\s*\([^;]*(allowed|allowlist|whitelist)",
+            _before, re.I))
+        _low_noise = (_cei and bool(re.search(
+            r"\.(transfer|send)\s*\(", ln))) or (
+            not _proven and not _helper and _guarded_ctx)
         _cand = finding(
             "reentrancy-risk",
             "External call / value transfer without reentrancy guard"
@@ -972,7 +1099,7 @@ def scan_solidity(src):
                "" if _proven else
                " (unproven: no state write around the call)"),
             "high" if (_proven and not _cei and not _helper)
-            else "medium", "medium", ln,
+            else "low" if _low_noise else "medium", "medium", ln,
             ("State is written before this call (CEI), so the classic "
              "same-function drain looks blocked; cross-function "
              "reentrancy through other entry points is still possible "
@@ -994,8 +1121,8 @@ def scan_solidity(src):
             "    balances[msg.sender] = 0;          // effect first\n"
             "    (bool ok, ) = msg.sender.call{value: amt}(\"\");\n"
             "    require(ok, \"transfer failed\");\n}", i)
-        if _reent is None or (_reent["severity"] != "high"
-                              and _cand["severity"] == "high"):
+        if _reent is None or SEV_ORDER[_cand["severity"]] < \
+                SEV_ORDER[_reent["severity"]]:
             _reent = _cand
         if _reent["severity"] == "high":
             break
@@ -1306,7 +1433,18 @@ def scan_solidity(src):
             "// Use Chainlink VRF for randomness; timestamps only for coarse deadlines.", i))
     else:
         hits = find_lines(src, r"block\.timestamp")
-        if hits:
+        # Phase-B noise gate: deadline/staleness comparisons are the
+        # canonical safe use ("fine for deadlines" was firing low on
+        # exactly that, 9x on safe controls). Suppress when EVERY
+        # block.timestamp occurrence sits in a comparison; keep for
+        # assignment/arithmetic/precise-timing uses.
+        def _ts_deadline_only(line):
+            return bool(re.search(
+                r"block\.timestamp\s*(<=|>=|<|>|==|!=)|"
+                r"(<=|>=|<|>|==|!=)\s*block\.timestamp|"
+                r"block\.timestamp\s*-\s*\w+\s*(<=|>=|<|>)",
+                line))
+        if hits and not all(_ts_deadline_only(ln) for _i, ln in hits):
             i, ln = hits[0]
             f.append(finding("timestamp-dependence", "block.timestamp dependence",
                              "low", "medium", ln,
@@ -2043,7 +2181,7 @@ def scan_rust(src):
         i, ln = unwraps[0]
         f.append(finding("unwrap-in-program",
                          f"unwrap()/expect() in program code ({len(unwraps)} occurrence(s))",
-                         "medium", "high", ln,
+                         _unwrap_severity(unwraps), "high", ln,
                          "A panic aborts the transaction and can brick instructions on edge-case input.",
                          "// Propagate errors instead:\nlet v = value.ok_or(ErrorCode::InvalidInput)?;", i))
     # unsafe / transmute / raw pointers
@@ -2053,10 +2191,20 @@ def scan_rust(src):
                          "// Prefer safe parsing (try_from_slice / Anchor account types); "
                          "document every unsafe invariant.", i))
         break
-    # CPI without program id check
+    # CPI without program id check. A require_keys_eq!/assert_keys_eq!
+    # or program-id equality check anywhere before the invoke counts
+    # (phase-B: the old +-4-line window missed the canonical
+    # require_keys_eq!(target.key(), token::ID) guard above the
+    # Instruction construction and fired high on the safe control).
     for i, ln in find_lines(src, r"\binvoke(_signed)?\s*\("):
         window = "\n".join(_ls[max(0, i - 4):i + 2])
-        if "program_id" not in window and "CpiContext" not in window:
+        _before = "\n".join(_ls[:i])
+        _id_checked = bool(re.search(
+            r"require_keys_eq!|assert_keys_eq!|check_id\s*\(|"
+            r"\.key\(\)\s*==|==\s*[\w:]+::ID\b|program_id\s*==",
+            _before))
+        if not _id_checked and "program_id" not in window \
+                and "CpiContext" not in window:
             f.append(finding("cpi-unchecked", "CPI invoke without visible program-id check",
                              "high", "low", ln,
                              "Invoking an attacker-supplied program can drain accounts via fake CPI.",
@@ -3644,13 +3792,14 @@ def scan_near_source(src):
     # generic Rust hazards, same as Solana mode
     for i, ln in find_lines(src, r"\b(\w+)\s*(\+=|-=|\*=)\s*[\w\.\(\)]+;"):
         if "checked_" not in ln and "saturating_" not in ln and "wrapping_" not in ln:
-            money = bool(re.search(r"amount|balance|lamport|total|supply|fee|price|value|stake|reward",
-                                   ln, re.I))
+            # medium, not high: overflow-checks profile is not
+            # visible in pasted source (wrap vs panic unproven),
+            # same rationale as Anchor unchecked-arithmetic.
             f.append(finding("unchecked-arithmetic",
                              "Unchecked arithmetic (overflow wraps in release builds)",
-                             "high" if money else "medium", "medium", ln,
-                             "NEAR contracts build in release mode: overflow wraps silently "
-                             "instead of panicking.",
+                             "medium", "medium", ln,
+                             "Release builds wrap on overflow unless "
+                             "overflow-checks are enabled in the profile.",
                              "balance = balance.checked_add(amount).expect(\"overflow\");\n"
                              "// or use near_sdk::json_types::U128 with checked math", i))
             break
@@ -3659,7 +3808,7 @@ def scan_near_source(src):
         i, ln = unwraps[0]
         f.append(finding("unwrap-in-program",
                          f"unwrap()/expect()/panic! in contract code ({len(unwraps)} occurrence(s))",
-                         "medium", "high", ln,
+                         _unwrap_severity(unwraps), "high", ln,
                          "A panic aborts the call; on edge-case input it can brick methods "
                          "and strand attached deposits.",
                          "// Validate inputs and return early / refund instead of panicking "
@@ -4981,7 +5130,7 @@ def scan_zcash_source(src):
         i, ln = unwraps[0]
         f.append(finding("unwrap-in-program",
                          f"unwrap()/expect() in wallet/consensus code ({len(unwraps)} occurrence(s))",
-                         "medium", "high", ln,
+                         _unwrap_severity(unwraps), "high", ln,
                          "Network/peer input reaches these paths; a panic can "
                          "crash the wallet/node on crafted data.",
                          "// Propagate errors with `?` and typed error enums.", i))
@@ -5545,7 +5694,7 @@ def scan_soroban_source(src):
         f.append(finding(
             "unwrap-in-program",
             f"unwrap()/expect() in contract code ({len(unwraps)} occurrence(s))",
-            "medium", "high", ln,
+            _unwrap_severity(unwraps), "high", ln,
             "A panic traps the invocation and can brick functions on "
             "edge-case input or missing storage entries.",
             "// Return a contract error instead:\n"
@@ -5553,13 +5702,13 @@ def scan_soroban_source(src):
             "    .ok_or(Error::NotInitialized)?;", i))
     for i, ln in find_lines(src, r"\b(\w+)\s*(\+=|-=|\*=)\s*[\w\.\(\)]+;"):
         if "checked_" not in ln and "saturating_" not in ln:
-            money = bool(re.search(
-                r"amount|balance|total|supply|fee|price|value|stake|reward",
-                ln, re.I))
+            # medium, not high: overflow-checks profile is not
+            # visible in pasted source (wrap vs panic unproven),
+            # same rationale as Anchor unchecked-arithmetic.
             f.append(finding(
                 "unchecked-arithmetic",
                 "Unchecked arithmetic (overflow wraps in release builds)",
-                "high" if money else "medium", "medium", ln,
+                "medium", "medium", ln,
                 "Release Wasm builds wrap on overflow unless overflow "
                 "checks are enabled in the profile.",
                 "balance = balance.checked_add(amount)\n"
@@ -6025,20 +6174,20 @@ def scan_cosmwasm_source(src):
         f.append(finding(
             "unwrap-in-program",
             f"unwrap()/expect() in contract code ({len(unwraps)} occurrence(s))",
-            "medium", "high", ln,
+            _unwrap_severity(unwraps), "high", ln,
             "A panic traps the execution and can brick messages on "
             "edge-case input or missing storage entries.",
             "// Propagate errors with `?` and typed ContractError instead.",
             i))
     for i, ln in find_lines(src, r"\b(\w+)\s*(\+=|-=|\*=)\s*[\w\.\(\)]+;"):
         if "checked_" not in ln and "saturating_" not in ln:
-            money = bool(re.search(
-                r"amount|balance|total|supply|fee|price|value|stake|reward",
-                ln, re.I))
+            # medium, not high: overflow-checks profile is not
+            # visible in pasted source (wrap vs panic unproven),
+            # same rationale as Anchor unchecked-arithmetic.
             f.append(finding(
                 "unchecked-arithmetic",
                 "Unchecked arithmetic (overflow wraps in release builds)",
-                "high" if money else "medium", "medium", ln,
+                "medium", "medium", ln,
                 "Release Wasm builds wrap on overflow unless overflow "
                 "checks are enabled; Uint128/Uint256 checked_* methods "
                 "exist for exactly this.",

@@ -10,13 +10,14 @@ and a fix for each one.**
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/)
 [![Dependencies: none](https://img.shields.io/badge/dependencies-none%20(stdlib%20only)-brightgreen.svg)](#quick-start)
-[![Tests: 696](https://img.shields.io/badge/tests-748%20passing-brightgreen.svg)](#testing)
+[![Tests: 696](https://img.shields.io/badge/tests-811%20passing-brightgreen.svg)](#testing)
 [![Version 1.8.0](https://img.shields.io/badge/version-1.8.0-orange.svg)](CHANGELOG.md)
 [![M8ven Score](https://m8ven.ai/badge/mcp/wadezigh96-habitscanner-tgnmg8?v=33fc27894c7df19784f651fb508e92ff)](https://m8ven.ai/mcp/wadezigh96-habitscanner-tgnmg8?s=readme)
 
 **[Live demo](https://habitscanner.onrender.com)** ·
 **[MCP endpoint](https://habitscanner.onrender.com/mcp)** ·
 [Scoring](docs/SCORING.md) ·
+[Precision](docs/PRECISION.md) ·
 [Architecture](docs/ARCHITECTURE.md) ·
 [Changelog](CHANGELOG.md)
 
@@ -396,7 +397,8 @@ static/index.html       Mobile-first web UI (grouped tabs, deep links)
 assets/logo.svg         Logo
 docs/ARCHITECTURE.md    Request flow, upstreams, cache, rate limits
 docs/SCORING.md         Score, grade caps, coverage, no-score rules
-tests/                  748 unittest tests (mocked upstreams, no network)
+docs/PRECISION.md       Noise/precision metric, safe-control adjudication
+tests/                  811 unittest tests (mocked upstreams, no network)
 CHANGELOG.md            Release history
 .github/workflows/      CI test workflow (see Testing)
 ```
@@ -404,7 +406,7 @@ CHANGELOG.md            Release history
 ## Testing
 
 ```bash
-python3 -m unittest discover -s tests -v   # 748 tests
+python3 -m unittest discover -s tests -v   # 811 tests
 ```
 
 Tests mock every upstream — no network, no keys. A GitHub Actions

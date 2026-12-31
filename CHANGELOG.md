@@ -1,6 +1,26 @@
 # Changelog
 
 ## Unreleased
+- Phase-B noise/precision (811 tests): measured findings/scan and
+  critical/high noise over all seeded safe controls + corpus
+  (166 safe / 181 vulnerable scans, `benchmark/precision.py`,
+  metric in docs/PRECISION.md). Safe findings/scan 0.663 -> 0.584,
+  safe critical/high 15 -> 6 (0.090 -> 0.036/scan); remaining 6
+  adjudicated 4 true positives + 2 by-design quantum exposures,
+  adjudicated FP crit/high 9 -> 0. Vulnerable findings 353 -> 326
+  by root-cause alias dedupe (suppressed ids recorded in
+  `aliases`/`meta.alias_suppressed`, locus-scoped), target-class
+  FN/FP 0/0 in all 9 benchmarks, corpus103 50/50 + 53/53 retained.
+  Gates: unchecked-arithmetic harmonized to medium
+  (NEAR/Soroban/CosmWasm), CPI require_keys_eq recognized,
+  Soroban debit-auth + bounded own-claim self-service, Tron
+  msg.tokenvalue value handling, deadline-only timestamp low
+  suppressed, CEI transfer/send + guarded unproven reentrancy
+  low, stored-admin unwrap low. Rank: severity, confidence, line.
+  Hermes (Simular Box, DeepSeek Flash) adjudicated in 3 slices,
+  spend $0.012448442 estimated, box hibernated verified; one
+  bench verdict rejected on verification (TON bounced-credit is
+  a true positive in the receive handler, kept).
 - Holdout #6 miss-class fixes (769 tests): general detectors only,
   no incident names/addresses. EVM phase-6: state-write-after-
   external-call reentrancy (outbound transfer/call/safe-mint/
