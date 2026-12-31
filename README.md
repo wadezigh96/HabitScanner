@@ -242,6 +242,8 @@ python3 cli.py scan --kind rust --file lib.rs --no-color
 cat Token.sol | python3 cli.py scan --kind solidity --file -
 python3 cli.py quantum --source lib.rs        # Quantum Exposure Graph + Q-Score
 python3 cli.py quantum --source lib.rs --json
+python3 cli.py quantum --dialect move --source vault.move  # Move Q-Score
+python3 cli.py cockroach-move --demo         # Move cockroach scaffold/local test
 ```
 
 `quantum` scores Solana Rust/Anchor source for quantum exposure:

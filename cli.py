@@ -31,6 +31,8 @@ import poc_generator
 import cockroach_fork
 import cockroach_solana
 import quantum_solana
+import quantum_move
+import cockroach_move
 
 ADDRESS_KINDS = {
     "evm": "EVM contract address (use --chain)",
@@ -237,6 +239,23 @@ def _cmd_cockroach_solana(args):
     return 0 if out.get("tier") == "L3" else 3
 
 
+def _cmd_cockroach_move(args):
+    if args.demo:
+        out = cockroach_move.execute_demo()
+    elif args.plan:
+        with open(args.plan, encoding="utf-8") as fh:
+            plan, errs = cockroach_move.parse_hermes_plan(fh.read())
+        if plan is None:
+            print("invalid plan: " + "; ".join(errs), file=sys.stderr)
+            return 2
+        out = cockroach_move.execute_plan(plan, package_dir=args.package_dir)
+    else:
+        print("error: --demo or --plan required", file=sys.stderr)
+        return 2
+    print(json.dumps(out, indent=2))
+    return 0 if out.get("tier") == "L3" else 3
+
+
 def _cmd_quantum(args):
     try:
         source = _read_source(args.source)
@@ -249,7 +268,9 @@ def _cmd_quantum(args):
               file=sys.stderr)
         return 2
     try:
-        result = quantum_solana.scan_quantum(source)
+        result = quantum_move.scan_quantum_move(source, args.dialect) \
+            if args.dialect in ("move", "sui", "aptos") \
+            else quantum_solana.scan_quantum(source)
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
@@ -258,7 +279,7 @@ def _cmd_quantum(args):
         return 0
     color = _use_color(args.no_color, sys.stdout)
     lines = [_paint(
-        f"HabitScanner {app.VERSION} — quantum-solana "
+        f"HabitScanner {app.VERSION} — quantum-{args.dialect} "
         f"(Quantum Exposure Graph)", _BOLD, color),
         _paint(f"Q-Score: {result['q_score']}/100  "
                f"Grade: {result['grade']} "
@@ -475,6 +496,9 @@ def build_parser():
                         "Q-Score for Solana Rust/Anchor source "
                         "(readiness only, separate from the "
                         "security score)")
+    qs.add_argument("--dialect", default="solana",
+                    choices=["solana", "move", "sui", "aptos"],
+                    help="source dialect (default solana)")
     qs.add_argument("--source", required=True,
                     help="Rust source file ('-' = stdin)")
     qs.add_argument("--json", action="store_true",
@@ -482,6 +506,15 @@ def build_parser():
     qs.add_argument("--no-color", action="store_true",
                     help="disable ANSI colors (also: NO_COLOR env)")
     qs.set_defaults(func=_cmd_quantum)
+
+    cm = sub.add_parser("cockroach-move", help="Move cockroach plan "
+                        "-> local sui/aptos move test; L3 only if "
+                        "exploit passes + negative control fails "
+                        "(scaffold + honest unavailable without CLI)")
+    cm.add_argument("--demo", action="store_true")
+    cm.add_argument("--plan", default=None)
+    cm.add_argument("--package-dir", default=None)
+    cm.set_defaults(func=_cmd_cockroach_move)
 
     kinds = sub.add_parser("kinds", help="list scan kinds and EVM chains")
     kinds.set_defaults(func=_cmd_kinds)

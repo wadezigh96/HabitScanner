@@ -1,6 +1,22 @@
 # Changelog
 
 ## Unreleased
+- Phase-10 Move/Sui/Aptos parity + quantum Move: deep detectors
+  cap-copy (drop-only cap still guards), hot-potato drop/store/key
+  with outflow, witness reuse/create_currency outside init,
+  upgrade authorization without UpgradeCap, shared/frozen cap,
+  cap transfer unchecked, dynamic-field unchecked, Aptos signer
+  unchecked/tautology/signer-cap leak, shared pooled object with
+  no version/access field. `quantum_move.py` Quantum Exposure
+  Graph + Q-Score Move variant (UpgradeCap/TreasuryCap/AdminCap
+  holder-key exposure grouped once at max, shared/frozen cap
+  active capped 49, signer authority, curve/zkLogin value gates,
+  hash truncation, HNDL, immutable/multisig/PQ credits; readiness
+  only, never quantum-proof). CLI `quantum --dialect move|sui|aptos`,
+  `cockroach-move --demo|--plan` (Move test scaffold, local
+  sui/aptos CLI execution only, honest L2 unavailable without
+  CLI/package, L3 only exploit pass + negative control).
+  Seeded pairs `benchmark/move_benchmark.py` TP8/FN0/FP0/TN6.
 - Phase-9 Quantum Exposure Graph + Q-Score for Solana source
   (662 tests): `quantum_solana.py` with 12 detectors
   (keypair upgrade/mint/freeze + Token-2022 authorities,

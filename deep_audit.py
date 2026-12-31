@@ -5251,9 +5251,10 @@ def _deep_audit_move_impl(src, aptos=False):
             stripped):
         name, abilities = m.group(1), m.group(2) or ""
         if name.endswith("Cap"):
-            if re.search(r"\b(copy|drop)\b", abilities):
-                # copyable/droppable "cap" can be fabricated by
-                # anyone — not a capability (audit-4)
+            if re.search(r"\bcopy\b", abilities):
+                # copyable "cap" can be duplicated by anyone —
+                # not a capability. Drop-only still guards
+                # (destroyable is not forgeable, phase 10 bench).
                 cap_types.discard(name)
             else:
                 cap_types.add(name)
@@ -5498,6 +5499,214 @@ def _deep_audit_move_impl(src, aptos=False):
                         "/* ... */) { /* ... */ }",
                         f.line, f.end_line)
                 break
+
+    # ---- Phase 10 deep Move: capability/witness/hot-potato/shared/
+    # upgrade/signer classes. Each requires the dangerous shape,
+    # with the safe idiom as suppressor.
+    _structs = {}
+    for _m in re.finditer(
+            r"struct\s+([A-Za-z_]\w*)\s*(?:<[^>{]*>)?\s*"
+            r"(?:has\s+([^{;]+))?(?:\{([^}]*)\})?", stripped):
+        _structs[_m.group(1)] = ((_m.group(2) or "").strip(),
+                                 _m.group(3) or "", _m.start())
+    for _name, (_abil, _fields, _pos) in _structs.items():
+        _ln = lines.no(_pos)
+        if _name.endswith("Cap") and re.search(r"\bcopy\b", _abil):
+            add(("move-cap-abil", _name), "deep-move-cap-copy-drop",
+                f"Deep audit: {_name} has copy — a duplicable "
+                "capability", "critical", "high", _name,
+                "A capability with copy can be duplicated and with "
+                "drop discarded/recreated by generic code; it "
+                "authorizes whoever constructs it, so cap-gated "
+                "functions gate nothing.",
+                f"struct {_name} has key {{ id: UID }}  // no copy/drop",
+                _ln, _ln)
+        if re.search(r"Receipt|Promise|HotPotato|FlashLoan", _name) \
+                and re.search(r"\b(drop|store|key)\b", _abil) \
+                and re.search(r"flash|borrow|balance::split|"
+                              r"coin::take|withdraw", stripped, re.I):
+            add(("move-hotpotato", _name), "deep-move-hot-potato-drop",
+                f"Deep audit: {_name} has drop/store/key — hot "
+                "potato can be discarded", "high", "high", _name,
+                "Hot-potato receipts must have NO abilities so the "
+                "borrower is forced to repay/settle in the same "
+                "transaction; drop/store lets them walk away.",
+                f"struct {_name} {{ amount: u64 }}  // no abilities",
+                _ln, _ln)
+        if re.search(r"SignerCapability", _fields) and \
+                re.search(r"\bstore\b", _abil):
+            add(("move-signer-cap-store", _name),
+                "deep-move-signer-capability-stored",
+                f"Deep audit: {_name} stores a SignerCapability "
+                "with store ability", "high", "medium", _name,
+                "A stored, transferable signer capability is a "
+                "standing impersonation key for the resource "
+                "account; anyone obtaining the object signs as it.",
+                "// Keep SignerCapability in a key-only resource "
+                "with no public extraction path.", _ln, _ln)
+    for f in fns:
+        body = f.body_all
+        _pt = _move_param_types(f)
+        # witness by reference / create_currency outside init
+        if re.search(r"coin::create_currency|create_currency\s*<", body) \
+                and f.name != "init":
+            add(("move-witness", f.name), "deep-move-witness-reuse",
+                f"Deep audit: {f.name}() creates currency outside "
+                "init — witness not one-time", "critical", "high",
+                f.header,
+                "One-time-witness currency creation belongs in "
+                "private init with the OTW type; a callable "
+                "create_currency lets anyone re-issue the coin type "
+                "and seize TreasuryCap.",
+                "fun init(witness: COIN, ctx: &mut TxContext) { "
+                "coin::create_currency(witness, ...) }",
+                f.line, f.end_line)
+        _wit_ref = [n for n, t in _pt.items()
+                    if re.fullmatch(r"&\s*(?:mut\s+)?[A-Z][A-Z0-9_]+",
+                                    t.strip())]
+        if f.public and _wit_ref and re.search(
+                r"coin::mint|create_currency|TreasuryCap", body):
+            add(("move-witness-ref", f.name), "deep-move-witness-reuse",
+                f"Deep audit: {f.name}() takes witness by reference "
+                "and mints — witness reusable", "critical", "medium",
+                f.header,
+                "A witness passed by &reference is not consumed; "
+                "the same witness authorizes minting repeatedly.",
+                "// Take the witness by value so it is consumed once.",
+                f.line, f.end_line)
+        # upgrade authorization without cap
+        if f.public and not f.guarded and re.search(
+                r"package::authorize_upgrade|authorize_upgrade\s*\(|"
+                r"commit_upgrade\s*\(", body) and not any(
+                "UpgradeCap" in t for t in _pt.values()):
+            add(("move-upgrade", f.name),
+                "deep-move-upgrade-cap-exposed",
+                f"Deep audit: {f.name}() authorizes upgrade without "
+                "UpgradeCap", "critical", "high", f.header,
+                "Upgrade authorization reachable without presenting "
+                "the UpgradeCap lets anyone replace package code.",
+                "public entry fun upgrade(cap: &mut UpgradeCap, "
+                "...) { package::authorize_upgrade(cap, ...) }",
+                f.line, f.end_line)
+        # cap handed to caller-chosen recipient by value
+        if f.public and not f.guarded:
+            for _n, _t in _pt.items():
+                if re.search(r"\b\w*Cap\b", _t) and not _t.strip(
+                        ).startswith("&") and re.search(
+                        r"transfer::(public_)?transfer\s*\(\s*"
+                        + re.escape(_n) + r"\b", body):
+                    add(("move-cap-leak", f.name),
+                        "deep-move-cap-transfer-unchecked",
+                        f"Deep audit: {f.name}() transfers a "
+                        "capability by value to a caller-chosen "
+                        "recipient", "high", "medium", f.header,
+                        "Moving a cap to an address parameter in an "
+                        "unguarded entry function is a cap giveaway "
+                        "path if the cap can be sourced from shared/"
+                        "pooled state.",
+                        "// Gate cap transfers behind an existing cap "
+                        "or hardcode the multisig recipient.",
+                        f.line, f.end_line)
+                    break
+        # dynamic field borrow_mut with caller key moving value
+        if f.public and not f.guarded and re.search(
+                r"dynamic_(field|object_field)::borrow_mut", body) \
+                and re.search(r"coin|balance|transfer", body, re.I) \
+                and any(re.search(r"vector<u8>|String|address", t)
+                        for t in _pt.values()):
+            add(("move-dynfield", f.name),
+                "deep-move-dynamic-field-unchecked",
+                f"Deep audit: {f.name}() borrow_mut dynamic field "
+                "by caller-supplied key and moves value",
+                "high", "medium", f.header,
+                "Caller-chosen dynamic-field keys reach other "
+                "users' entries; without a cap/owner check this "
+                "is cross-account value access.",
+                "// Derive the key from tx_context::sender(ctx) or "
+                "require a capability.", f.line, f.end_line)
+        # Aptos signer present but never checked, privileged action
+        if aptos and f.public and re.search(r"\bsigner\b", f.params) \
+                and not re.search(r"signer::address_of", body) \
+                and re.search(r"borrow_global_mut|move_from|"
+                              r"coin::transfer|::mint\s*\(", body) \
+                and not f.guarded:
+            add(("move-signer-unchecked", f.name),
+                "deep-move-signer-unchecked",
+                f"Deep audit: {f.name}() takes signer but never "
+                "checks its address while acting on global state",
+                "high", "high", f.header,
+                "Any signer passes; borrow_global_mut/move_from at "
+                "module state then acts for an arbitrary caller.",
+                "assert!(signer::address_of(s) == @admin, ENotAdmin);",
+                f.line, f.end_line)
+        # shared object with pooled balance, no version/access field
+        if re.search(r"transfer::(public_)?share_object\s*\(", body):
+            for _sn, (_sa, _sf, _sp) in _structs.items():
+                if re.search(r"Balance|Coin", _sf) and _sn in body \
+                        and not re.search(r"version|admin|owner|cap",
+                                          _sf, re.I):
+                    add(("move-shared-pool", _sn),
+                        "deep-move-shared-object-unguarded",
+                        f"Deep audit: shared {_sn} holds pooled "
+                        "balance with no version/access field",
+                        "medium", "medium", f.header,
+                        "A shared pooled object without version or "
+                        "access fields cannot be safely upgraded or "
+                        "paused; every entry function is the only "
+                        "line of defense.",
+                        "// Add version: u64 + admin cap checks on "
+                        "every mutating entry function.",
+                        f.line, f.end_line)
+                    break
+
+
+    for f in fns:
+        body = f.body_all
+        _m = re.search(r"transfer::(public_)?(share|freeze)_object\s*\("
+                       r"[^;]{0,200}?(\w*Cap)\b", body, re.S)
+        if _m and _m.group(3) != "UpgradeCap":
+            add(("move-cap-shared", f.name, _m.group(3)),
+                "deep-move-cap-shared-frozen",
+                f"Deep audit: {_m.group(3)} is "
+                f"{'shared' if _m.group(2)=='share' else 'frozen'} "
+                "— anyone can present it", "critical", "high",
+                f.header,
+                "A shared/frozen capability can be passed by any "
+                "caller, so every cap-gated function is "
+                "permissionless. (Frozen UpgradeCap is immutable, "
+                "excluded.)",
+                "// Keep caps address-owned, ideally multisig.",
+                f.line, f.end_line)
+        if aptos and f.public and re.search(
+                r"create_signer_with_capability|MintRef|BurnRef|"
+                r"TransferRef|ExtendRef", body) and not f.guarded:
+            add(("move-signer-cap-leak", f.name),
+                "deep-aptos-signer-cap-leak",
+                f"Deep audit: {f.name}() uses signer/object "
+                "capability refs without a signer check",
+                "critical", "high", f.header,
+                "Anyone can act as the module/object through the "
+                "stored capability.",
+                "assert!(signer::address_of(s) == @admin, ENotAdmin);",
+                f.line, f.end_line)
+        if aptos and f.public:
+            _pt2 = _move_param_types(f)
+            _addr_params = [n for n, t in _pt2.items()
+                            if t.strip() == "address"]
+            for _ap in _addr_params:
+                if re.search(r"signer::address_of\s*\([^)]*\)\s*==\s*"
+                             + re.escape(_ap) + r"\b", body):
+                    add(("move-signer-tautology", f.name),
+                        "deep-aptos-signer-tautology",
+                        f"Deep audit: {f.name}() compares signer to "
+                        "caller-supplied address parameter",
+                        "high", "high", f.header,
+                        "The caller chooses the address, so the check "
+                        "binds nobody — a false guard.",
+                        "assert!(signer::address_of(s) == @admin, "
+                        "ENotAdmin);", f.line, f.end_line)
+                    break
+
     units = len(re.findall(r"\bmodule\b", stripped))
     meta = _g_meta("aptos-move" if aptos else "sui-move", "module(s)",
                    units, fns, findings,
