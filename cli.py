@@ -6,6 +6,8 @@ Examples:
   python3 cli.py scan --kind tron --address TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t
   python3 cli.py scan --kind evm --chain base --address 0x... --json
   python3 cli.py scan --kind solidity --file Token.sol
+  python3 cli.py scan --kind solidity --file Pool.sol --file Vault.sol --entry Pool.sol
+  python3 cli.py scan --kind solidity --dir contracts/ --entry contracts/Pool.sol
 
 Exit codes: 0 = scan completed with a score, 2 = bad input,
 3 = unscored (nothing could actually be checked: not found, wrong
@@ -120,6 +122,16 @@ def format_human(result, color=False, width=None, max_findings=None):
             f"{da.get('access_matrix_total', len(_am))} sensitive public "
             f"({_unguarded} unguarded in shown matrix), "
             f"{da.get('fund_flow_total', 0)} fund-outflow")
+    bundle = meta.get("bundle") or {}
+    if bundle:
+        _cc = bundle.get("cross_contract") or {}
+        lines.append(
+            f"Bundle: {len(bundle.get('files') or [])} file(s), "
+            f"entry {bundle.get('entry')}, "
+            f"{len(bundle.get('unresolved_local') or [])} unresolved "
+            f"local import(s), "
+            f"{len(bundle.get('external_imports') or [])} external, "
+            f"{_cc.get('edges_total', 0)} cross-contract call(s)")
     cr = meta.get("cockroach") or {}
     if cr.get("summary"):
         _s = cr["summary"]
@@ -141,7 +153,11 @@ def format_human(result, color=False, width=None, max_findings=None):
         head = f"[{i}] {sev.upper()}"
         if f.get("confidence"):
             head += f" ({f['confidence']} confidence)"
-        if f.get("line"):
+        if f.get("file"):
+            head += f" {f['file']}"
+            if f.get("line"):
+                head += f":{f['line']}"
+        elif f.get("line"):
             head += f" line {f['line']}"
         head += f" — {f.get('title', f.get('id', ''))}"
         lines.append("")
@@ -435,12 +451,102 @@ def _cmd_kinds(_args):
     print("Address kinds (scan --kind KIND --address ADDR):")
     for kind, desc in ADDRESS_KINDS.items():
         print(f"  {kind:<14} {desc}")
-    print("\nSource kinds (scan --kind KIND --file PATH, '-' = stdin):")
+    print("\nSource kinds (scan --kind KIND --file PATH, '-' = stdin;")
+    print("repeat --file or use --dir DIR for a multi-file bundle):")
     for kind, desc in SOURCE_KINDS.items():
         print(f"  {kind:<14} {desc}")
     print("\nEVM chains (--chain, kind=evm only): "
           + ", ".join(app.CHAINS))
     return 0
+
+
+_BUNDLE_SKIP_DIRS = {".git", "node_modules", "out", "cache",
+                     "artifacts", "__pycache__"}
+
+
+def _bundle_path(path, root=None):
+    """Bundle-relative POSIX path for a CLI file argument."""
+    p = os.path.relpath(path, root) if root else path
+    p = p.replace(os.sep, "/")
+    while p.startswith("./"):
+        p = p[2:]
+    if p.startswith("../") or os.path.isabs(p):
+        # Outside the cwd/root: keep only the tail so the bundle
+        # path stays relative (imports then match by basename).
+        p = os.path.basename(p)
+    return p
+
+
+def _collect_bundle(args):
+    """--file (repeatable) + --dir -> [{path, source}] or raises
+    ValueError with a CLI-ready message. Directory walk is sorted,
+    symlink-safe, skips hidden/VCS/build dirs, and caps file count
+    before reading contents."""
+    import bundle as _bundle
+    entries = []  # (bundle_path, fs_path)
+    for path in args.file or []:
+        if path == "-":
+            raise ValueError("'-' (stdin) cannot be part of a "
+                             "multi-file bundle.")
+        entries.append((_bundle_path(path), path))
+    if args.dir:
+        if not os.path.isdir(args.dir):
+            raise ValueError(f"--dir is not a directory: {args.dir}")
+        found = []
+        for dirpath, dirnames, filenames in os.walk(
+                args.dir, followlinks=False):
+            dirnames[:] = sorted(
+                d for d in dirnames
+                if d not in _BUNDLE_SKIP_DIRS
+                and not d.startswith("."))
+            for name in sorted(filenames):
+                if name.lower().endswith(".sol"):
+                    found.append(os.path.join(dirpath, name))
+        if not found:
+            raise ValueError(f"no .sol files under --dir {args.dir}")
+        if len(entries) + len(found) > _bundle.MAX_BUNDLE_FILES:
+            raise ValueError(
+                f"bundle has {len(entries) + len(found)} files "
+                f"(max {_bundle.MAX_BUNDLE_FILES}); narrow --dir "
+                "or pass explicit --file arguments.")
+        entries += [(_bundle_path(p, args.dir), p) for p in found]
+    files, total = [], 0
+    for bundle_path, fs_path in entries:
+        try:
+            with open(fs_path, encoding="utf-8",
+                      errors="replace") as fh:
+                source = fh.read(app.MAX_SOURCE_CHARS + 1)
+        except OSError as exc:
+            raise ValueError(f"cannot read {fs_path}: "
+                             f"{exc.strerror or exc}")
+        if not source.strip():
+            raise ValueError(f"source file is empty: {fs_path}")
+        total += len(source)
+        if total > app.MAX_SOURCE_CHARS:
+            raise ValueError("bundle source too large "
+                             f"(max {app.MAX_SOURCE_CHARS} chars "
+                             "total).")
+        files.append({"path": bundle_path, "source": source})
+    entry = None
+    if args.entry:
+        # Accept the entry as given, relative to --dir, or as a
+        # bundle path; normalize_bundle validates membership.
+        cand = _bundle_path(args.entry, args.dir) if args.dir \
+            else _bundle_path(args.entry)
+        paths = {f["path"] for f in files}
+        if cand in paths:
+            entry = cand
+        elif _bundle_path(args.entry) in paths:
+            entry = _bundle_path(args.entry)
+        else:
+            # Unique basename match (--entry Pool.sol for
+            # contracts/Pool.sol); ambiguous stays an error from
+            # normalize_bundle, never a guess.
+            base = os.path.basename(args.entry)
+            hits = [p for p in paths
+                    if os.path.basename(p) == base]
+            entry = hits[0] if len(hits) == 1 else cand
+    return files, entry
 
 
 def _cmd_scan(args):
@@ -449,6 +555,10 @@ def _cmd_scan(args):
     # required-and-empty is exit 2, wrong-side-and-empty is ignored.
     address = (args.address or "").strip() or None
     if kind in ADDRESS_KINDS:
+        if args.dir or args.entry or args.remap:
+            print("error: --dir/--entry/--remap are for source "
+                  "kinds.", file=sys.stderr)
+            return 2
         if args.file:
             print(f"error: --file is for source kinds; {kind} needs "
                   "--address.", file=sys.stderr)
@@ -469,21 +579,40 @@ def _cmd_scan(args):
             print(f"error: --address is for address kinds; {kind} needs "
                   "--file.", file=sys.stderr)
             return 2
-        if not args.file:
+        if not args.file and not args.dir:
             print(f"error: --file is required for kind {kind} "
                   "('-' reads stdin).", file=sys.stderr)
             return 2
-        try:
-            source = _read_source(args.file)
-        except OSError as exc:
-            print(f"error: cannot read {args.file}: {exc.strerror or exc}",
-                  file=sys.stderr)
-            return 2
-        if not source.strip():
-            print("error: source is empty — nothing to scan.",
-                  file=sys.stderr)
-            return 2
-        payload = {"kind": kind, "source": source}
+        bundle_mode = bool(args.dir or args.entry or args.remap
+                           or len(args.file or []) > 1)
+        if bundle_mode:
+            if kind not in ("solidity", "tron_source"):
+                print("error: multi-file bundle is only supported "
+                      "for --kind solidity/tron_source.",
+                      file=sys.stderr)
+                return 2
+            try:
+                files, entry = _collect_bundle(args)
+            except ValueError as exc:
+                print(f"error: {exc}", file=sys.stderr)
+                return 2
+            payload = {"kind": kind, "files": files}
+            if entry:
+                payload["entry"] = entry
+            if args.remap:
+                payload["remappings"] = args.remap
+        else:
+            try:
+                source = _read_source(args.file[0])
+            except OSError as exc:
+                print(f"error: cannot read {args.file[0]}: "
+                      f"{exc.strerror or exc}", file=sys.stderr)
+                return 2
+            if not source.strip():
+                print("error: source is empty — nothing to scan.",
+                      file=sys.stderr)
+                return 2
+            payload = {"kind": kind, "source": source}
     try:
         # handle_scan logs one line to stderr; keep CLI output clean
         # unless --verbose. The log never contains address/source.
@@ -537,8 +666,23 @@ def build_parser():
     scan.add_argument("--chain", default="ethereum",
                       choices=sorted(app.CHAINS),
                       help="EVM chain for --kind evm (default: ethereum)")
-    scan.add_argument("--file",
-                      help="source file for source kinds ('-' = stdin)")
+    scan.add_argument("--file", action="append", default=None,
+                      metavar="PATH",
+                      help="source file for source kinds ('-' = "
+                           "stdin); repeat for a multi-file bundle "
+                           "(solidity/tron_source)")
+    scan.add_argument("--dir", default=None, metavar="DIR",
+                      help="scan every .sol file under DIR as a "
+                           "bundle (sorted; hidden/node_modules/"
+                           "build dirs skipped)")
+    scan.add_argument("--entry", default=None, metavar="PATH",
+                      help="bundle entry file (default: first "
+                           "--file, else first file in --dir)")
+    scan.add_argument("--remap", action="append", default=None,
+                      metavar="PREFIX=PATH",
+                      help="import remapping, e.g. "
+                           "--remap @openzeppelin/=lib/oz/ "
+                           "(repeatable)")
     scan.add_argument("--json", action="store_true",
                       help="machine-readable JSON output")
     scan.add_argument("--no-color", action="store_true",

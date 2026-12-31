@@ -508,6 +508,56 @@ TOOLS = [
                         "idempotentHint": True, "openWorldHint": True},
     },
     {
+        "name": "scan_solidity_bundle",
+        "title": "Scan multi-file Solidity bundle",
+        "description": (
+            "Scan a multi-file Solidity source bundle as one system: "
+            "files=[{path, source}] with optional entry path and "
+            "import remappings. Local imports are resolved inside "
+            "the bundle (missing local files = partial coverage; "
+            "external package imports like @openzeppelin/... are "
+            "recorded, never fetched). Findings carry file+line; "
+            "cross-contract basics flag unguarded entrypoints "
+            "driving privileged callees that trust a stored "
+            "caller-contract identity, reachable unguarded "
+            "privileged callees, and caller-controlled target/"
+            "calldata forwarding. Caps: 64 files, 1.2M chars "
+            "total. Pattern scanner, not an audit."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "files": {"type": "array", "minItems": 1,
+                          "maxItems": 64,
+                          "items": {"type": "object",
+                                    "properties": {
+                                        "path": {"type": "string"},
+                                        "source": {"type": "string"}},
+                                    "required": ["path", "source"],
+                                    "additionalProperties": False},
+                          "description": "Bundle files with relative .sol paths."},
+                "entry": {"type": "string",
+                          "description": "Entry file path (default: first file)."},
+                "remappings": {"type": "object",
+                               "additionalProperties": {"type": "string"},
+                               "description": "Import prefix remappings, e.g. {\"@openzeppelin/\": \"lib/oz/\"}."},
+            },
+            "required": ["files"],
+            "additionalProperties": False,
+        },
+        "outputSchema": {"type": "object", "properties": {
+            "kind": {"type": "string"},
+            "score": {"type": ["integer", "null"]},
+            "grade": {"type": "string"},
+            "counts": {"type": "object"},
+            "findings": {"type": "array", "items": {"type": "object"}},
+            "meta": {"type": "object"},
+            "disclaimer": {"type": "string"}},
+            "required": ["kind", "score", "grade", "counts", "findings"]},
+        "annotations": {"readOnlyHint": True, "destructiveHint": False,
+                        "idempotentHint": True, "openWorldHint": False},
+    },
+    {
         "name": "quantum_scan",
         "title": "Quantum Exposure Graph + Q-Score (source)",
         "description": (
@@ -579,6 +629,7 @@ _TOOL_ARGS = {
     "scan_solidity_source": {"source"}, "scan_rust_source": {"source"},
     "scan_move_source": {"source"},
     "quantum_scan": {"source", "dialect"},
+    "scan_solidity_bundle": {"files", "entry", "remappings"},
 }
 
 
@@ -619,6 +670,18 @@ def call_tool(name, args):
         return scanner.handle_scan(
             {"kind": _addr_tools[name],
              "address": _require_str(args, "address").strip()})
+    if name == "scan_solidity_bundle":
+        files = args.get("files")
+        if not isinstance(files, list) or not files:
+            raise ValueError("Missing or empty required argument: files")
+        payload = {"kind": "solidity", "files": files}
+        if args.get("entry") is not None:
+            if not isinstance(args["entry"], str):
+                raise ValueError("entry must be a string.")
+            payload["entry"] = args["entry"]
+        if args.get("remappings") is not None:
+            payload["remappings"] = args["remappings"]
+        return scanner.handle_scan(payload)
     if name in _src_tools:
         return scanner.handle_scan(
             {"kind": _src_tools[name], "source": _require_str(args, "source")})

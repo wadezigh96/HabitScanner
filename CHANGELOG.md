@@ -1,6 +1,27 @@
 # Changelog
 
 ## Unreleased
+- Phase-C cross-contract multi-file/imports (849 tests): Solidity
+  source bundles as one system across CLI (repeat `--file`, `--dir`,
+  `--entry`, `--remap`), HTTP API (`files`/`entry`/`remappings`,
+  source XOR files) and MCP (`scan_solidity_bundle`, 16 tools).
+  Import resolution inside the bundle only (relative, remapping
+  prefix, unique suffix/basename; ambiguous never guessed), cycles
+  reported, missing local imports = partial coverage, external
+  package imports recorded never fetched. Resolved files run the
+  existing single-file pipeline with findings mapped to file+line,
+  plus cross-contract basics: confused-deputy guard bypass
+  (unguarded entrypoint driving a privileged callee that trusts a
+  stored caller-contract identity; high only with caller-derived
+  args), reachable unguarded privileged callee (low), and
+  caller-controlled target/calldata taint to call/delegatecall.
+  Deep-audit guard propagation no longer crosses typed-receiver
+  external calls (`vault.mint(...)` cannot mark the caller
+  guarded). Single-file behavior unchanged. Hermes (Simular Box,
+  DeepSeek Flash) design/FP review incorporated (taint required
+  for high, fixed-target/role/view negatives, remap suffix match,
+  duplicate-contract ambiguity); spend $0.001919734 estimated,
+  box hibernated verified.
 - Phase-B noise/precision (811 tests): measured findings/scan and
   critical/high noise over all seeded safe controls + corpus
   (166 safe / 181 vulnerable scans, `benchmark/precision.py`,

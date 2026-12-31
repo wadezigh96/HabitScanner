@@ -11,10 +11,10 @@ VULN_RUST = ("use anchor_lang::prelude::*;\n#[program]\npub mod v {"
 
 SOURCE_TOOLS = {"scan_solidity_source", "scan_rust_source",
                 "scan_move_source", "scan_ton_source",
-                "quantum_scan"}
+                "scan_solidity_bundle", "quantum_scan"}
 
 def assert_complete_hints(case, tools):
-    case.assertEqual(len(tools), 15)
+    case.assertEqual(len(tools), 16)
     for t in tools:
         ann = t["annotations"]
         case.assertEqual(set(ann), {"readOnlyHint", "destructiveHint",
@@ -63,7 +63,7 @@ class Protocol(unittest.TestCase):
                           "scan_injective_contract",
                           "scan_ton_contract", "scan_ton_source",
                           "scan_aptos_contract", "scan_tron_contract",
-                          "quantum_scan"])
+                          "scan_solidity_bundle", "quantum_scan"])
         for t in tools:
             self.assertEqual(t["inputSchema"]["type"], "object")
             self.assertTrue(t["inputSchema"]["required"])

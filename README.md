@@ -10,7 +10,7 @@ and a fix for each one.**
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/)
 [![Dependencies: none](https://img.shields.io/badge/dependencies-none%20(stdlib%20only)-brightgreen.svg)](#quick-start)
-[![Tests: 696](https://img.shields.io/badge/tests-811%20passing-brightgreen.svg)](#testing)
+[![Tests: 696](https://img.shields.io/badge/tests-849%20passing-brightgreen.svg)](#testing)
 [![Version 1.8.0](https://img.shields.io/badge/version-1.8.0-orange.svg)](CHANGELOG.md)
 [![M8ven Score](https://m8ven.ai/badge/mcp/wadezigh96-habitscanner-tgnmg8?v=33fc27894c7df19784f651fb508e92ff)](https://m8ven.ai/mcp/wadezigh96-habitscanner-tgnmg8?s=readme)
 
@@ -118,7 +118,7 @@ third-party contract, or when reviewing code you inherited.
   source kinds (Solidity, Rust, NEAR Rust, Zcash Rust, Move, TON):
   16 scan kinds in total.
 - **Free, no sign-up, no API key.** Use the website, the CLI in
-  your terminal or CI, or the MCP server (15 tools) from your AI
+  your terminal or CI, or the MCP server (16 tools) from your AI
   agent.
 
 HabitScanner is still in its early stage. It is a scanner, **not an
@@ -142,7 +142,7 @@ is built the other way around:
   explorers; no account, no API key, no wallet connection.
 - **Fixes, not just flags.** Each finding explains the risk and shows
   a remediation snippet, so a developer can act on it directly.
-- **Agent-ready.** The same scanner is an MCP server (15 tools) for
+- **Agent-ready.** The same scanner is an MCP server (16 tools) for
   Claude, Codex, Grok, and other MCP clients — locally over stdio or
   remotely over HTTP.
 - **Zero dependencies.** Python standard library only. Clone, run,
@@ -239,6 +239,8 @@ python3 cli.py kinds        # list scan kinds + EVM chains
 python3 cli.py scan --kind tron --address TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t
 python3 cli.py scan --kind evm --chain base --address 0x... --json
 python3 cli.py scan --kind solidity --file Token.sol
+python3 cli.py scan --kind solidity --file Pool.sol --file Vault.sol --entry Pool.sol
+python3 cli.py scan --kind solidity --dir contracts/ --entry Pool.sol
 python3 cli.py scan --kind rust --file lib.rs --no-color
 cat Token.sol | python3 cli.py scan --kind solidity --file -
 python3 cli.py quantum --source lib.rs        # Quantum Exposure Graph + Q-Score
@@ -282,6 +284,24 @@ scan that analyzes zero functions (e.g. Vyper pasted as Solidity)
 caps at C, and library/math-only source caps at B: absence of
 patterns is never a clean A.
 
+Multi-file Solidity bundles (phase C): repeat `--file`, or `--dir`
+for a whole tree (sorted, hidden/`node_modules`/build dirs skipped,
+max 64 files / 1.2M chars total), with `--entry` and
+`--remap @openzeppelin/=lib/oz/` import remappings. Local imports
+resolve inside the bundle; a missing local file is partial coverage,
+external package imports are recorded in `meta.bundle` and never
+fetched. The resolved files run through the same single-file
+pipeline (findings carry `file` + per-file `line`), plus a
+cross-contract pass over typed receivers (`vault.mint(...)`,
+`IVault(v).withdraw(...)`, import aliases): unguarded entrypoints
+driving privileged callees that trust a stored caller-contract
+identity (confused deputy), reachable unguarded privileged callees,
+and caller-controlled target/calldata forwarding. The same bundle
+shape works over the HTTP API
+(`{"kind":"solidity","files":[{"path":"Pool.sol","source":"..."}],
+"entry":"Pool.sol"}`) and the MCP tool `scan_solidity_bundle`.
+Single-file scans are unchanged.
+
 Human output shows score/grade, coverage, findings by severity with a
 fix for each, and the not-an-audit disclaimer; `--json` prints the
 exact result object the web API returns. Exit codes: `0` scored,
@@ -322,12 +342,12 @@ Soroban / CosmWasm / Zcash flavors).
 ## Use it from your AI agent (MCP)
 
 `mcp_server.py` is an MCP server (stdlib only, JSON-RPC 2.0) with
-**15 tools**: `scan_evm_contract`, `scan_solana_program`,
+**16 tools**: `scan_evm_contract`, `scan_solana_program`,
 `scan_near_contract`, `scan_sui_package`, `scan_zcash_address`,
 `scan_stellar_contract`, `scan_injective_contract`,
 `scan_ton_contract`, `scan_aptos_contract`, `scan_tron_contract`,
 `scan_solidity_source`, `scan_rust_source`, `scan_move_source`,
-`scan_ton_source`, `quantum_scan`. It runs over stdio locally, and remotely over
+`scan_ton_source`, `scan_solidity_bundle`, `quantum_scan`. It runs over stdio locally, and remotely over
 Streamable HTTP at `POST /mcp` on the web app.
 
 **Claude Code** (local stdio, or remote with no clone):
@@ -391,6 +411,9 @@ score**. Full rules: [docs/SCORING.md](docs/SCORING.md).
 
 ```text
 app.py                  Web server, JSON API, all scanners and scoring
+bundle.py               Multi-file bundle input, import resolution,
+                        cross-contract call/guard/taint basics
+deep_audit.py           Structural per-function/cross-function analysis
 cli.py                  Command-line scanner (scan / kinds / version)
 mcp_server.py           MCP server (stdio + remote HTTP via app.py)
 static/index.html       Mobile-first web UI (grouped tabs, deep links)
@@ -398,7 +421,7 @@ assets/logo.svg         Logo
 docs/ARCHITECTURE.md    Request flow, upstreams, cache, rate limits
 docs/SCORING.md         Score, grade caps, coverage, no-score rules
 docs/PRECISION.md       Noise/precision metric, safe-control adjudication
-tests/                  811 unittest tests (mocked upstreams, no network)
+tests/                  849 unittest tests (mocked upstreams, no network)
 CHANGELOG.md            Release history
 .github/workflows/      CI test workflow (see Testing)
 ```
@@ -406,7 +429,7 @@ CHANGELOG.md            Release history
 ## Testing
 
 ```bash
-python3 -m unittest discover -s tests -v   # 811 tests
+python3 -m unittest discover -s tests -v   # 849 tests
 ```
 
 Tests mock every upstream — no network, no keys. A GitHub Actions

@@ -1639,6 +1639,7 @@ def _analyse_functions(contracts):
     _all_state_vars = set()
     for _c in contracts:
         _all_state_vars |= set(_c.state_vars)
+    _contract_names = {c.name for c in contracts}
     all_funcs = []
     for c in contracts:
         # A modifier DEFINED in this source must prove its guard in
@@ -1737,9 +1738,17 @@ def _analyse_functions(contracts):
                                     f.body))
             # qualified base calls: L2GatewayToken._initialize(...)
             # (this.foo() is an EXTERNAL self-call: msg.sender
-            # changes, so guards/writes must not propagate through it)
-            called |= set(re.findall(r"\.\s*([A-Za-z_]\w*)\s*\(",
-                                     f.body))
+            # changes, so guards/writes must not propagate through it).
+            # Phase C: a typed-receiver call (vault.mint(...)) is
+            # likewise an EXTERNAL cross-contract call -- the
+            # callee's guard must not propagate back and mark the
+            # caller guarded (confused-deputy shape), nor its writes
+            # count as the caller's. Only receivers that are contract
+            # names in this source (qualified base/library calls) or
+            # super count as internal.
+            called |= {nm for recv, nm in re.findall(
+                r"([A-Za-z_]\w*)\s*\.\s*([A-Za-z_]\w*)\s*\(", f.body)
+                if recv in _contract_names or recv == "super"}
             _this_only = set(re.findall(
                 r"this\s*\.\s*([A-Za-z_]\w*)\s*\(", f.body))
             called -= {nm for nm in _this_only

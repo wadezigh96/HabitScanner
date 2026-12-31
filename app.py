@@ -31,6 +31,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 ROOT = os.path.dirname(os.path.abspath(__file__))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
+import bundle as _bundle
 import cockroach_agent as _cockroach
 import deep_audit as _deep_audit
 import poc_generator as _poc
@@ -75,7 +76,7 @@ UNSCORED_IDS = {"empty", "not-found", "no-code", "api-unavailable",
 PARTIAL_IDS = {"authority-unverified", "coverage-unverified",
                "scan-timeout", "diamond-proxy", "diamond-facet-unverified",
                "owner-unknown",
-               "deep-audit-skipped",
+               "deep-audit-skipped", "bundle-unresolved-import",
                "proxy-impl-unverified", "proxy-initialize-unverified",
                "aptos-no-package-registry"}
 SEV_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
@@ -141,6 +142,11 @@ def _alias_dedupe(findings):
                         continue
                     pl, cl = primary.get("line"), cand.get("line")
                     if pl and cl and pl != cl:
+                        continue
+                    # Bundle findings: same line number in a
+                    # DIFFERENT file is a different locus.
+                    if primary.get("file") and cand.get("file") \
+                            and primary["file"] != cand["file"]:
                         continue
                     drop.add(id(cand))
                     suppressed.append(cand["id"])
@@ -330,7 +336,8 @@ def summarize(kind, findings, meta=None):
     _orig_n = len(findings)
     _seen0, _uniq = set(), []
     for _f in findings:
-        _k = (_f["id"], _f["title"], _f.get("evidence", ""))
+        _k = (_f["id"], _f["title"], _f.get("evidence", ""),
+              _f.get("file"))
         if _k in _seen0:
             continue
         _seen0.add(_k); _uniq.append(_f)
@@ -357,7 +364,7 @@ def summarize(kind, findings, meta=None):
     # score/counts above still use every finding.
     _seen, _deduped = set(), []
     for _f in findings:
-        _k = (_f["id"], _f["title"])
+        _k = (_f["id"], _f["title"], _f.get("file"))
         if _k in _seen:
             continue
         _seen.add(_k)
@@ -7549,6 +7556,95 @@ def scan_tron_source(src):
                      _with_cockroach(meta, src, f, "tron_source"))
 
 
+# ------------------------------------------------- phase C: bundles
+_BUNDLE_KINDS = {"solidity", "tron_source"}
+_ARBITRARY_CALL_IDS = {"arbitrary-call", "deep-arbitrary-call",
+                       "deep-router-target-unvalidated",
+                       "ast-taint-arbitrary-call"}
+
+
+def scan_bundle(files, entry=None, remappings=None, kind="solidity"):
+    """Multi-file Solidity bundle scan (phase C).
+
+    The resolved files are concatenated dependencies-first and run
+    through the SAME single-file pipeline (no forked detectors);
+    findings are then mapped back to file+line and a cross-contract
+    pass (bundle.cross_contract_pass) adds call/guard/taint basics
+    over typed receivers resolved across files. Unresolved local
+    imports label coverage partial; external package imports are
+    recorded in meta.bundle and never fetched. Raises ValueError
+    on bad bundle input (caps, paths, entry, remappings)."""
+    if kind not in _BUNDLE_KINDS:
+        raise ValueError("files bundle is only supported for "
+                         "solidity/tron_source kinds.")
+    files, entry = _bundle.normalize_bundle(files, entry,
+                                            MAX_SOURCE_CHARS)
+    remap = _bundle.normalize_remappings(remappings)
+    res = _bundle.resolve_bundle(files, entry, remap)
+    concat, line_map = _bundle.concatenate(files, res["order"])
+    base = scan_tron_source(concat) if kind == "tron_source" \
+        else scan_solidity(concat)
+    arbitrary_lines = {f["line"] for f in base["findings"]
+                       if f["id"] in _ARBITRARY_CALL_IDS
+                       and f.get("line")}
+    try:
+        cross, cross_meta = _bundle.cross_contract_pass(
+            concat, line_map, res["aliases"], arbitrary_lines)
+    except Exception:
+        cross, cross_meta = [], {"error": "cross-contract pass failed"}
+    findings = []
+    for f in base["findings"]:
+        f = dict(f)
+        if f.get("line"):
+            path, line = _bundle.map_line(line_map, f["line"])
+            if path:
+                f["file"], f["line"] = path, line
+        findings.append(f)
+    findings += cross + _bundle.bundle_findings(res)
+    meta = dict(base["meta"])
+    # Cockroach verdicts were produced over concatenated lines;
+    # remap them to file+line so they stay truthful in the bundle.
+    cr = meta.get("cockroach")
+    if isinstance(cr, dict) and isinstance(cr.get("results"), list):
+        cr = dict(cr)
+        results = []
+        for r in cr["results"]:
+            if isinstance(r, dict) and r.get("source_line"):
+                r = dict(r)
+                path, line = _bundle.map_line(line_map,
+                                              r["source_line"])
+                if path:
+                    r["source_file"], r["source_line"] = path, line
+            results.append(r)
+        cr["results"] = results
+        meta["cockroach"] = cr
+    meta["lines"] = sum(len(f["source"].splitlines()) for f in files)
+    meta["bundle"] = {
+        "entry": entry,
+        "files": [{"path": f["path"],
+                   "lines": len(f["source"].splitlines()),
+                   "chars": len(f["source"])} for f in files],
+        "order": res["order"],
+        "imports": res["imports"],
+        "unresolved_local": res["unresolved_local"],
+        "external_imports": res["external"],
+        "cycles": res["cycles"],
+        "remappings": remap,
+        "cross_contract": cross_meta,
+    }
+    if res["unresolved_local"]:
+        meta["coverage"] = ("partial (unresolved local imports: "
+                            + ", ".join(sorted(
+                                {i["spec"] for i in
+                                 res["unresolved_local"]})[:8])
+                            + ")")
+    if base["meta"].get("findings_truncated"):
+        meta["bundle"]["score_basis"] = (
+            "base findings truncated at display cap before merge; "
+            "score recomputed over shown + cross-contract findings")
+    return summarize(kind, findings, meta)
+
+
 # ------------------------------------------------------------------- server
 _ADDRESS_KINDS = {"evm", "solana", "near", "sui", "zcash", "stellar",
                   "injective", "ton", "aptos", "tron"}
@@ -7606,7 +7702,29 @@ def _validate_payload(payload):
             raise ValueError("source must be a string.")
         if src and len(src) > MAX_SOURCE_CHARS:
             raise ValueError(f"source too large (max {MAX_SOURCE_CHARS} chars).")
+        if payload.get("files") is not None:
+            if kind not in _BUNDLE_KINDS:
+                raise ValueError(
+                    "files bundle is only supported for "
+                    "solidity/tron_source kinds.")
+            if src:
+                raise ValueError(
+                    "pass either source or files, not both.")
+            # Full bundle validation up front (caps/paths/entry/
+            # remappings) so bad input fails before a worker slot.
+            _bundle.normalize_bundle(payload["files"],
+                                     payload.get("entry"),
+                                     MAX_SOURCE_CHARS)
+            _bundle.normalize_remappings(payload.get("remappings"))
+        elif payload.get("entry") is not None or \
+                payload.get("remappings") is not None:
+            raise ValueError("entry/remappings require files.")
     elif kind in _ADDRESS_KINDS:
+        if payload.get("files") is not None or \
+                payload.get("entry") is not None or \
+                payload.get("remappings") is not None:
+            raise ValueError(
+                "files/entry/remappings are for source kinds.")
         if kind == "evm" and payload.get("chain", "ethereum") not in CHAINS:
             raise ValueError(
                 f"Unsupported chain: {_echo(payload.get('chain'))}. "
@@ -7844,6 +7962,10 @@ def _handle_scan_uncached(payload, kind):
     if kind == "solana":
         return scan_solana_address((payload.get("address") or "").strip())
     if kind == "solidity":
+        if payload.get("files") is not None:
+            return scan_bundle(payload["files"],
+                               payload.get("entry"),
+                               payload.get("remappings"), "solidity")
         return scan_solidity(payload.get("source") or "")
     if kind == "rust":
         return scan_rust(payload.get("source") or "")
@@ -7872,6 +7994,11 @@ def _handle_scan_uncached(payload, kind):
     if kind == "tron":
         return scan_tron_address((payload.get("address") or "").strip())
     if kind == "tron_source":
+        if payload.get("files") is not None:
+            return scan_bundle(payload["files"],
+                               payload.get("entry"),
+                               payload.get("remappings"),
+                               "tron_source")
         return scan_tron_source(payload.get("source") or "")
     raise ValueError("Unknown scan kind.")
 
@@ -8109,6 +8236,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, json.dumps({
                 "ok": True, "version": VERSION, "chains": list(CHAINS),
                 "kinds": sorted(_ADDRESS_KINDS | _SOURCE_KINDS),
+                "bundle_kinds": sorted(_BUNDLE_KINDS),
                 "mcp": "/mcp",
                 "solc_ast": _solc_ast.compiler_status(),
                 "queues": {
