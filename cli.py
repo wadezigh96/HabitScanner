@@ -37,6 +37,8 @@ import quantum_ton
 import cockroach_ton
 import quantum_near
 import cockroach_near
+import quantum_soroban
+import cockroach_soroban
 
 ADDRESS_KINDS = {
     "evm": "EVM contract address (use --chain)",
@@ -294,6 +296,23 @@ def _cmd_cockroach_near(args):
     return 0 if out.get("tier") == "L3" else 3
 
 
+def _cmd_cockroach_soroban(args):
+    if args.demo:
+        out = cockroach_soroban.execute_demo()
+    elif args.plan:
+        with open(args.plan, encoding="utf-8") as fh:
+            plan, errs = cockroach_soroban.parse_hermes_plan(fh.read())
+        if plan is None:
+            print("invalid plan: " + "; ".join(errs), file=sys.stderr)
+            return 2
+        out = cockroach_soroban.execute_plan(plan)
+    else:
+        print("error: --demo or --plan required", file=sys.stderr)
+        return 2
+    print(json.dumps(out, indent=2))
+    return 0 if out.get("tier") == "L3" else 3
+
+
 def _cmd_quantum(args):
     try:
         source = _read_source(args.source)
@@ -312,6 +331,8 @@ def _cmd_quantum(args):
             if args.dialect == "ton" \
             else quantum_near.scan_quantum_near(source) \
             if args.dialect == "near" \
+            else quantum_soroban.scan_quantum_soroban(source) \
+            if args.dialect in ("soroban", "stellar") \
             else quantum_solana.scan_quantum(source)
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -539,7 +560,7 @@ def build_parser():
                         "(readiness only, separate from the "
                         "security score)")
     qs.add_argument("--dialect", default="solana",
-                    choices=["solana", "move", "sui", "aptos", "ton", "near"],
+                    choices=["solana", "move", "sui", "aptos", "ton", "near", "soroban", "stellar"],
                     help="source dialect (default solana)")
     qs.add_argument("--source", required=True,
                     help="Rust source file ('-' = stdin)")
@@ -576,6 +597,14 @@ def build_parser():
     cn.add_argument("--demo", action="store_true")
     cn.add_argument("--plan", default=None)
     cn.set_defaults(func=_cmd_cockroach_near)
+
+    cs = sub.add_parser("cockroach-soroban", help="Soroban cockroach "
+                        "plan -> local soroban-sdk unit execution; "
+                        "L3 only if attacker drains + guarded "
+                        "rejects + owner control succeeds")
+    cs.add_argument("--demo", action="store_true")
+    cs.add_argument("--plan", default=None)
+    cs.set_defaults(func=_cmd_cockroach_soroban)
 
     kinds = sub.add_parser("kinds", help="list scan kinds and EVM chains")
     kinds.set_defaults(func=_cmd_kinds)

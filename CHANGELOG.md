@@ -1,6 +1,21 @@
 # Changelog
 
 ## Unreleased
+- Phase-13 Soroban/Stellar parity + quantum Soroban: deep detectors
+  fake-require-auth (param auth, spender/self-service suppressed),
+  transfer-from-unauthenticated, reinitialize (__constructor
+  exempt, host runs once), unguarded-upgrade, arbitrary-invoke
+  (incl. typed Client::new), persistent-no-ttl, negative-amount,
+  check-auth payload-binding. `quantum_soroban.py` Quantum
+  Exposure Graph + Q-Score (upgrade/admin/issuer Ed25519 grouped
+  once, fake-auth/unguarded-upgrade active capped 49, contract-
+  address/no-upgrade/multisig/timelock/PQ credits; readiness
+  only). CLI `quantum --dialect soroban|stellar`,
+  `cockroach-soroban --demo|--plan`: soroban-sdk vault demo
+  executed via cargo test, auth mocked attacker-only (drain 4e9
+  vulnerable, guarded rejects, owner control) = L3 unit-proven
+  local only. Seeded pairs `benchmark/soroban_benchmark.py`
+  TP12/FN0/FP0/TN8 (seed, not holdout).
 - Phase-12 NEAR parity + quantum NEAR (681 tests): deep detectors
   fake-predecessor-guard (self-service keyed-state suppressed),
   callback-not-private, ft_on_transfer unchecked token predecessor,

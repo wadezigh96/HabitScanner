@@ -6480,3 +6480,189 @@ def _deep_audit_near_impl(src):
     meta = _g_meta("near-sdk", "contract(s)", units, fns, findings,
                    _partial_meta_extra(_total, _skipped))
     return findings, meta
+
+
+def deep_audit_soroban(src, deadline=None):
+    return _run_deep(_deep_audit_soroban_impl, src, deadline, "soroban")
+
+
+def _deep_audit_soroban_impl(src):
+    """Phase 13: deep soroban-sdk detectors. Binding-aware:
+    require_auth on a caller-supplied Address authenticates the
+    caller's own choice, not the stored admin."""
+    stripped = strip_comments_strings(src or "")
+    stripped, _macro_defs, _macro_unexp = _expand_rust_macros(stripped)
+    lines = _Lines(stripped)
+    fns = _rust_functions(stripped, lines)
+    fns, _total, _skipped = _cap_fns(fns)
+    _g_link(fns, _RUST_GUARD)
+    findings, seen = [], set()
+    if _skipped:
+        findings.append(_partial_finding(
+            f"{_skipped} of {_total} functions skipped "
+            f"(cap {MAX_FUNCTIONS_ANALYZED})"))
+
+    def add(key, *args, **kw):
+        if key not in seen:
+            seen.add(key)
+            findings.append(_finding(*args, **kw))
+
+    for f in fns:
+        if not f.public:
+            continue
+        body = f.body_all
+        params = set(_rust_param_names(f.params))
+        addr_params = set(re.findall(r"(\w+)\s*:\s*Address", f.params))
+        # 1. fake require_auth on parameter
+        for p in sorted(addr_params):
+            if re.search(rf"\b{p}\.require_auth(?:_for_args)?\s*\(",
+                         body) and not re.search(
+                    rf"==\s*{p}\b|\b{p}\s*==|assert_eq!\s*\([^;]*\b{p}\b",
+                    body):
+                # self-service: param is the account being acted
+                # on and value flows only to/from that param
+                self_service = p in ("from", "user", "caller", "spender",
+                                     "account", "owner_of") and \
+                    not re.search(r"admin|upgrade|mint|clawback|"
+                                  r"pause|set_\w+", f.name, re.I)
+                if not self_service:
+                    add(("soroban-fake-auth", f.name),
+                        "deep-soroban-fake-require-auth",
+                        f"Deep audit: {f.name}() calls require_auth "
+                        f"on caller-supplied parameter '{p}' — "
+                        "anyone passes their own address",
+                        "critical", "high", f.header,
+                        "Structural check: Soroban require_auth "
+                        "authenticates the address it is called on; "
+                        "on a parameter that is the caller's own "
+                        "choice, binding nobody. Soroban's "
+                        "fake-guard.",
+                        "let admin: Address = env.storage()"
+                        ".instance().get(&DataKey::Admin)"
+                        ".expect(\"not initialized\");\n"
+                        "admin.require_auth();",
+                        f.line, f.end_line)
+                break
+        # 2. token transfer from param without its require_auth
+        tm = re.search(r"\.transfer\s*\(\s*&(\w+)\s*,", body)
+        if tm and tm.group(1) in params and \
+                f"{tm.group(1)}.require_auth" not in body and \
+                "require_auth" not in body:
+            add(("soroban-transfer-from", f.name),
+                "deep-soroban-transfer-from-unauthenticated",
+                f"Deep audit: {f.name}() transfers from "
+                f"parameter '{tm.group(1)}' with no require_auth",
+                "critical", "high", f.header,
+                "Structural check: moving tokens out of a "
+                "caller-named account without that account's "
+                "require_auth lets anyone drain any holder who "
+                "approved/uses this contract path.",
+                f"{tm.group(1)}.require_auth();  // before transfer",
+                f.line, f.end_line)
+        # 3. re-initialize: initialize sets admin, no has-check
+        if re.match(r"initialize|init$", f.name) and \
+                re.search(r"storage\(\)\.(instance|persistent)\(\)"
+                          r"\.set\([^)]*(Admin|Owner)", body) and \
+                not re.search(r"\.has\s*\(|already|initialized",
+                              body, re.I):
+            add(("soroban-reinit", f.name),
+                "deep-soroban-reinitialize",
+                f"Deep audit: {f.name}() sets admin with no "
+                "already-initialized check — callable again",
+                "critical", "high", f.header,
+                "Structural check: Soroban initialize is an "
+                "ordinary public function; without a has() guard "
+                "anyone re-initializes and becomes admin.",
+                "if env.storage().instance().has(&DataKey::Admin) "
+                "{ panic!(\"already initialized\"); }",
+                f.line, f.end_line)
+        # 4. upgrade/deploy unguarded
+        if re.search(r"update_current_contract_wasm|"
+                     r"deploy_v2|upload_contract_wasm", body) and \
+                "require_auth" not in body:
+            add(("soroban-upgrade", f.name),
+                "deep-soroban-unguarded-upgrade",
+                f"Deep audit: {f.name}() upgrades/deploys wasm "
+                "with no require_auth in the function",
+                "critical", "high", f.header,
+                "Structural check: unguarded wasm upgrade is "
+                "full takeover of state and funds.",
+                "admin.require_auth();\nenv.deployer()"
+                ".update_current_contract_wasm(new_hash);",
+                f.line, f.end_line)
+        # 5. arbitrary invoke_contract target/fn from params
+        im = re.search(r"invoke_contract\s*(?:::<?[^>]*>)?\s*\(\s*&?(\w+)|"
+                       r"Client::new\s*\(\s*&?\w+\s*,\s*&?(\w+)",
+                       body)
+        if im:
+            im = type("M", (), {"group": lambda self, i=1, _m=im:
+                                _m.group(1) or _m.group(2)})()
+        if im and im.group(1) in params and \
+                not re.search(r"==|allowlist|whitelist|assert",
+                              body):
+            add(("soroban-invoke", f.name),
+                "deep-soroban-arbitrary-invoke",
+                f"Deep audit: {f.name}() invoke_contract to "
+                f"caller-supplied address '{im.group(1)}'",
+                "high", "medium", f.header,
+                "Structural check: the contract lends its "
+                "identity/auth context to an arbitrary callee; "
+                "sub-invocation auth can be abused against "
+                "tokens/admin paths that trust this contract.",
+                "// pin callee to stored/allowlisted address; "
+                "never invoke a parameter address",
+                f.line, f.end_line)
+        # 6. persistent storage without TTL extension (archival)
+        if re.search(r"storage\(\)\.persistent\(\)\.set\s*\(",
+                     body) and "extend_ttl" not in stripped:
+            add(("soroban-ttl", f.name),
+                "deep-soroban-persistent-no-ttl",
+                f"Deep audit: {f.name}() writes persistent "
+                "storage, no extend_ttl anywhere in source",
+                "medium", "medium", f.header,
+                "Structural check: Soroban persistent entries "
+                "archive when TTL lapses; balances/admin state "
+                "can vanish (restorable at cost, but reads fail "
+                "until restored).",
+                "env.storage().persistent().extend_ttl(&key, "
+                "threshold, extend_to);",
+                f.line, f.end_line)
+        # 7. negative amount: i128 amount mint/transfer no >0 check
+        if re.search(r"\bamount\s*:\s*i128", f.params) and \
+                re.search(r"mint|transfer|withdraw|deposit",
+                          f.name, re.I) and \
+                not re.search(r"amount\s*(?:<=?\s*0|>\s*0)|"
+                              r"assert!?\s*\([^)]*amount|"
+                              r"checked|positive", body):
+            add(("soroban-negative", f.name),
+                "deep-soroban-negative-amount",
+                f"Deep audit: {f.name}() takes i128 amount with "
+                "no positivity check",
+                "high", "medium", f.header,
+                "Structural check: Soroban token amounts are "
+                "i128; negative mint/transfer reverses flow in "
+                "custom accounting that assumes amount >= 0.",
+                "if amount <= 0 { panic!(\"amount must be "
+                "positive\"); }",
+                f.line, f.end_line)
+        # 8. __check_auth without nonce/domain (custom account)
+        if f.name == "__check_auth" and \
+                not re.search(r"nonce|domain|contract_address|"
+                              r"current_contract|expiry|ledger",
+                              body, re.I):
+            add(("soroban-check-auth", f.name),
+                "deep-soroban-check-auth-no-nonce",
+                "Deep audit: __check_auth payload not bound to "
+                "auth context/expiry visible",
+                "high", "medium", f.header,
+                "Structural check: host consumes the nonce, but "
+                "a signed payload not bound to the auth-context "
+                "tree + expiration ledger re-authorizes across "
+                "contexts while unexpired.",
+                "// bind signed payload to auth contexts + "
+                "signature_expiration_ledger; host handles nonce",
+                f.line, f.end_line)
+    units = len(re.findall(r"#\[contract\]", stripped)) or 1
+    meta = _g_meta("soroban-sdk", "contract(s)", units, fns,
+                   findings, _partial_meta_extra(_total, _skipped))
+    return findings, meta

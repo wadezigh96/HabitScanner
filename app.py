@@ -747,6 +747,12 @@ _NEAR_DEDUPE = {
 }
 _NEAR_SUPPRESS = {"near-unchecked-predecessor",
                   "near-no-predecessor-check"}
+_SOROBAN_DEDUPE = {
+    "deep-soroban-fake-require-auth": {"soroban-missing-require-auth"},
+    "deep-soroban-unguarded-upgrade": {"soroban-unguarded-upgrade"},
+}
+_SOROBAN_SUPPRESS = {"soroban-missing-require-auth",
+                     "soroban-unguarded-upgrade"}
 
 # ---------------------------------------------------------------- Solidity
 def scan_solidity(src):
@@ -5253,6 +5259,10 @@ def scan_soroban_source(src):
     f, _meta = _with_deep(f, src, _deep_audit.deep_audit_rust,
                           _RUST_DEDUPE, _RUST_SUPPRESS,
                           {"lines": len(ls), "soroban": True})
+    _rust_deep = _meta.get("deep_audit")
+    f, _meta = _with_deep(f, src, _deep_audit.deep_audit_soroban,
+                          _SOROBAN_DEDUPE, _SOROBAN_SUPPRESS, _meta)
+    _meta["deep_audit_rust"] = _rust_deep
     return summarize("soroban_source", f,
                      _with_cockroach(_meta, src, f, "soroban_source"))
 

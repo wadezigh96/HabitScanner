@@ -23,3 +23,5 @@ examples/solana-vault-demo/**/Cargo.lock
 
 examples/near-vault-demo/target/
 examples/near-vault-demo/Cargo.lock
+examples/soroban-vault-demo/target/
+examples/soroban-vault-demo/test_snapshots/
