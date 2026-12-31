@@ -767,12 +767,22 @@ def _erc4626_vault_exit(c, f, body_all):
 
 
 def _delegatecall_sites(f):
-    """[(target_expr, arg_expr)] for direct delegatecalls in f.body."""
+    """[(target_expr, arg_expr)] for direct delegatecalls in f.body,
+    including inline-assembly delegatecall(gas, target, inOff, ...)
+    where arg_expr is the input-offset expression (a caller-supplied
+    bytes parameter shows up as ``data.offset``)."""
     out = []
     for m in re.finditer(r"([A-Za-z_][\w\.\(\)]*?)\s*\.\s*delegatecall"
                          r"\s*(?:\{[^}]*\})?\s*\(", f.body):
         end = _match(f.body, m.end() - 1, "(", ")")
         out.append((m.group(1), f.body[m.end():end].strip()))
+    for _bstart, _bend, inner in _asm_blocks(f.body):
+        assigns = _asm_assignments(inner)
+        for op, pos, args in _asm_calls(inner):
+            if op in ("delegatecall", "callcode") and len(args) >= 4:
+                target = _asm_resolve(args[1], assigns, pos)
+                in_off = _asm_resolve(args[2], assigns, pos)
+                out.append((target, in_off))
     return out
 
 
@@ -801,11 +811,12 @@ def _delegatecall_class(c, f):
     params = set(_sol_param_names(f.params))
     for target, arg in sites:
         t = re.sub(r"^(address|payable)\s*\(\s*|\s*\)$", "", target)
-        if t in params:
+        if t in params or _asm_mentions(t, params):
             return ("critical",
                     "unguarded entry lets any caller choose the "
                     "delegatecall target")
-        arg_id = re.match(r"^([A-Za-z_]\w*)$", arg)
+        arg_id = re.match(r"^([A-Za-z_]\w*)(?:\.(?:offset|length))?$",
+                          arg)
         if arg_id and arg_id.group(1) in params \
                 and f.name not in ("fallback", "receive"):
             return ("critical",
@@ -827,6 +838,644 @@ def _delegatecall_class(c, f):
             "delegatecall target is not caller-controlled (proxy/"
             "fixed-implementation shape); upgrade authority over "
             "the implementation is the risk to verify")
+
+
+# ------------------------------------------------ inline assembly (Yul)
+# Lightweight Yul reading: assembly blocks, let/assignment resolution,
+# caller() guard binding, and sink classification. This is NOT a Yul
+# compiler: no dataflow through memory, no loop/switch path proof
+# beyond top-level and positive-branch guards, computed mapping
+# slots are not resolved. Critical/high requires the full chain:
+# reachable public entry, no bound guard, caller-controlled
+# target/value/slot, concrete asset/state impact.
+
+_ASM_SINKS = ("delegatecall", "callcode", "call", "staticcall",
+              "selfdestruct", "sstore", "tstore", "create", "create2",
+              "log0", "log1", "log2", "log3", "log4")
+# EIP-1967 slots (implementation / beacon / admin)
+_EIP1967_SLOTS = {
+    0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc:
+        "EIP-1967 implementation",
+    0xa3f0ad74e5423aebfd80d3ef4346578335a9a72aeaee59ff6cb3582b35133d50:
+        "EIP-1967 beacon",
+    0xb53127684a568b3173ae13b9f8a6016e243e63b6e8ee1178d6a717850b5d6103:
+        "EIP-1967 admin",
+}
+_TRANSFER_TOPIC = \
+    0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef
+
+
+def _asm_blocks(body):
+    """[(start, end, inner)] for assembly { ... } blocks in body."""
+    out = []
+    for m in re.finditer(r"\bassembly\b[^{;]*\{", body or ""):
+        start = m.end() - 1
+        end = _match(body, start, "{", "}")
+        out.append((start, end, body[start + 1:end]))
+    return out
+
+
+def _asm_assignments(inner):
+    """[(pos, var, expr)] for let x := expr / x := expr in Yul."""
+    out = []
+    for m in re.finditer(r"(?:\blet\s+)?([A-Za-z_]\w*)\s*:=\s*",
+                         inner or ""):
+        # expression runs to end of line or closing brace at depth 0
+        i, depth = m.end(), 0
+        while i < len(inner):
+            ch = inner[i]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+            elif depth == 0 and ch in "\n}":
+                break
+            i += 1
+        out.append((m.start(), m.group(1), inner[m.end():i].strip()))
+    return out
+
+
+def _asm_resolve(expr, assigns, pos, depth=0):
+    """Resolve a bare Yul identifier through its latest assignment
+    before pos (bounded). Other expressions return unchanged."""
+    expr = (expr or "").strip()
+    if depth > 4 or not re.fullmatch(r"[A-Za-z_]\w*", expr):
+        return expr
+    best = None
+    for apos, var, aexpr in assigns:
+        if var == expr and apos < pos:
+            best = aexpr
+    if best is None:
+        return expr
+    return _asm_resolve(best, assigns, pos, depth + 1)
+
+
+def _asm_calls(inner):
+    """[(op, pos, [args])] for sink opcodes called in a Yul block."""
+    out = []
+    for m in re.finditer(r"\b(" + "|".join(_ASM_SINKS) + r")\s*\(",
+                         inner or ""):
+        # skip Yul function definitions: function call(...) { }
+        if re.search(r"\bfunction\s+$", inner[max(0, m.start() - 12):
+                                              m.start()]):
+            continue
+        end = _match(inner, m.end() - 1, "(", ")")
+        out.append((m.group(1), m.start(),
+                    _split_top(inner[m.end():end])))
+    return out
+
+
+def _asm_mentions(expr, names):
+    return any(re.search(r"(?<![\w.])" + re.escape(n) + r"\b",
+                         expr or "") for n in names or ())
+
+
+def _asm_depths(inner):
+    """Brace depth before each position (list, len+1)."""
+    depths, d = [0], 0
+    for ch in inner or "":
+        if ch == "{":
+            d += 1
+        elif ch == "}":
+            d = max(0, d - 1)
+        depths.append(d)
+    return depths
+
+
+def _asm_bound_identity(expr, params, state_vars, assigns, pos):
+    """True when expr is a privileged identity a caller() check can
+    bind to: sload(<state>.slot), a state variable, a nonzero
+    hardcoded address, or an ALL_CAPS constant. A parameter, a
+    caller() alias, address(0)/address(this) bind nobody."""
+    expr = _asm_resolve(expr, assigns, pos).strip()
+    m = re.fullmatch(r"sload\s*\(\s*([A-Za-z_]\w*)\.slot\s*\)", expr)
+    if m:
+        var = m.group(1)
+        return var not in (params or ()) and (
+            state_vars is None or var in state_vars
+            or bool(_PRIVILEGED_NAME.match(var)))
+    if re.fullmatch(r"0x[0-9a-fA-F]{40}", expr):
+        return int(expr, 16) != 0
+    if re.fullmatch(r"[A-Za-z_]\w*", expr):
+        if expr in (params or ()):
+            return False
+        if state_vars and expr in state_vars:
+            return True
+        return bool(_PRIVILEGED_NAME.match(expr)
+                    or re.fullmatch(r"[A-Z][A-Z0-9_]{2,}", expr))
+    return False
+
+
+def _asm_caller_aliases(assigns, pos):
+    return {var for apos, var, expr in assigns
+            if apos < pos and expr.strip() in ("caller()", "origin()")}
+
+
+def _asm_guard_scan(inner, params, state_vars):
+    """Caller-guard facts for one Yul block.
+
+    Returns (top_guard_end, positive_spans, origin_guard):
+    top_guard_end = offset after a top-level
+    `if iszero(eq(caller(), <bound>)) { revert... }` (or switch /
+    sub shape); sinks after it are guarded. positive_spans = block
+    spans of `if eq(caller(), <bound>) { ... }`; sinks inside are
+    guarded. origin_guard = an eq(origin(), ...) check exists
+    (tx.origin shape: binds nobody, phishing-prone)."""
+    assigns = _asm_assignments(inner)
+    depths = _asm_depths(inner)
+    top_guard_end = None
+    positive_spans = []
+    origin_guard = False
+
+    def caller_side(a, b, pos):
+        """(is_caller_check, other_expr, is_origin)"""
+        a = _asm_resolve(a, assigns, pos).strip()
+        b = _asm_resolve(b, assigns, pos).strip()
+        aliases = _asm_caller_aliases(assigns, pos)
+        for x, y in ((a, b), (b, a)):
+            if x == "caller()" or x in aliases:
+                return True, y, x == "origin()"
+            if x == "origin()":
+                return True, y, True
+        return False, None, False
+
+    # if iszero(eq(caller(), X)) { revert } / if sub(caller(), X)
+    for m in re.finditer(
+            r"\bif\s+(iszero\s*\(\s*)?(eq|sub)\s*\(", inner):
+        negated = bool(m.group(1)) or m.group(2) == "sub"
+        end = _match(inner, m.end() - 1, "(", ")")
+        args = _split_top(inner[m.end():end])
+        if len(args) != 2:
+            continue
+        is_caller, other, is_origin = caller_side(
+            args[0], args[1], m.start())
+        if not is_caller:
+            continue
+        if is_origin:
+            origin_guard = True
+            continue
+        if not _asm_bound_identity(other, params, state_vars,
+                                   assigns, m.start()):
+            continue
+        # block after the condition (skipping the iszero close)
+        brace = inner.find("{", end)
+        if brace < 0 or brace - end > 4:
+            continue
+        bend = _match(inner, brace, "{", "}")
+        block = inner[brace:bend + 1]
+        if negated:
+            if depths[m.start()] == 0 and re.search(
+                    r"\brevert\s*\(|\binvalid\s*\(", block):
+                if top_guard_end is None or bend < top_guard_end:
+                    top_guard_end = bend + 1
+        else:
+            positive_spans.append((brace, bend))
+    # switch eq(caller(), X) case 0 { revert } ...
+    for m in re.finditer(r"\bswitch\s+eq\s*\(", inner):
+        end = _match(inner, m.end() - 1, "(", ")")
+        args = _split_top(inner[m.end():end])
+        if len(args) != 2:
+            continue
+        is_caller, other, is_origin = caller_side(
+            args[0], args[1], m.start())
+        if not is_caller:
+            continue
+        if is_origin:
+            origin_guard = True
+            continue
+        if not _asm_bound_identity(other, params, state_vars,
+                                   assigns, m.start()):
+            continue
+        tail = inner[end:end + 400]
+        cm = re.search(r"\bcase\s+0\s*\{", tail)
+        if cm and depths[m.start()] == 0:
+            brace = end + cm.end() - 1
+            bend = _match(inner, brace, "{", "}")
+            if re.search(r"\brevert\s*\(|\binvalid\s*\(",
+                         inner[brace:bend + 1]):
+                if top_guard_end is None or bend < top_guard_end:
+                    top_guard_end = bend + 1
+    return top_guard_end, positive_spans, origin_guard
+
+
+def _asm_guarded_at(inner, params, state_vars, pos):
+    top_end, spans, _origin = _asm_guard_scan(inner, params,
+                                              state_vars)
+    if top_end is not None and pos > top_end:
+        return True
+    return any(s <= pos <= e for s, e in spans)
+
+
+def _asm_body_guarded(body, params, state_vars):
+    """True when an assembly caller() guard runs before any
+    sensitive Solidity effect in the body (so mint/withdraw behind
+    an asm guard is not falsely accused)."""
+    for bstart, _bend, inner in _asm_blocks(body):
+        top_end, _spans, _o = _asm_guard_scan(inner, params,
+                                              state_vars)
+        if top_end is None:
+            continue
+        before = body[:bstart]
+        if re.search(r"_mint\s*\(|_burn\s*\(|\.call\b|delegatecall|"
+                     r"selfdestruct|\.transfer\s*\(|"
+                     r"\.transferFrom\s*\(", before):
+            continue
+        return True
+    return False
+
+
+def _asm_expr_facts(expr, assigns, pos, controlled):
+    """(resolved_expr, caller_controlled, is_caller, is_selfbalance,
+    is_callvalue, const_int_or_None)"""
+    resolved = _asm_resolve(expr, assigns, pos).strip()
+    # substitute one level of let-aliases inside compound exprs
+    for apos, var, aexpr in assigns:
+        if apos < pos and re.search(
+                r"(?<![\w.])" + re.escape(var) + r"\b", resolved):
+            resolved = re.sub(r"(?<![\w.])" + re.escape(var) + r"\b",
+                              "(" + aexpr.strip() + ")", resolved)
+    controlled_hit = _asm_mentions(resolved, controlled)
+    const = None
+    if re.fullmatch(r"0x[0-9a-fA-F]+|\d+", resolved):
+        try:
+            const = int(resolved, 0)
+        except ValueError:
+            const = None
+    return (resolved, controlled_hit,
+            resolved in ("caller()", "origin()"),
+            bool(re.search(r"\bselfbalance\s*\(\)|"
+                           r"\bbalance\s*\(\s*address\s*\(\)\s*\)",
+                           resolved)),
+            bool(re.search(r"\bcallvalue\s*\(\)", resolved)),
+            const)
+
+
+def _asm_controlled_map(c, f):
+    """{id(fn): set of caller-controlled parameter names} for entry
+    f and its reachable helpers, propagated through call sites."""
+    entry_params = set(_sol_param_names(f.params))
+    controlled = {id(f): set(entry_params)}
+    fns = [f] + list(getattr(f, "reachable", []))
+    changed = True
+    rounds = 0
+    while changed and rounds < 6:
+        changed, rounds = False, rounds + 1
+        for g in fns[1:]:
+            gparams = _sol_param_names(g.params)
+            have = controlled.setdefault(id(g), set())
+            for caller_fn in fns:
+                caller_controlled = controlled.get(id(caller_fn),
+                                                   set())
+                if not caller_controlled:
+                    continue
+                for m in re.finditer(
+                        r"(?<![\w.])" + re.escape(g.name) + r"\s*\(",
+                        caller_fn.body):
+                    end = _match(caller_fn.body, m.end() - 1, "(", ")")
+                    args = _split_top(caller_fn.body[m.end():end])
+                    for idx, arg in enumerate(args):
+                        if idx >= len(gparams):
+                            break
+                        if _asm_mentions(arg, caller_controlled) \
+                                or "msg.sender" in arg \
+                                or "msg.data" in arg:
+                            if gparams[idx] not in have:
+                                have.add(gparams[idx])
+                                changed = True
+    return controlled
+
+
+def _asm_findings(c, f):
+    """Assembly sink findings for public entry f (own body + helpers).
+    Returns [(key, fid, title, sev, conf, evidence, why, fix)].
+    delegatecall is handled by _delegatecall_class (which now reads
+    asm sites); everything else dangerous in Yul is judged here."""
+    out = []
+    controlled_map = _asm_controlled_map(c, f)
+    fns = [f] + list(getattr(f, "reachable", []))
+    body_all = f.body_all or f.body
+    # own-balance accounting in Solidity part: debit before asm pay
+    own_debit = bool(re.search(
+        r"\w+\s*\[\s*msg\.sender\s*\]\s*(?:-=|=\s*0\b)", body_all))
+    for fn in fns:
+        controlled = controlled_map.get(id(fn), set())
+        fn_params = set(_sol_param_names(fn.params))
+        for bstart, _bend, inner in _asm_blocks(fn.body):
+            assigns = _asm_assignments(inner)
+            top_end, pos_spans, origin_guard = _asm_guard_scan(
+                inner, fn_params, c.state_vars)
+            # calldata copied into memory (arbitrary-call evidence)
+            has_calldatacopy = bool(re.search(
+                r"\bcalldatacopy\s*\(", inner))
+            for op, pos, args in _asm_calls(inner):
+                guarded = f.guarded or (
+                    top_end is not None and pos > top_end) or any(
+                    s <= pos <= e for s, e in pos_spans)
+                ev = " ".join(
+                    inner[max(0, pos - 40):pos + 120].split())[:200]
+                facts = [_asm_expr_facts(a, assigns, pos, controlled)
+                         for a in args]
+
+                def add(suffix, fid, title, sev, conf, why, fix):
+                    out.append(((suffix, c.name, f.name, fn.name),
+                                fid, title, sev, conf, ev, why, fix))
+
+                if op == "selfdestruct" and args:
+                    _r, ctrl, is_caller, _sb, _cv, _k = facts[0]
+                    if guarded:
+                        add("asm-selfdestruct", "deep-asm-selfdestruct",
+                            f"Deep audit: {f.name}() assembly "
+                            "selfdestruct is guarded (centralization "
+                            "risk)", "medium", "high",
+                            "Structural check: assembly selfdestruct "
+                            "sits behind a bound caller guard; that "
+                            "privileged caller can force-send the "
+                            "balance (and destroy the contract if "
+                            "created in the same transaction, "
+                            "EIP-6780).",
+                            "// Remove selfdestruct; use pause + "
+                            "governed withdrawal. Keep any retained "
+                            "path behind multisig + timelock.")
+                    else:
+                        add("asm-selfdestruct", "deep-asm-selfdestruct",
+                            f"Deep audit: {f.name}() assembly "
+                            "selfdestruct without access control",
+                            "critical", "high",
+                            "Structural check: any caller reaches "
+                            "assembly selfdestruct"
+                            + (" to a caller-chosen recipient"
+                               if ctrl or is_caller else "")
+                            + "; the whole balance is force-sent "
+                            "there (destruction itself is limited "
+                            "by EIP-6780, the balance transfer is "
+                            "not).",
+                            "// Remove selfdestruct. If retained, "
+                            "guard it: require(msg.sender == owner) "
+                            "or the assembly caller() check against "
+                            "a stored owner.")
+                elif op == "call" and len(args) >= 3:
+                    to_r, to_ctrl, to_caller, _1, _2, _3 = facts[1]
+                    _vr, val_ctrl, _4, val_self, val_cv, val_const = \
+                        facts[2]
+                    in_ctrl = len(args) >= 5 and (
+                        facts[3][1] or facts[4][1]
+                        or re.search(r"\.offset\b|\.length\b",
+                                     facts[3][0] + facts[4][0])
+                        and _asm_mentions(facts[3][0] + facts[4][0],
+                                          controlled))
+                    arbitrary_data = in_ctrl or (
+                        has_calldatacopy
+                        and f.name not in ("fallback", "receive"))
+                    value_drain = val_self or val_ctrl
+                    if guarded:
+                        if value_drain or to_ctrl:
+                            add("asm-call", "deep-asm-call",
+                                f"Deep audit: {f.name}() assembly "
+                                "call is guarded (centralization "
+                                "risk)", "medium", "high",
+                                "Structural check: assembly call "
+                                "with caller-influenced target/value "
+                                "sits behind a bound guard; that "
+                                "privileged caller controls the "
+                                "contract's balance and approvals.",
+                                "// Keep the guard (multisig + "
+                                "timelock); allowlist targets.")
+                    elif value_drain and (to_ctrl or to_caller) \
+                            and not own_debit:
+                        add("asm-call", "deep-asm-call-drain",
+                            f"Deep audit: {f.name}() assembly call "
+                            "drains balance to caller-chosen "
+                            "recipient", "critical", "high",
+                            "Structural check: unguarded assembly "
+                            "call sends "
+                            + ("the whole balance (selfbalance)"
+                               if val_self else
+                               "a caller-chosen amount")
+                            + " to "
+                            + ("the caller" if to_caller else
+                               "a caller-chosen address")
+                            + ", with no bound guard and no "
+                            "own-balance debit before it.",
+                            "// Guard it (onlyOwner / assembly "
+                            "caller() check vs stored owner), or "
+                            "pay only balances[msg.sender] zeroed "
+                            "first (CEI).")
+                    elif to_ctrl and arbitrary_data \
+                            and (val_const == 0 or not value_drain):
+                        add("asm-call", "deep-asm-arbitrary-call",
+                            f"Deep audit: {f.name}() assembly "
+                            "arbitrary external call", "critical",
+                            "high",
+                            "Structural check: unguarded assembly "
+                            "call to a caller-chosen target with "
+                            "caller-supplied calldata spends this "
+                            "contract's token approvals and "
+                            "identity, even at zero value.",
+                            "// Guard with onlyOwner/role and "
+                            "allowlist targets + selectors.")
+                    elif value_drain and not own_debit:
+                        add("asm-call", "deep-asm-call-drain",
+                            f"Deep audit: {f.name}() assembly call "
+                            "sends caller-chosen amount without "
+                            "access control", "high", "medium",
+                            "Structural check: unguarded assembly "
+                            "call value is caller-influenced; even "
+                            "to a fixed recipient anyone can force "
+                            "the contract to pay out.",
+                            "// Guard it, or cap the amount by the "
+                            "caller's own recorded balance.")
+                elif op == "staticcall" and len(args) >= 2:
+                    _r, to_ctrl, _c1, _c2, _c3, _c4 = facts[1]
+                    if to_ctrl and not guarded:
+                        add("asm-staticcall", "deep-asm-staticcall",
+                            f"Deep audit: {f.name}() assembly "
+                            "staticcall to caller-chosen target",
+                            "low", "medium",
+                            "Structural check: staticcall is "
+                            "read-only and cannot drain funds, but "
+                            "a caller-chosen target can return "
+                            "forged data; the result must not be "
+                            "trusted for price or authorization.",
+                            "// Pin the target (stored feed/"
+                            "registry) or validate the returned "
+                            "data independently.")
+                elif op == "sstore" and len(args) >= 2:
+                    slot_r, slot_ctrl, _s1, _s2, _s3, slot_const = \
+                        facts[0]
+                    _vr, val_ctrl, val_caller, _v2, _v3, val_const = \
+                        facts[1]
+                    slot_var = re.fullmatch(
+                        r"\(?\s*([A-Za-z_]\w*)\.slot\s*\)?", slot_r)
+                    if slot_const in _EIP1967_SLOTS:
+                        label = _EIP1967_SLOTS[slot_const]
+                        if guarded:
+                            add("asm-sstore-1967",
+                                "deep-asm-upgrade-slot",
+                                f"Deep audit: {f.name}() writes "
+                                f"{label} slot in assembly "
+                                "(guarded)", "medium", "high",
+                                "Structural check: guarded "
+                                "assembly write to the proxy "
+                                "slot; upgrade authority is the "
+                                "risk to verify (multisig + "
+                                "timelock).",
+                                "// Keep the guard; document the "
+                                "upgrade authority.")
+                        elif val_ctrl or val_caller:
+                            add("asm-sstore-1967",
+                                "deep-asm-upgrade-slot",
+                                f"Deep audit: {f.name}() writes "
+                                f"{label} slot in assembly "
+                                "without access control",
+                                "critical", "high",
+                                "Structural check: any caller "
+                                "can write a caller-chosen "
+                                "address into the proxy slot via "
+                                "assembly sstore and replace the "
+                                "contract logic.",
+                                "// Guard the upgrade path "
+                                "(onlyOwner / assembly caller() "
+                                "check vs stored admin) + "
+                                "multisig/timelock.")
+                    elif slot_ctrl and not guarded:
+                        add("asm-sstore-any", "deep-asm-sstore",
+                            f"Deep audit: {f.name}() assembly "
+                            "sstore to caller-chosen slot",
+                            "critical", "high",
+                            "Structural check: unguarded "
+                            "assembly sstore with a "
+                            "caller-controlled slot overwrites "
+                            "arbitrary storage (owner, balances, "
+                            "implementation).",
+                            "// Never take a storage slot from "
+                            "the caller; write named state "
+                            "variables behind a guard.")
+                    elif slot_var and not guarded:
+                        var = slot_var.group(1)
+                        cat = _sensitive(var)
+                        if cat and (val_ctrl or val_caller
+                                    or val_const is not None):
+                            sev, label = cat
+                            add("asm-sstore-var", "deep-asm-sstore",
+                                f"Deep audit: {f.name}() assembly "
+                                f"sstore writes {label} state "
+                                f"'{var}' without access control",
+                                sev, "high",
+                                "Structural check: assembly "
+                                f"sstore({var}.slot, ...) in an "
+                                "unguarded public entry bypasses "
+                                "the Solidity-level guard on "
+                                f"'{var}'; any caller sets it"
+                                + (" to themselves"
+                                   if val_caller else "") + ".",
+                                f"// Guard {f.name}() (onlyOwner "
+                                "/ assembly caller() check vs "
+                                "stored owner) or write the "
+                                "variable in Solidity behind the "
+                                "same guard as its setter.")
+                elif op in ("create", "create2") and len(args) >= 3:
+                    _vr, val_ctrl, _c1, val_self, _c2, val_const = \
+                        facts[0]
+                    code_ctrl = facts[1][1] or facts[2][1] or bool(
+                        re.search(r"\.offset\b|\.length\b",
+                                  facts[1][0] + facts[2][0])
+                        and _asm_mentions(facts[1][0] + facts[2][0],
+                                          controlled))
+                    if not guarded and code_ctrl and (
+                            val_self or val_ctrl):
+                        add("asm-create", "deep-asm-create",
+                            f"Deep audit: {f.name}() assembly "
+                            f"{op} deploys caller-supplied code "
+                            "with contract funds", "high",
+                            "medium",
+                            "Structural check: unguarded "
+                            f"assembly {op} with caller-supplied "
+                            "bytecode and caller-influenced "
+                            "value endows arbitrary code with "
+                            "this contract's ETH.",
+                            "// Guard deployment, pin the "
+                            "bytecode hash, and cap endowment.")
+                    elif not guarded and code_ctrl:
+                        add("asm-create", "deep-asm-create",
+                            f"Deep audit: {f.name}() assembly "
+                            f"{op} deploys caller-supplied code",
+                            "medium", "medium",
+                            "Structural check: anyone can "
+                            "deploy arbitrary bytecode through "
+                            "this contract (factory shape); "
+                            "verify that is intended and the "
+                            "deployed code cannot impersonate "
+                            "this contract.",
+                            "// Pin bytecode hash / guard if "
+                            "deployment is privileged.")
+                elif op in ("log2", "log3", "log4") and len(args) >= 3:
+                    topic = facts[2][5]
+                    if topic == _TRANSFER_TOPIC and not guarded:
+                        add("asm-log", "deep-asm-fake-transfer-log",
+                            f"Deep audit: {f.name}() assembly log "
+                            "emits a Transfer-shaped event "
+                            "without access control", "high",
+                            "medium",
+                            "Structural check: unguarded "
+                            "assembly log with the ERC20 "
+                            "Transfer topic0 fabricates transfer "
+                            "history indexers and UIs will "
+                            "believe, with no balance movement.",
+                            "// Emit Transfer only from real "
+                            "balance-moving code paths; never "
+                            "expose raw log emission.")
+            if origin_guard and not f.guarded:
+                out.append((("asm-origin", c.name, f.name, fn.name),
+                            "deep-asm-origin-guard",
+                            f"Deep audit: {f.name}() assembly "
+                            "guard checks origin() (tx.origin)",
+                            "high", "high",
+                            "eq(origin(), ...) in assembly",
+                            "Structural check: origin() is "
+                            "tx.origin; an intermediary contract "
+                            "phishes the privileged EOA into "
+                            "authorizing the call. It binds "
+                            "nobody.",
+                            "// Check caller() against the stored "
+                            "owner instead of origin()."))
+            # unchecked assembly call success: let ok := call(...)
+            # with ok never tested in the block
+            for m in re.finditer(
+                    r"\blet\s+([A-Za-z_]\w*)\s*:=\s*"
+                    r"(call|delegatecall|callcode)\s*\(", inner):
+                var = m.group(1)
+                rest = inner[m.end():]
+                if not re.search(
+                        r"\biszero\s*\(\s*" + re.escape(var) + r"\b|"
+                        r"\beq\s*\(\s*" + re.escape(var) + r"\b|"
+                        r"\bswitch\s+" + re.escape(var) + r"\b|"
+                        r"\bif\s+" + re.escape(var) + r"\b", rest):
+                    out.append((("asm-unchecked", c.name, f.name,
+                                 fn.name),
+                                "deep-asm-unchecked-call",
+                                f"Deep audit: {f.name}() assembly "
+                                f"{m.group(2)} success is never "
+                                "checked", "medium", "medium",
+                                " ".join(inner[m.start():
+                                               m.start() + 120]
+                                         .split())[:200],
+                                "Structural check: the assembly "
+                                "call result is assigned but never "
+                                "tested in the block, so a failed "
+                                "call is silently treated as "
+                                "success.",
+                                "// Test it: if iszero(ok) { "
+                                "revert(0, 0) } or bubble up "
+                                "returndata."))
+                    break
+    # dedupe identical keys, keep first
+    seen, deduped = set(), []
+    for item in out:
+        if item[0] in seen:
+            continue
+        seen.add(item[0])
+        deduped.append(item)
+    return deduped
 
 
 def _mod_args(f, mname):
@@ -942,7 +1591,9 @@ def _analyse_functions(contracts):
                     for m in f.modifiers)
                 or _sender_check(
                     f.body, params=_sol_param_names(f.params),
-                    state_vars=c.state_vars, unconditional_only=True))
+                    state_vars=c.state_vars, unconditional_only=True)
+                or _asm_body_guarded(
+                    f.body, _sol_param_names(f.params), c.state_vars))
             # Same rule: a locally defined empty nonReentrant(){_;}
             # proves nothing; require a lock pattern in its body.
             f.non_reentrant = any(
@@ -973,6 +1624,20 @@ def _analyse_functions(contracts):
                     r"\.(call|delegatecall|send)\s*(\{[^}]*\})?\s*\(", f.body):
                 f.calls.append((cm.group(1), cm.start(),
                                 cm.group(0)[:80]))
+            # assembly sinks count as calls / sensitive writes too,
+            # so CEI and paired-setter reasoning sees them
+            for _bs, _be, _inner in _asm_blocks(f.body):
+                for _op, _pos, _args in _asm_calls(_inner):
+                    if _op in ("call", "delegatecall", "callcode"):
+                        f.calls.append((_op, _bs + _pos, _op))
+                    elif _op == "sstore" and _args:
+                        _sm = re.fullmatch(
+                            r"\(?\s*([A-Za-z_]\w*)\.slot\s*\)?",
+                            _args[0].strip())
+                        if _sm and _sm.group(1) in c.state_vars:
+                            f.writes.append(
+                                (_sm.group(1), _bs + _pos,
+                                 _sensitive(_sm.group(1))))
             for cm in re.finditer(r"\.transfer\s*\(([^)]*)\)", f.body):
                 if "," not in cm.group(1):  # ETH transfer, not ERC20
                     f.calls.append(("transfer", cm.start(),
@@ -2124,6 +2789,27 @@ def _deep_audit_impl(src):
                     "functions guard their own callers.",
                     f.line, f.end_line)
 
+        # -- inline-assembly sinks (call/selfdestruct/sstore/create/
+        # log/staticcall) judged with caller() guard binding. The
+        # asm finding is the precise one: drop the generic
+        # withdraw/sensitive-write/upgrade finding for the same
+        # function so one bug is not counted twice.
+        if "assembly" in body_all:
+            _asm = _asm_findings(c, f)
+            if any(s[3] in ("critical", "high") for s in _asm):
+                _generic = {"deep-unguarded-withdraw",
+                            "deep-unguarded-sensitive-write",
+                            "deep-paired-setter-unguarded",
+                            "deep-unguarded-upgrade"}
+                findings[:] = [
+                    x for x in findings
+                    if not (x["id"] in _generic
+                            and x.get("line") == f.line)]
+            for _key, _fid, _title, _sev, _conf, _ev, _why, _fix in \
+                    _asm:
+                add(_key, _fid, _title, _sev, _conf, _ev, _why,
+                    _fix, f.line, f.end_line)
+
     # ---- bypass checks across functions / mechanisms ----
     def _param_names(f):
         return re.findall(r"\b(?:address|uint\d*|int\d*|bool|bytes32)"
@@ -2635,6 +3321,308 @@ def _sens_writes(body):
     return out
 
 
+# ------------------------------------------------------- macro expansion
+# Lightweight declarative-macro expansion shared by deep audit and
+# the cockroach replay, so both read the same code. Definitions are
+# blanked (an uninvoked macro generates nothing), invocations are
+# expanded in place with capture substitution, line count preserved
+# (expansion newlines become spaces; the invocation's own newlines
+# stay). Bounded: depth, total size, cycle detection. This is NOT a
+# Rust/Move compiler: proc macros are modelled semantically where
+# known (derive(Accounts), access_control), repetition/arm choice
+# is best-effort, and an unexpandable macro leaves its invocation
+# text for coverage labelling rather than a guessed verdict.
+
+_MACRO_MAX_DEPTH = 4
+_MACRO_MAX_EXPANDED = 262144
+
+
+def _blank_span(text, start, end):
+    return "".join("\n" if ch == "\n" else " "
+                   for ch in text[start:end])
+
+
+def _split_top_sep(text, sep):
+    """Split at top-level sep respecting ()[]{} nesting."""
+    parts, depth, cur = [], 0, ""
+    for ch in text or "":
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        if ch == sep and depth == 0:
+            parts.append(cur)
+            cur = ""
+        else:
+            cur += ch
+    if cur.strip():
+        parts.append(cur)
+    return [p.strip() for p in parts if p.strip()]
+
+
+def _macro_substitute(body, bindings, counter):
+    """Substitute $name captures; expand one level of repetition
+    $( ... $var ... )* / + over list bindings; rename macro-local
+    let bindings for hygiene."""
+    # repetitions first
+    def _rep(m):
+        inner, _sep, _kind = m.group(1), m.group(2), m.group(3)
+        names = [n for n in re.findall(r"\$([A-Za-z_]\w*)", inner)
+                 if isinstance(bindings.get(n), list)]
+        if not names:
+            return inner
+        count = max(len(bindings[n]) for n in names)
+        pieces = []
+        for idx in range(count):
+            piece = inner
+            for n in names:
+                val = bindings[n][idx] if idx < len(bindings[n]) \
+                    else ""
+                piece = re.sub(r"\$" + re.escape(n) + r"\b",
+                               lambda _m, v=val: "(" + v + ")", piece)
+            pieces.append(piece)
+        return (_sep or " ").join(pieces)
+    body = re.sub(r"\$\((.*?)\)\s*([,;])?\s*([*+])", _rep, body,
+                  flags=re.S)
+    for name, val in bindings.items():
+        if isinstance(val, list):
+            val = val[0] if val else ""
+        # simple ident/path/literal captures substitute bare so
+        # generated item names (pub fn $n) stay parseable
+        bare = bool(re.fullmatch(
+            r"[A-Za-z_]\w*(::[A-Za-z_]\w*)*|\d+|&[A-Za-z_]\w*",
+            val.strip()))
+        body = re.sub(r"\$" + re.escape(name) + r"\b",
+                      lambda _m, v=val, b=bare: v if b
+                      else "(" + v + ")", body)
+    body = body.replace("$$", "$")
+    # hygiene: rename macro-local let bindings
+    for var in set(re.findall(r"\blet\s+(?:mut\s+)?([A-Za-z_]\w*)",
+                              body)):
+        renamed = f"__macro{counter}_{var}"
+        body = re.sub(r"(?<![\w.])" + re.escape(var) + r"\b",
+                      renamed, body)
+    return body
+
+
+def _rust_macro_defs(src):
+    """{name: [(matcher, body)]} + definition spans."""
+    defs, spans = {}, []
+    for m in re.finditer(r"\bmacro_rules!\s*([A-Za-z_]\w*)\s*([\{\(\[])",
+                         src):
+        open_ch = m.group(2)
+        close_ch = {"{": "}", "(": ")", "[": "]"}[open_ch]
+        end = _match(src, m.end() - 1, open_ch, close_ch)
+        inner = src[m.end():end]
+        spans.append((m.start(), end + 1))
+        arms = []
+        for arm in _split_top_sep(inner, ";"):
+            am = re.match(r"\s*([\(\{\[])(.*)\s*=>\s*([\(\{\[])(.*)$",
+                           arm, re.S)
+            if not am:
+                continue
+            matcher = am.group(2)
+            # strip trailing close delimiter of matcher/body
+            matcher = re.sub(r"[\)\}\]]\s*$", "", matcher.strip())
+            body = re.sub(r"[\)\}\]]\s*$", "", am.group(4).strip())
+            arms.append((matcher, body))
+        if arms:
+            defs[m.group(1)] = arms
+    return defs, spans
+
+
+def _expand_rust_macros(src):
+    """Expand macro_rules! invocations; blank definitions.
+    Returns (expanded_src, defined_names, unexpanded_names)."""
+    src = src or ""
+    defs, spans = _rust_macro_defs(src)
+    if not defs:
+        return src, set(), set()
+    chars = list(src)
+    for start, end in spans:
+        for i in range(start, end):
+            if chars[i] != "\n":
+                chars[i] = " "
+    text = "".join(chars)
+    unexpanded = set()
+    counter = [0]
+
+    def expand_once(text, depth, stack):
+        out, i, changed = [], 0, False
+        pattern = re.compile(
+            r"(?<![\w:.])(" + "|".join(
+                re.escape(n) for n in defs) + r")!\s*([\(\{\[])")
+        while True:
+            m = pattern.search(text, i)
+            if not m:
+                out.append(text[i:])
+                break
+            name = m.group(1)
+            if name in stack or depth >= _MACRO_MAX_DEPTH:
+                unexpanded.add(name)
+                out.append(text[i:m.end()])
+                i = m.end()
+                continue
+            open_ch = m.group(2)
+            close_ch = {"{": "}", "(": ")", "[": "]"}[open_ch]
+            end = _match(text, m.end() - 1, open_ch, close_ch)
+            args_text = text[m.end():end]
+            args = _split_top(args_text) if args_text.strip() else []
+            # choose arm: literal prefix match, else first
+            chosen = None
+            for matcher, body in defs[name]:
+                literals = [t for t in re.findall(
+                    r"(?<![\w$])([A-Za-z_]\w*)", matcher)
+                    if t not in ("expr", "ident", "ty", "path",
+                                 "stmt", "block", "literal", "tt",
+                                 "meta", "vis", "pat", "item")]
+                if literals and args and \
+                        not args[0].strip().startswith(literals[0]):
+                    continue
+                chosen = (matcher, body)
+                break
+            if chosen is None:
+                chosen = defs[name][0]
+            matcher, body = chosen
+            captures = re.findall(
+                r"\$([A-Za-z_]\w*)\s*:\s*"
+                r"(expr|ident|ty|path|stmt|block|literal|tt|meta|"
+                r"vis|pat|item)", matcher)
+            bindings = {}
+            if re.search(r"\$\([^)]*\)\s*[,;]?\s*[*+]", matcher):
+                # repetition matcher: captures bind per-arg lists
+                for cap_name, _kind in captures:
+                    bindings[cap_name] = args
+            else:
+                for idx, (cap_name, _kind) in enumerate(captures):
+                    bindings[cap_name] = args[idx] \
+                        if idx < len(args) else ""
+            counter[0] += 1
+            expanded = _macro_substitute(body, bindings, counter[0])
+            expanded = expand_once(expanded, depth + 1,
+                                   stack | {name})
+            # preserve line count: expansion on one logical line
+            expanded = " ".join(expanded.split("\n"))
+            invocation = text[m.start():end + 1]
+            expanded += "\n" * invocation.count("\n")
+            if len(expanded) > _MACRO_MAX_EXPANDED:
+                unexpanded.add(name)
+                out.append(text[i:end + 1])
+            else:
+                out.append(text[i:m.start()])
+                out.append(expanded)
+                changed = True
+            i = end + 1
+            # swallow a trailing semicolon the macro body replaces
+            if i < len(text) and text[i] == ";":
+                out.append(";")
+                i += 1
+        return "".join(out)
+
+    expanded = expand_once(text, 0, set())
+    return expanded, set(defs), unexpanded
+
+
+def _expand_move_macros(src):
+    """Expand Move `macro fun` definitions/invocations.
+    Returns (expanded_src, defined_names, unexpanded_names)."""
+    src = src or ""
+    defs, spans = {}, []
+    rx = re.compile(
+        r"(?:public\s+)?macro\s+fun\s+([A-Za-z_]\w*)\s*"
+        r"(?:<[^>{;]*>)?\s*\(")
+    for m in rx.finditer(src):
+        pend = _match(src, m.end() - 1, "(", ")")
+        params = src[m.end():pend]
+        brace = src.find("{", pend)
+        if brace < 0 or brace - pend > 200:
+            continue
+        bend = _match(src, brace, "{", "}")
+        param_names = []
+        for seg in _split_top(params):
+            pm = re.match(r"\s*\$([A-Za-z_]\w*)\s*:", seg)
+            if pm:
+                param_names.append(pm.group(1))
+        defs[m.group(1)] = (param_names, src[brace + 1:bend])
+        spans.append((m.start(), bend + 1))
+    if not defs:
+        return src, set(), set()
+    chars = list(src)
+    for start, end in spans:
+        for i in range(start, end):
+            if chars[i] != "\n":
+                chars[i] = " "
+    text = "".join(chars)
+    unexpanded = set()
+
+    def expand_once(text, depth, stack):
+        pattern = re.compile(
+            r"(?<![\w:.])(" + "|".join(
+                re.escape(n) for n in defs) +
+            r")\s*(?:<[^>{;]*>)?\s*!\s*\(")
+        out, i = [], 0
+        while True:
+            m = pattern.search(text, i)
+            if not m:
+                out.append(text[i:])
+                break
+            name = m.group(1)
+            if name in stack or depth >= _MACRO_MAX_DEPTH:
+                unexpanded.add(name)
+                out.append(text[i:m.end()])
+                i = m.end()
+                continue
+            end = _match(text, m.end() - 1, "(", ")")
+            args = _split_top(text[m.end():end])
+            param_names, body = defs[name]
+            expanded = body
+            for idx, pname in enumerate(param_names):
+                arg = args[idx] if idx < len(args) else ""
+                # lambda capture invoked as $f(args): inline body
+                lam = re.match(
+                    r"\s*\|([^|]*)\|\s*(?:->\s*[^{]+)?\{(.*)\}\s*$",
+                    arg, re.S)
+                if lam:
+                    lam_params = [p.strip().split(":")[0].strip()
+                                  for p in _split_top(lam.group(1))
+                                  if p.strip()]
+
+                    def _lam_call(cm, lam=lam,
+                                  lam_params=lam_params):
+                        call_args = _split_top(cm.group(1))
+                        piece = lam.group(2)
+                        for li, lp in enumerate(lam_params):
+                            if li < len(call_args):
+                                piece = re.sub(
+                                    r"(?<![\w.])" + re.escape(lp) +
+                                    r"\b",
+                                    "(" + call_args[li] + ")", piece)
+                        return "(" + piece + ")"
+                    expanded = re.sub(
+                        r"\$" + re.escape(pname) +
+                        r"\s*\(([^()]*(?:\([^()]*\)[^()]*)*)\)",
+                        _lam_call, expanded)
+                _bare = bool(re.fullmatch(
+                    r"&?(?:mut\s+)?[A-Za-z_]\w*"
+                    r"(?:\.[A-Za-z_]\w*)*|\d+|@[A-Za-z_]\w*",
+                    arg.strip()))
+                expanded = re.sub(
+                    r"\$" + re.escape(pname) + r"\b",
+                    lambda _m, v=arg, b=_bare: v if b
+                    else "(" + v + ")", expanded)
+            expanded = expand_once(expanded, depth + 1,
+                                   stack | {name})
+            expanded = " ".join(expanded.split("\n"))
+            invocation = text[m.start():end + 1]
+            expanded += "\n" * invocation.count("\n")
+            out.append(text[i:m.start()])
+            out.append(expanded)
+            i = end + 1
+        return "".join(out)
+
+    return expand_once(text, 0, set()), set(defs), unexpanded
+
+
 # ------------------------------------------------------------------ Rust
 
 _RUST_GUARD = re.compile(
@@ -2670,8 +3658,14 @@ def _rust_guarded(f, local_names=()):
     body = f.body or ""
     params = set(_rust_param_names(f.params))
     spans = _conditional_spans(body)
+    _act = re.search(r"mint_to|token::transfer|transfer_checked|"
+                     r"\binvoke(_signed)?\s*\(|::burn\s*\(", body)
+    _act_pos = _act.start() if _act else None
 
     def ok(pos):
+        # a guard after the action guards nothing
+        if _act_pos is not None and pos > _act_pos:
+            return False
         return not _occurrence_conditional(body, pos, spans)
 
     # locals loaded from storage/config/state
@@ -2717,11 +3711,17 @@ def _rust_guarded(f, local_names=()):
         if root in params or root in param_alias:
             authed.add(root)
             authed.add(recv)
-    # name macros / external helpers (local helpers propagate instead)
+    # External helper functions by name (local helpers propagate
+    # instead). A guard MACRO invocation (only_admin!()) with no
+    # definition in source proves nothing: defined macros are
+    # expanded before this runs, so a remaining invocation is
+    # undefined/external and its body cannot be verified.
     for m in re.finditer(
             r"\b(only_owner|only_admin|ensure_admin|assert_admin|"
             r"check_admin|require_admin|assert_owner|check_owner|"
-            r"access_control)\b", body):
+            r"access_control)\b(\s*!)?", body):
+        if m.group(2):
+            continue
         if m.group(1) not in local_names and ok(m.start()):
             return True
     for m in re.finditer(r"\bis_admin\s*\(([^)]*)\)", body):
@@ -2799,7 +3799,16 @@ def _rust_guarded(f, local_names=()):
 
 
 def _rust_accounts_structs(src):
-    """Anchor #[derive(Accounts)] structs: name -> guard/init facts."""
+    """Anchor #[derive(Accounts)] structs: name -> guard/init facts.
+
+    Field/attr parsing respects nested []/() so seeds=[...] before
+    init/close/constraint no longer truncates the attribute, and a
+    field type no longer eats the next field. Constraint binding is
+    order-insensitive and rejects self-equality, != and ||-weakened
+    expressions. has_one = <signer> on a state account is the
+    canonical Anchor guard and counts as bound (whether that state
+    account is a singleton PDA cannot be proven from one struct;
+    that remainder is documented, not guessed either way)."""
     structs = {}
     for m in re.finditer(r"struct\s+([A-Za-z_]\w*)\s*(?:<[^>{]*>)?\s*\{",
                          src):
@@ -2809,39 +3818,100 @@ def _rust_accounts_structs(src):
         body = src[start + 1:end]
         before = src[max(0, m.start() - 300):m.start()]
         is_accounts = "Accounts" in before or "Context" in src
-        signer_fields = re.findall(
-            r"(?:pub\s+)?(\w+)\s*:\s*Signer\b", body)
-        bound_fields = set()
-        for sf in signer_fields:
-            if re.search(r"has_one\s*=\s*" + re.escape(sf) + r"\b", body) or \
-                    re.search(r"constraint\s*=[^]]*\b" + re.escape(sf) +
-                              r"\b[^]]*(authority|admin|owner)", body):
-                bound_fields.add(sf)
+        # --- fields with balanced #[account(...)] attributes
         fields, close_targets = {}, []
-        for fm in re.finditer(
-                r"(?:#\[account\(([^]]*)\)\]\s*)?"
-                r"(?:pub\s+)?(\w+)\s*:\s*([A-Za-z_][\w<>\' ,]*)",
-                body):
-            attr, fname, ftype = fm.group(1) or "", fm.group(2), \
-                fm.group(3).strip()
-            fields[fname] = {"type": ftype, "attr": attr}
-            cm = re.search(r"close\s*=\s*(\w+)", attr)
-            if cm:
-                close_targets.append((fname, cm.group(1), attr))
+        i = 0
+        while i < len(body):
+            attr = ""
+            am = re.search(r"#\[account\s*\(", body[i:])
+            fm = re.search(r"(?:pub\s+)?([A-Za-z_]\w*)\s*:\s*",
+                           body[i:])
+            if am and (not fm or am.start() < fm.start()):
+                astart = i + am.end() - 1
+                aend = _match(body, astart, "(", ")")
+                attr = body[astart + 1:aend]
+                i = aend + 1
+                fm = re.search(r"(?:pub\s+)?([A-Za-z_]\w*)\s*:\s*",
+                               body[i:])
+                if not fm:
+                    break
+            if not fm:
+                break
+            fname = fm.group(1)
+            tstart = i + fm.end()
+            # type runs to top-level comma
+            j, depth = tstart, 0
+            while j < len(body):
+                ch = body[j]
+                if ch in "<([{":
+                    depth += 1
+                elif ch in ">)]}":
+                    depth -= 1
+                elif ch == "," and depth == 0:
+                    break
+                j += 1
+            ftype = body[tstart:j].strip()
+            if fname not in ("pub",):
+                fields[fname] = {"type": ftype, "attr": attr}
+                cm = re.search(r"close\s*=\s*(\w+)", attr)
+                if cm:
+                    close_targets.append((fname, cm.group(1), attr))
+            i = j + 1
+        signer_fields = [n for n, fi in fields.items()
+                         if re.search(r"\bSigner\b", fi["type"])]
+        bound_fields = set()
+        own_asset = False
+        for fname, fi in fields.items():
+            attr = fi["attr"]
+            for sf in signer_fields:
+                if re.search(r"has_one\s*=\s*" + re.escape(sf) +
+                             r"\b", attr):
+                    bound_fields.add(sf)
+                if re.search(r"(?:token::authority|mint::authority)"
+                             r"\s*=\s*" + re.escape(sf) + r"\b",
+                             attr):
+                    own_asset = True
+            for cm in re.finditer(r"constraint\s*=\s*([^@]+?)(?:@|$)",
+                                  attr):
+                expr = cm.group(1).strip().rstrip(",")
+                if "||" in expr or "!=" in expr or "==" not in expr:
+                    continue
+                sides = [s.strip() for s in expr.split("==", 1)]
+                if len(sides) != 2 or sides[0] == sides[1]:
+                    continue
+                def _is_signer(side):
+                    return any(re.search(
+                        r"\b" + re.escape(sf) + r"\b", side)
+                        for sf in signer_fields)
+                def _is_stored(side):
+                    sm = re.search(
+                        r"\b([A-Za-z_]\w*)\."
+                        r"(authority|admin|owner)\b", side)
+                    return bool(sm and sm.group(1) in fields
+                                and "Account" in
+                                fields[sm.group(1)]["type"])
+                if (_is_signer(sides[0]) and _is_stored(sides[1])) or \
+                        (_is_signer(sides[1]) and _is_stored(sides[0])):
+                    for sf in signer_fields:
+                        if re.search(r"\b" + re.escape(sf) + r"\b",
+                                     expr):
+                            bound_fields.add(sf)
         structs[name] = {
             "is_accounts": is_accounts,
             "signer_fields": signer_fields,
             "bound_signer": bool(bound_fields),
             "bound_fields": bound_fields,
+            "own_asset": own_asset,
             "fields": fields,
             "close_targets": close_targets,
-            "init": bool(re.search(r"#\[account\([^]]*\binit\b(?![_])",
-                                   body)),
-            "init_if_needed": "init_if_needed" in body,
+            "init": any(re.search(r"(?<![\w])init(?![_\w])",
+                                  fi["attr"])
+                        for fi in fields.values()),
+            "init_if_needed": any("init_if_needed" in fi["attr"]
+                                  for fi in fields.values()),
             "close": bool(close_targets),
         }
     return structs
-
 
 def _rust_functions(src, lines):
     fns = []
@@ -2876,14 +3946,32 @@ def _rust_functions(src, lines):
     return fns
 
 
+def _rust_attr_guarded(f, by_name):
+    """Guard attributes: #[access_control(check(&ctx))] is only a
+    guard when the named local function actually checks a bound
+    identity — an empty local check() returning Ok(()) guards
+    nothing. Unresolved external access_control is not trusted
+    either (its body cannot be verified from this source)."""
+    attrs = f.attrs or ""
+    m = re.search(r"access_control\s*\(\s*([A-Za-z_]\w*)\s*\(", attrs)
+    if m:
+        target = by_name.get(m.group(1))
+        if target is None:
+            return False
+        return _rust_guarded(target, set(by_name))
+    return bool(_RUST_GUARD.search(attrs))
+
+
 def _deep_audit_rust_impl(src):
     stripped = strip_comments_strings(src or "")
+    stripped, _macro_defs, _macro_unexp = _expand_rust_macros(stripped)
     lines = _Lines(stripped)
     structs = _rust_accounts_structs(stripped)
     fns = _rust_functions(stripped, lines)
     fns, _total, _skipped = _cap_fns(fns)
+    _by_name = {g.name: g for g in fns}
     for f in fns:
-        if _RUST_GUARD.search(f.attrs):
+        if _rust_attr_guarded(f, _by_name):
             f.guarded = True
         # Anchor Context<AccountsStruct> binding: a Signer bound to the
         # stored authority via has_one/constraint is a real guard.
@@ -2939,7 +4027,8 @@ def _deep_audit_rust_impl(src):
             continue
         body = f.body_all
         is_mint = bool(re.search(
-            r"mint_to|MintTo|\.mint\s*\(|::mint\s*\(", body)) or \
+            r"mint_to|MintTo|\.mint\s*\(|::mint\s*\(|"
+            r"instruction::mint_to|ix::mint_to", body)) or \
             "mint" in f.name
         is_burn = bool(re.search(r"burn_checked|::burn\s*\(|\.burn\s*\(",
                                  body)) or bool(re.match(r"burn", f.name))
@@ -2947,7 +4036,15 @@ def _deep_audit_rust_impl(src):
             r"token::transfer|transfer_checked|invoke_signed|"
             r"lamports\(\)\.borrow_mut|try_borrow_mut_lamports|"
             r"bank_msg|BankMsg::Send|cosmos_msg|Promise::new|"
-            r"transfer\s*\([^)]*\)\.invoke", body))
+            r"transfer\s*\([^)]*\)\.invoke|"
+            # plain invoke() of a known token instruction builder
+            # (incl. aliased ix::transfer) and unqualified Anchor
+            # CPI helpers with a CpiContext / Transfer struct
+            r"invoke\s*\(\s*&?\s*(?:[\w:]+::)?"
+            r"(transfer|mint_to|burn)\s*\(|"
+            r"\btransfer\s*\(\s*\w*[Cc]pi|"
+            r"CpiContext::new(?:_with_signer)?\s*\([^;]*"
+            r"\b(Transfer|MintTo|Burn)\s*\{", body))
         is_withdraw = bool(re.match(
             r"withdraw|sweep|drain|rescue|claim_fees|execute_withdraw",
             f.name)) or (outflow and bool(re.search(
@@ -3012,6 +4109,19 @@ def _deep_audit_rust_impl(src):
         if _faucet and is_withdraw:
             is_withdraw = False
             f.actions.discard("withdraw")
+        # Own-asset CPI: token::authority / mint::authority bound
+        # to the Signer means SPL itself enforces the signer owns
+        # the debited account / is the mint authority. That is
+        # own-asset movement (or mint-authority centralization),
+        # not an arbitrary-caller drain/mint.
+        _st_own = getattr(f, "_accounts", None)
+        if _st_own and _st_own.get("own_asset") and re.search(
+                r"token::transfer|transfer_checked|mint_to|MintTo|"
+                r"\btransfer\s*\(", body):
+            is_mint = False
+            is_withdraw = False
+            f.actions.discard("mint")
+            f.actions.discard("withdraw")
         if f.guarded:
             continue
         ev = f.header
@@ -3021,13 +4131,13 @@ def _deep_audit_rust_impl(src):
         if st and st.get("close_targets"):
             for acct_field, target, attr in st["close_targets"]:
                 tinfo = st["fields"].get(target, {})
+                # A recipient merely NAMED authority/admin/owner
+                # who is a Signer proves nothing: anyone signs for
+                # themselves. Binding needs has_one/constraint.
                 bound_target = target in st.get("bound_fields", set()) \
                     or bool(re.search(
                         r"has_one\s*=\s*" + re.escape(target) + r"\b",
-                        attr)) or (
-                        target in ("authority", "admin", "owner",
-                                   "treasury")
-                        and "Signer" in tinfo.get("type", ""))
+                        attr))
                 if not bound_target:
                     f.actions.add("fund-outflow")
                     add(("rust-close", f.name, acct_field),
@@ -3168,8 +4278,14 @@ def _move_guarded(f, local_names=()):
     body = f.body or ""
     spans = _conditional_spans(body)
     params = set(_move_param_types(f))
+    _act = re.search(r"coin::mint|::mint\s*\(|coin::burn|"
+                     r"transfer::(public_)?transfer|public_transfer|"
+                     r"coin::extract|balance::(split|take)", body)
+    _act_pos = _act.start() if _act else None
 
     def ok(pos):
+        if _act_pos is not None and pos > _act_pos:
+            return False
         return not _occurrence_conditional(body, pos, spans)
 
     # Aptos: cap resource at signer address (exists must be asserted;
@@ -3184,8 +4300,13 @@ def _move_guarded(f, local_names=()):
         if ok(m.start()):
             return True
     for m in re.finditer(
-            r"\b(assert_admin|only_admin|assert_owner|check_admin)\b",
+            r"\b(assert_admin|only_admin|assert_owner|check_admin)\b"
+            r"(\s*!)?",
             body):
+        # defined macro funs are expanded before this runs; a
+        # remaining assert_admin!() is undefined and proves nothing
+        if m.group(2):
+            continue
         if m.group(1) not in local_names and ok(m.start()):
             return True
     # signer/sender == stored-or-constant identity
@@ -3239,6 +4360,7 @@ def _move_cap_hands_out(f, cap=None):
 
 def _deep_audit_move_impl(src, aptos=False):
     stripped = strip_comments_strings(src or "")
+    stripped, _macro_defs, _macro_unexp = _expand_move_macros(stripped)
     lines = _Lines(stripped)
     # capability structs: *Cap without copy/drop abilities
     cap_types = {"TreasuryCap", "AdminCap", "UpgradeCap", "MintCap",
@@ -3521,8 +4643,14 @@ def _ton_body_guarded(body, params="", local_names=()):
     data, not the sender (audit-4)."""
     body = body or ""
     spans = _conditional_spans(body)
+    _act = re.search(r"nativeSendMessage|send_raw_message|"
+                     r"\bsend\s*\(|set_code|nativeSetCode|"
+                     r"self\.\w+\s*(?:\+=|-=)", body)
+    _act_pos = _act.start() if _act else None
 
     def ok(pos):
+        if _act_pos is not None and pos > _act_pos:
+            return False
         return not _occurrence_conditional(body, pos, spans)
 
     real_alias, fake_alias = set(), set()
@@ -3558,10 +4686,15 @@ def _ton_body_guarded(body, params="", local_names=()):
         r"context\(\)\.sender\s*==(?!\s*FAKE)|==\s*context\(\)\.sender",
         r"\bsender\s*\(\s*\)\s*==(?!\s*FAKE)|(?<!FAKE_IDENTITY\s)==\s*sender\s*\(\s*\)",
         r"sender_address\s*==|==\s*sender_address",
-        r"equal_slices\s*\([^)]*sender_address",
+        # throw_unless(equal_slices(sender, admin)) guards;
+        # throw_if(equal_slices(sender, admin)) is the opposite
+        # (blocks only the admin) and must never count.
         r"throw_unless\s*\([^;]*equal_slices\s*\([^)]*"
         r"sender_address",
-        r"nativeThrowUnless\s*\([^)]*ctx\.sender",
+        r"nativeThrowUnless\s*\([^)]*(?:ctx\.sender|sender\s*\(\s*\))"
+        r"\s*==\s*self\.(?:admin|owner|authority)",
+        r"nativeThrowUnless\s*\([^)]*self\.(?:admin|owner|authority)"
+        r"\s*==\s*(?:ctx\.sender|sender\s*\(\s*\))",
         r"require\s*\([^)]*ctx\.sender\s*==",
         r"if\s*\(\s*(?:ctx\.sender|sender\s*\(\s*\))\s*!="
         r"\s*self\.(?:admin|owner|authority)\s*\)\s*\{?\s*"
@@ -3594,6 +4727,14 @@ def _ton_body_guarded(body, params="", local_names=()):
                          cleaned):
         if m.group(1) not in local_names and ok(m.start()):
             return True
+    # Tact Ownable trait: self.onlyOwner() call guards; the trait
+    # declaration alone (with Ownable) does not. A locally defined
+    # onlyOwner is evaluated through helper propagation instead.
+    if "onlyOwner" not in local_names:
+        for m in re.finditer(r"\bself\.onlyOwner\s*\(\s*\)",
+                             cleaned):
+            if ok(m.start()):
+                return True
     return False
 
 
@@ -3707,6 +4848,27 @@ def _deep_audit_ton_impl(src):
                                         rest):
                                 f.guarded = True
                     fns.append(f)
+        # FunC asm functions: opcode facts from the raw asm string
+        # (SENDRAWMSG = drain path, SETCODE/SETDATA = upgrade path).
+        # Unknown asm helpers prove nothing by name.
+        for m in re.finditer(
+                r"(?:\(\)|int|slice|cell|builder|tuple)\s+"
+                r"([A-Za-z_]\w*)\s*\(([^)]*)\)\s*"
+                r"(?:impure\s*)?asm\s*(?:\([^)]*\)\s*)?"
+                r"\"([^\"]*)\"\s*;", raw):
+            asm_text = m.group(3).upper()
+            markers = []
+            if "SENDRAWMSG" in asm_text:
+                markers.append("send_raw_message(msg, 128);")
+            if "SETCODE" in asm_text:
+                markers.append("set_code(x);")
+            if "SETDATA" in asm_text:
+                markers.append("set_data(x);")
+            fns.append(_GFn(
+                name=m.group(1), public=False, params=m.group(2),
+                body=" ".join(markers) or "asm_opaque();",
+                line=lines.no(m.start()), end_line=lines.no(m.end()),
+                header=" ".join(raw[m.start():m.end()].split())[:200]))
         # other FunC functions as helpers
         for m in re.finditer(
                 r"(?:^|\n)\s*(?:\(\)|int|slice|cell|builder|tuple)\s+"
@@ -3761,7 +4923,11 @@ def _deep_audit_ton_impl(src):
         is_upgrade = bool(re.search(r"set_code\s*\(|nativeSetCode\s*\(",
                                     body))
         is_withdraw = any(k in lname for k in
-                          ("withdraw", "sweep", "drain", "rescue"))
+                          ("withdraw", "sweep", "drain", "rescue")) \
+            or bool(re.search(
+                r"SendRemainingBalance|SendRemainingValue|"
+                r"myBalance\s*\(\s*\)|mode\s*[:=]\s*128\b|"
+                r"send_raw_message\s*\([^)]*,\s*128\s*\)", body))
         sends = bool(re.search(
             r"send_raw_message|nativeSendMessage|\bsend\s*\(", body))
         if is_mint:

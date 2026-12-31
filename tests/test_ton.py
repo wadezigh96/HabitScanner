@@ -20,7 +20,7 @@ def addr_cell(wc=0, hash_hex=ADMIN_HASH):
 
 
 def fake_account(state="active", balance="5000000000", code="dGVzdA=="):
-    def _get(address):
+    def _get(address, base=None):
         return {"state": state, "balance": balance, "code": code,
                 "data": "dGVzdA==", "frozen_hash": "abc", "suspended": False}
     return _get
@@ -29,7 +29,7 @@ def fake_account(state="active", balance="5000000000", code="dGVzdA=="):
 def fake_methods(jetton=None, wallet=None, seqno=None, pubkey=None):
     table = {"get_jetton_data": jetton, "get_wallet_data": wallet,
              "seqno": seqno, "get_public_key": pubkey}
-    return lambda address, method: (table.get(method), False)
+    return lambda address, method, base=None: (table.get(method), False)
 
 
 class TestTonAddressParse(unittest.TestCase):
@@ -105,7 +105,7 @@ class TestTonScan(unittest.TestCase):
         self.assertIn("ton-plain-wallet", ids)
 
     def test_api_failure_unscored(self):
-        def boom(address):
+        def boom(address, base=None):
             raise OSError("rate limited")
         r = self.scan(account=boom)
         self.assertIsNone(r["score"])

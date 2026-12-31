@@ -101,9 +101,14 @@ _SCENARIOS = {
     "payable": ("Credit without payment",
                 ["attacker sends 0 value"],
                 "attacker is credited as if they had paid"),
+    "asm": ("Inline-assembly sink takeover/drain",
+            ["attacker holds no owner/admin role"],
+            "assembly call/sstore/selfdestruct executes at the "
+            "attacker's command"),
 }
 
 _ID_FAMILY = [
+    ("deep-asm-", "asm"),
     ("burnfrom", "allowance"), ("flashloan-callback", "withdraw"),
     ("merkle-claim", "withdraw"), ("reset-initializer", "initialize"),
     ("empty-pause", "pause"), ("allowance", "allowance"), ("transferfrom", "allowance"),
@@ -621,6 +626,30 @@ def _gate_fee_bound(c, f):
     return False, "fee setter has no upper bound"
 
 
+def _gate_asm(c, f):
+    """Assembly sink replay: re-derive from deep-audit Yul analysis.
+    A critical/high asm sink with no bound caller() guard confirms;
+    a guarded (medium centralization) sink blocks the unprivileged
+    attacker; unchecked-success / staticcall shapes stay
+    inconclusive — they are not by themselves a proven drain."""
+    if c is None:
+        return None, "assembly target contract not located"
+    sinks = _da._asm_findings(c, f)
+    hard = [s for s in sinks if s[3] in ("critical", "high")]
+    if hard:
+        return False, ("assembly sink re-derived from source: "
+                       + hard[0][2])
+    guarded = [s for s in sinks if s[3] == "medium"
+               and "guarded" in s[2]]
+    if guarded or getattr(f, "guarded", False):
+        return True, ("assembly sink sits behind a bound guard "
+                      "(modifier/sender check or assembly caller() "
+                      "check vs stored identity)")
+    return None, ("assembly shape located but no proven drain/"
+                  "takeover chain (unchecked success or read-only "
+                  "call); not claimed")
+
+
 def _gate_payable(c, f):
     body = f.body_all or f.body
     if _has(body, r"msg\.value"):
@@ -636,6 +665,7 @@ _GATES = {
     "signature": _gate_signature, "pause": _gate_alt_path("pause"),
     "blacklist": _gate_alt_path("blacklist"), "fee": _gate_alt_path("fee"),
     "fee-bound": _gate_fee_bound, "payable": _gate_payable,
+    "asm": _gate_asm,
 }
 
 # Abstract state the simulation moves, per family: (key, before, after)
@@ -656,6 +686,8 @@ _STATE = {
     "upgrade": ("implementation / logic", "original", "attacker-controlled"),
     "fee-bound": ("fee", "small %", "~100%"),
     "payable": ("attacker credit vs paid", "0 / 0", "1,000 / 0"),
+    "asm": ("contract balance / privileged storage",
+            "contract-held / owner-set", "attacker / attacker-set"),
 }
 
 
@@ -1554,6 +1586,11 @@ def _rust_guard_eval(f, structs, local_names, dialect):
         if authed and stored and not bare_param:
             supplementary = ("authenticated sender compared to the "
                              "stored admin/owner")
+    if supplementary is None and st and st.get("own_asset"):
+        supplementary = ("token::authority/mint::authority bound "
+                         "to the Signer: SPL enforces the signer "
+                         "owns the debited account / is the mint "
+                         "authority (own-asset movement)")
     if supplementary is None:
         for _cm in re.finditer(
                 r"(?:predecessor_account_id\(\)|info\.sender)\s*"
@@ -1603,12 +1640,14 @@ def _rust_guard_eval(f, structs, local_names, dialect):
 
 def _parse_rust(src, dialect):
     stripped = _da.strip_comments_strings(src[:MAX_SOURCE])
+    stripped, _md, _mu = _da._expand_rust_macros(stripped)
     lines = _da._Lines(stripped)
     structs = _da._rust_accounts_structs(stripped)
     fns = _da._rust_functions(stripped, lines)
     fns, _total, skipped = _da._cap_fns(fns)
+    _by_name = {g.name: g for g in fns}
     for f in fns:
-        if _da._RUST_GUARD.search(f.attrs):
+        if _da._rust_attr_guarded(f, _by_name):
             f.guarded = True
         cm = re.search(r"Context\s*<[^>]*?([A-Z]\w*)\s*"
                        r"(?:<[^>]*>)?\s*>", f.params)
@@ -1630,6 +1669,7 @@ def _parse_rust(src, dialect):
 
 def _parse_move(src, dialect):
     stripped = _da.strip_comments_strings(src[:MAX_SOURCE])
+    stripped, _md, _mu = _da._expand_move_macros(stripped)
     lines = _da._Lines(stripped)
     cap_types = {"TreasuryCap", "AdminCap", "UpgradeCap", "MintCap",
                  "BurnCap", "PauseCap"}

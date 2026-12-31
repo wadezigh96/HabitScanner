@@ -17,7 +17,7 @@ class TestRobinhoodChain(unittest.TestCase):
         # Blockscout API answers 403 to keyless clients (verified
         # live), so source is Sourcify-only like Ink: no fake route.
         self.assertIsNone(c["blockscout"])
-        self.assertEqual(len(app.CHAINS), 9)
+        self.assertEqual(len(app.CHAINS), 10)  # 9 mainnet + Sepolia testnet
 
     def test_bsc_still_rejected(self):
         self.assertNotIn("bsc", app.CHAINS)

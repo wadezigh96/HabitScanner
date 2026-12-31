@@ -1,6 +1,29 @@
 # Changelog
 
 ## Unreleased
+- Assembly + macro level-up (526 tests): Solidity/Yul inline
+  assembly analysis (delegatecall/call/staticcall/selfdestruct,
+  sstore to EIP-1967/owner slots and caller-chosen slots, caller()
+  guard recognition incl. switch/positive-if forms, origin() guard
+  flagged, fake Transfer log, create/create2, unchecked call
+  success; benign math assembly no longer accused; guarded paths
+  medium/blocked, unguarded proven paths critical/confirmed).
+  Rust macro_rules! and Move macro fun expansion at invocation
+  sites (statement + item-generating, repetition, hygiene rename,
+  bounded); undefined/empty guard macros no longer trusted by name;
+  guard-after-action no longer counts. Anchor Accounts parser:
+  nested seeds=[...] attributes, order-insensitive constraint
+  binding, self-equality/!=/|| rejected, close-to-named-signer no
+  longer bound, token::authority/mint::authority own-asset CPI
+  recognised, access_control local check evaluated by body.
+  Tact/FunC: nativeThrowUnless/throw_if polarity fixed, Ownable
+  onlyOwner() recognised, SendRemainingBalance/myBalance drain,
+  FunC asm SENDRAWMSG/SETCODE/SETDATA facts. Screenshot gaps:
+  Sui UpgradeCap owner/policy resolved via publish/upgrade
+  transaction; TON testnet routing; Sepolia testnet chain; Ink
+  second RPC + bytecode PUSH4 selector surface on unverified path.
+  Zcash shielded and keyless TON/Tron API dependence remain
+  inherent and labelled, not faked.
 - Audit-7 remaining gaps closed (490 tests): cockroach verdicts now
   move the score (confirmed 1.5x finding penalty, blocked 0.5x,
   inconclusive neutral, confirmed chain/fallback/second-pass

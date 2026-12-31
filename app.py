@@ -918,8 +918,11 @@ def scan_solidity(src):
         head = _enclosing_header(_lines, i - 1)
         window = "\n".join(_lines[max(0, i - 12):i + 2])
         if _GUARD_RE.search(head) or _GUARD_RE.search(window) or \
-                re.search(r"\b(internal|private|fallback|receive)\b", head):
-            continue
+                re.search(r"\b(internal|private|fallback|receive)\b", head) \
+                or re.search(r"delegatecall\s*\(\s*gas\s*\(\s*\)\s*,\s*"
+                             r"sload\s*\(", ln) \
+                or re.search(r"eq\s*\(\s*caller\s*\(\s*\)", window):
+            continue  # fixed-implementation proxy / asm caller guard
         f.append(finding(
             "assembly-delegatecall",
             "Assembly delegatecall in unguarded public function",
@@ -1149,10 +1152,17 @@ def scan_solidity(src):
                              "// Expose increaseAllowance/decreaseAllowance (OpenZeppelin ERC20 does).", i))
             break
 
-    # --- assembly
-    for i, ln in find_lines(src, r"\bassembly\s*\{"):
-        f.append(finding("inline-assembly", "Inline assembly block", "medium", "high", ln,
-                         "Assembly bypasses Solidity safety checks; needs manual review.",
+    # --- assembly with dangerous opcodes (benign math/memory asm is
+    # not accused; deep audit judges each sink with guard binding
+    # and dedupes this regex finding inside the same function)
+    for i, ln in find_lines(src, r"\bassembly\b[^{;]*\{"):
+        _win = "\n".join(_lines[i - 1:i + 40])
+        if not re.search(r"\b(delegatecall|callcode|call|staticcall|"
+                         r"selfdestruct|sstore|create2?|log[0-4]|"
+                         r"origin)\s*\(", _win):
+            continue
+        f.append(finding("inline-assembly", "Inline assembly block with dangerous opcodes", "medium", "high", ln,
+                         "Assembly bypasses Solidity safety checks; each sink needs a bound guard and manual review.",
                          "// Document invariants, prefer Solidity, add tests for edge cases.", i))
         break
 
@@ -1583,9 +1593,29 @@ def scan_solidity(src):
         "deep-paired-setter-unguarded": {"unguarded-setter"},
         "deep-unguarded-withdraw": {"unguarded-setter"},
         "deep-unguarded-upgrade": {"unguarded-setter"},
-        "deep-unguarded-delegatecall": {"delegatecall"},
-        "deep-guarded-delegatecall": {"delegatecall"},
-        "deep-proxy-delegatecall": {"delegatecall"},
+        "deep-unguarded-delegatecall": {"delegatecall",
+                                        "assembly-delegatecall",
+                                        "inline-assembly"},
+        "deep-guarded-delegatecall": {"delegatecall",
+                                      "assembly-delegatecall",
+                                      "inline-assembly"},
+        "deep-proxy-delegatecall": {"delegatecall",
+                                    "assembly-delegatecall",
+                                    "inline-assembly"},
+        "deep-asm-selfdestruct": {"selfdestruct", "inline-assembly"},
+        "deep-asm-call-drain": {"inline-assembly", "unguarded-setter"},
+        "deep-asm-arbitrary-call": {"inline-assembly",
+                                    "arbitrary-call"},
+        "deep-asm-call": {"inline-assembly"},
+        "deep-asm-sstore": {"inline-assembly", "unguarded-setter"},
+        "deep-asm-upgrade-slot": {"inline-assembly",
+                                  "unguarded-setter"},
+        "deep-asm-create": {"inline-assembly"},
+        "deep-asm-fake-transfer-log": {"inline-assembly"},
+        "deep-asm-staticcall": {"inline-assembly"},
+        "deep-asm-origin-guard": {"inline-assembly", "tx-origin"},
+        "deep-asm-unchecked-call": {"inline-assembly",
+                                    "unchecked-call"},
         "deep-signature-replay": {"ecrecover-unchecked", "permit-replay"},
         "deep-auth-bypass-weak-guard": {"tx-origin", "unguarded-setter",
                                         "unguarded-mint", "uncapped-mint"},
@@ -1997,8 +2027,18 @@ CHAINS = {
     # clients, so verified source comes from Sourcify or falls back
     # to bytecode checks via the public RPC, labeled unverified.
     "ink": {"id": 57073, "rpc": "https://rpc-gel.inkonchain.com",
+            "rpc_fallback": "https://ink.drpc.org",
             "blockscout": None,
             "explorer": "https://explorer.inkonchain.com"},
+    # Sepolia testnet: free RPC (drpc, tenderly fallback); explorer
+    # source is Cloudflare-gated keyless, Sourcify is tried instead.
+    # Testnet value is not real money; findings still describe the
+    # code, meta labels the network as testnet.
+    "sepolia": {"id": 11155111, "rpc": "https://sepolia.drpc.org",
+                "rpc_fallback": "https://sepolia.gateway.tenderly.co",
+                "blockscout": None,
+                "explorer": "https://sepolia.etherscan.io",
+                "testnet": True},
     # X Layer (OKX L2): Sourcify supports chain 196 (verified live);
     # explorer is OKLink, no public Blockscout instance, so verified
     # source comes from Sourcify or falls back to bytecode checks.
@@ -2107,6 +2147,9 @@ def scan_evm_address(chain, address):
                          + (", or XKO + 40 hex on X Layer" if chain == "xlayer" else "")
                          + ").")
     meta = {"chain": chain, "chain_id": CHAINS[chain]["id"], "address": address}
+    if CHAINS[chain].get("testnet"):
+        meta["testnet"] = True
+        meta["network"] = f"{chain} testnet (no real value)"
     if CHAINS[chain].get("explorer"):
         meta["explorer"] = CHAINS[chain]["explorer"]
     # Source providers and eth_getCode are independent: run them
@@ -2217,6 +2260,24 @@ def scan_evm_address(chain, address):
                                     f"opcode 0x{op:02x} in bytecode "
                                     "(PUSH data excluded; metadata trailer may still false-positive)",
                                     why, fix))
+    _sels = _bytecode_selectors(code)
+    if _sels:
+        meta["bytecode_selectors"] = _sels
+        _priv = [n for n in _sels if n.split("(")[0] in (
+            "mint", "burn", "pause", "unpause", "transferOwnership",
+            "upgradeTo", "upgradeToAndCall", "upgrade", "setFee",
+            "setTax")]
+        if _priv:
+            findings.append(finding(
+                "bytecode-privileged-selectors",
+                "Privileged function selectors present in bytecode",
+                "medium", "medium", ", ".join(_priv),
+                "These selectors appear as PUSH4 constants (usually "
+                "the dispatcher), so the contract exposes these "
+                "functions. Without verified source their guards "
+                "cannot be checked here.",
+                "// Verify source on Sourcify/explorer, then paste "
+                "it for a guard check."))
     result = summarize("evm", findings, meta)
     _scan_proxy_implementation(chain, address, result,
                                prefetched_code=code)
@@ -2236,6 +2297,60 @@ def _bytecode_opcodes(code_hex):
         ops.add(op)
         i += 1 + (op - 0x5f) if 0x60 <= op <= 0x7f else 1
     return ops
+
+
+# Well-known function selectors recognizable from PUSH4 constants in
+# dispatcher bytecode. Presence proves the selector is compared in
+# code (usually the dispatcher), not that the function is unguarded.
+_KNOWN_SELECTORS = {
+    "40c10f19": "mint(address,uint256)",
+    "9dc29fac": "burn(address,uint256)",
+    "42966c68": "burn(uint256)",
+    "8456cb59": "pause()",
+    "3f4ba83a": "unpause()",
+    "f2fde38b": "transferOwnership(address)",
+    "715018a6": "renounceOwnership()",
+    "8da5cb5b": "owner()",
+    "3659cfe6": "upgradeTo(address)",
+    "4f1ef286": "upgradeToAndCall(address,bytes)",
+    "ba9a7a56": "upgrade(address,address)",
+    "a9059cbb": "transfer(address,uint256)",
+    "23b872dd": "transferFrom(address,address,uint256)",
+    "70a08231": "balanceOf(address)",
+    "18160ddd": "totalSupply()",
+    "d0e30db0": "deposit()",
+    "2e1a7d4d": "withdraw(uint256)",
+    "e8e33700": "addLiquidity(address,address,uint256,uint256,uint256,uint256,address,uint256)",
+    "c51c3c8f": "setFee(uint256)",
+    "69fe0e2d": "setTax(uint256)",
+}
+
+
+def _bytecode_selectors(code_hex):
+    """PUSH4 constants in bytecode -> known function names present.
+    Used on the unverified path (e.g. Ink, where the explorer API is
+    keyless-rejected and Sourcify has no source) so the callable
+    surface is still partially visible. A selector constant can
+    also appear in data, so this is a surface hint, not proof of
+    an unguarded function."""
+    try:
+        raw = bytes.fromhex(code_hex[2:])
+    except ValueError:
+        return []
+    found, i = [], 0
+    while i < len(raw):
+        op = raw[i]
+        if op == 0x63 and i + 4 < len(raw):  # PUSH4
+            sel = raw[i + 1:i + 5].hex()
+            name = _KNOWN_SELECTORS.get(sel)
+            if name and name not in found:
+                found.append(name)
+            i += 5
+        elif 0x60 <= op <= 0x7f:
+            i += 1 + (op - 0x5f)
+        else:
+            i += 1
+    return found
 
 
 # EIP-1967 implementation slot
@@ -3547,6 +3662,130 @@ query ($address: SuiAddress!) {
 }"""
 
 
+SUI_UPGRADE_CAP_QUERY = """
+query($address: SuiAddress!) {
+  object(address: $address) {
+    previousTransaction {
+      effects { objectChanges { nodes {
+        address
+        outputState { asMoveObject { contents {
+          type { repr } json } } }
+        inputState { asMoveObject { contents {
+          type { repr } json } } }
+      } } }
+    }
+  }
+}
+"""
+
+
+def _sui_upgrade_cap_finding(package_address, meta):
+    """Find the package's UpgradeCap via the publish/upgrade
+    transaction's object changes, then read its CURRENT owner and
+    policy. If any step fails the holder stays honestly unknown —
+    never guessed (a cap can also be made immutable or burned,
+    which this lookup cannot prove)."""
+    unknown = finding(
+        "sui-upgrade-cap-unknown",
+        "Package: UpgradeCap holder could not be resolved",
+        "medium", "high", f"package {package_address}",
+        "Sui packages are upgradeable by whoever holds the matching "
+        "0x2::package::UpgradeCap. The cap was not found in the "
+        "package's last publish/upgrade transaction (or the lookup "
+        "failed), so upgrade trust is unverified here. The cap may "
+        "also have been made immutable or burned — that is not "
+        "proven either.",
+        "// Ask the team to publish the UpgradeCap object id and "
+        "scan it here;\n"
+        "// best: cap in a multisig, or made immutable "
+        "(package::make_immutable).")
+    try:
+        data = http_json(SUI_GRAPHQL,
+                         {"query": SUI_UPGRADE_CAP_QUERY,
+                          "variables": {"address": package_address}},
+                         timeout=15, retries=0)
+        if not isinstance(data, dict) or data.get("errors"):
+            return unknown
+        nodes = (((((data.get("data") or {}).get("object") or {})
+                   .get("previousTransaction") or {})
+                  .get("effects") or {})
+                 .get("objectChanges") or {}).get("nodes") or []
+        cap_id = None
+        for node in nodes:
+            if not isinstance(node, dict):
+                continue
+            for state_key in ("outputState", "inputState"):
+                contents = ((node.get(state_key) or {})
+                            .get("asMoveObject") or {}).get(
+                                "contents") or {}
+                repr_ = ((contents.get("type") or {}).get("repr")
+                         or "")
+                if repr_.endswith("::package::UpgradeCap"):
+                    fields = contents.get("json") or {}
+                    if str(fields.get("package") or "").lower() == \
+                            str(package_address).lower():
+                        cap_id = node.get("address")
+                        break
+            if cap_id:
+                break
+        if not cap_id:
+            return unknown
+        cap = sui_object(cap_id)
+        if not cap:
+            return unknown
+        contents = ((cap.get("asMoveObject") or {})
+                    .get("contents") or {})
+        fields = contents.get("json") or {}
+        policy = fields.get("policy")
+        owner = cap.get("owner") or {}
+        owner_kind = owner.get("__typename")
+        owner_addr = ((owner.get("address") or {}).get("address")
+                      if isinstance(owner.get("address"), dict)
+                      else None)
+        meta["upgrade_cap_id"] = cap_id
+        meta["upgrade_cap_owner"] = owner_addr
+        meta["upgrade_cap_owner_kind"] = owner_kind
+        meta["upgrade_policy"] = policy
+        if owner_kind == "Immutable":
+            return finding(
+                "sui-upgrade-immutable",
+                "Package UpgradeCap is immutable",
+                "info", "high", f"cap {cap_id}",
+                "The UpgradeCap object is immutable, so nobody can "
+                "upgrade this package.",
+                "// No action needed.")
+        if isinstance(policy, int) and policy >= 192:
+            return finding(
+                "sui-upgrade-immutable",
+                "Package upgrade policy is dependency-only (immutable)",
+                "info", "high", f"cap {cap_id} policy {policy}",
+                "Policy >= 192 means only dependency upgrades are "
+                "allowed; package code cannot change.",
+                "// No action needed.")
+        if owner_kind == "Shared":
+            return finding(
+                "sui-upgrade-cap-shared",
+                "Package UpgradeCap is a shared object",
+                "critical", "high", f"cap {cap_id}",
+                "A shared UpgradeCap can be used by anyone to "
+                "upgrade (replace) this package's code.",
+                "// Move the cap to a multisig or make it immutable.")
+        return finding(
+            "sui-upgrade-cap",
+            "Package is upgradeable by the UpgradeCap holder",
+            "high", "high",
+            f"cap {cap_id} owner {owner_addr or owner_kind} "
+            f"policy {policy}",
+            "Whoever holds this UpgradeCap can replace the package "
+            "code (policy 0 = compatible upgrade). Trust depends "
+            "entirely on that holder; a single address is a single "
+            "point of compromise.",
+            "// Best: cap in a multisig, or make_immutable once "
+            "the code is final.")
+    except Exception:
+        return unknown
+
+
 def scan_sui_address(address):
     address = (address or "").strip()
     if re.fullmatch(r"suiprivkey1[0-9a-z]+", address):
@@ -3604,16 +3843,7 @@ def scan_sui_address(address):
         modules = [n.get("name") for n in
                    ((package.get("modules") or {}).get("nodes") or [])]
         meta["modules"] = modules
-        findings.append(finding(
-            "sui-upgrade-cap-unknown",
-            "Package: UpgradeCap holder cannot be seen from the package id",
-            "medium", "high", f"package {address}",
-            "Sui packages are upgradeable by whoever holds the matching "
-            "0x2::package::UpgradeCap; that holder is not discoverable from the "
-            "package object alone, so upgrade trust is unverified here.",
-            "// Ask the team to publish the UpgradeCap object id and scan it here;\n"
-            "// best: cap in a multisig, or made immutable "
-            "(package::make_immutable)."))
+        findings.append(_sui_upgrade_cap_finding(address, meta))
         # Package ABI: entry functions are the callable surface.
         try:
             if isinstance(_fn_res, Exception):
@@ -5354,6 +5584,7 @@ def scan_cosmwasm_source(src):
 # Tact/FunC (kind "ton_source"). API failure is api-unavailable — never
 # a fake safe verdict.
 TONCENTER = "https://toncenter.com/api/v2"
+TONCENTER_TESTNET = "https://testnet.toncenter.com/api/v2"
 _TON_TAGS = {0x11: (True, False), 0x51: (False, False),
              0x91: (True, True), 0xD1: (False, True)}
 
@@ -5421,9 +5652,9 @@ def ton_friendly_address(workchain, hash_hex, bounceable=True):
     return base64.urlsafe_b64encode(full).decode().rstrip("=")
 
 
-def _ton_account(address):
+def _ton_account(address, base=TONCENTER):
     """toncenter getAddressInformation -> result dict. Raises on failure."""
-    url = (TONCENTER + "/getAddressInformation?address="
+    url = (base + "/getAddressInformation?address="
            + urllib.parse.quote(address, safe=""))
     data = http_json(url, timeout=20)
     if not isinstance(data, dict) or not data.get("ok") \
@@ -5432,12 +5663,12 @@ def _ton_account(address):
     return data["result"]
 
 
-def _ton_run_get_method(address, method):
+def _ton_run_get_method(address, method, base=TONCENTER):
     """Read-only get method -> (stack_or_None, transport_failed).
     Missing method (nonzero exit) is not a transport failure; HTTP
     429/5xx/network failure is, and marks coverage partial."""
     try:
-        data = http_json(TONCENTER + "/runGetMethod",
+        data = http_json(base + "/runGetMethod",
                          {"address": address, "method": method, "stack": []},
                          timeout=20)
     except urllib.error.HTTPError as e:
@@ -5501,19 +5732,28 @@ def _ton_stack_address(item):
 def scan_ton_address(address):
     address = (address or "").strip()
     parsed = parse_ton_address(address)  # raises ValueError
+    _testnet = bool(parsed["testnet"])
+    _ton_base = TONCENTER_TESTNET if _testnet else TONCENTER
     meta = {"address": address, "raw_address": parsed["raw"],
             "workchain": parsed["workchain"],
-            "network": "TON mainnet (toncenter public API)",
+            "network": ("TON testnet (toncenter public API)"
+                        if _testnet else
+                        "TON mainnet (toncenter public API)"),
+            "testnet": _testnet,
             "source": "Code/data cells are on-chain but Tact/FunC source "
                       "is not verified anywhere; paste source for code "
                       "checks."}
-    if parsed["testnet"]:
-        raise ValueError("That is a TON TESTNET address (kQ.../0Q...). "
-                         "This scanner checks mainnet only — paste the "
-                         "mainnet EQ.../UQ... address.")
     findings = []
+    if _testnet:
+        findings.append(finding(
+            "testnet", "TON testnet contract", "info", "high", address,
+            "This address is on TON testnet: balances and tokens here "
+            "have no real value. Findings describe the code only and "
+            "say nothing about any mainnet deployment.",
+            "// Scan the mainnet EQ.../UQ... address before trusting "
+            "real funds."))
     try:
-        acct = _ton_account(address)
+        acct = _ton_account(address, _ton_base)
     except Exception:
         findings.append(finding(
             "api-unavailable",
@@ -5566,7 +5806,7 @@ def scan_ton_address(address):
             "messages normally.",
             "// Do not interact until the suspension is lifted."))
     # Jetton master?
-    jetton, _jetton_fail = _ton_run_get_method(address, "get_jetton_data")
+    jetton, _jetton_fail = _ton_run_get_method(address, "get_jetton_data", _ton_base)
     is_jetton_master = bool(jetton and len(jetton) >= 3
                             and _ton_stack_num(jetton[0]) is not None)
     if is_jetton_master:
@@ -5624,7 +5864,7 @@ def scan_ton_address(address):
                     "// Renounce admin (zero address) once metadata is "
                     "final, or use a multisig."))
     else:
-        wallet_data, _wallet_fail = _ton_run_get_method(address, "get_wallet_data")
+        wallet_data, _wallet_fail = _ton_run_get_method(address, "get_wallet_data", _ton_base)
         if wallet_data and len(wallet_data) >= 3 \
                 and _ton_stack_num(wallet_data[0]) is not None:
             owner = _ton_stack_address(wallet_data[1])

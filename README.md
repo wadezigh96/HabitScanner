@@ -23,7 +23,7 @@ and a fix for each one.**
 </div>
 
 HabitScanner is a free, keyless contract risk scanner for **10 address
-kinds** (EVM across **9 chains**, plus Solana, NEAR, Sui, Zcash,
+kinds** (EVM across **9 mainnet chains + Sepolia testnet**, plus Solana, NEAR, Sui, Zcash,
 Stellar, Injective, TON, Aptos and Tron) plus **pasted source**
 (Solidity, Rust incl. NEAR/Zcash flavors, Move, TON) — 16 scan kinds
 in total. Every
@@ -110,8 +110,9 @@ third-party contract, or when reviewing code you inherited.
   label — and an honest **no score** when a scan cannot actually
   check anything, instead of a reassuring grade it cannot back up.
 - **Many networks, one tool.** 10 address kinds — EVM across
-  9 chains (Ethereum, Base, Arbitrum, Optimism, Polygon, Ink,
-  X Layer, Injective EVM, Robinhood Chain) plus Solana, NEAR, Sui,
+  9 mainnet chains (Ethereum, Base, Arbitrum, Optimism, Polygon, Ink,
+  X Layer, Injective EVM, Robinhood Chain) plus Sepolia testnet,
+  Solana, NEAR, Sui,
   Zcash, Stellar, Injective, TON, Aptos and Tron — and 6 pasted-
   source kinds (Solidity, Rust, NEAR Rust, Zcash Rust, Move, TON):
   16 scan kinds in total.
@@ -398,12 +399,21 @@ COOP). Details:
 
 ## Honest limits
 
-- Pattern + structural scanner, **not an audit**. Deep Audit parses
-  Solidity/Rust/Move/TON structure with lightweight parsers — not
-  compiler ASTs, and macros are read as written, not expanded.
-  Inheritance/imports outside the scanned source are recognised only
-  by common guard/capability names; inline assembly is not analysed;
-  conditional helper calls can hide or invent paths. The cockroach
+- Pattern + structural scanner, **not an audit** and not Slither:
+  no compiler AST, no symbolic execution, no formal verification.
+  Deep Audit parses Solidity/Rust/Move/TON structure with lightweight
+  parsers. Solidity inline assembly (Yul) is analysed for
+  delegatecall/call/staticcall/selfdestruct/sstore-to-critical-slots,
+  caller() guards and fake Transfer logs, but computed mapping slots
+  and complex Yul control flow are not fully resolved. Rust
+  `macro_rules!` and Move `macro fun` definitions in the scanned
+  source are expanded at invocation sites (bounded depth/size);
+  macros defined in other files/crates, proc-macros and Anchor derive
+  internals cannot be expanded, and an undefined guard macro is
+  never trusted by name. Inheritance/imports outside the scanned
+  source are recognised only by common guard/capability names;
+  conditional helper calls can hide or invent paths. Business-logic
+  bugs can still pass. The cockroach
   now cross-checks Solidity verdicts with an independent second
   reader (own stripper/brace slicer, token-pattern guards) that can
   veto an unproven "confirmed" and add narrow discoveries, but both
@@ -416,19 +426,29 @@ COOP). Details:
   Solana/NEAR/Stellar/Injective/TON/Aptos/Tron addresses reveal who
   *can* act, not whether each function actually checks the caller.
   Paste source for code-level checks.
-- Sui package ids do not reveal who holds the UpgradeCap; that trust
-  is flagged as unverified rather than assumed away.
+- Sui package scans resolve the UpgradeCap from the package's last
+  publish/upgrade transaction and read its current owner/policy.
+  If that lookup fails (cap moved in a way the transaction history
+  does not show, made immutable, or burned), the holder is flagged
+  unverified rather than assumed away.
 - EVM contracts without verified source get shallow bytecode checks
-  only, labeled unverified. Ink's explorer API rejects keyless
-  clients, so Ink source comes from Sourcify or bytecode fallback.
+  only, labeled unverified, plus a PUSH4 selector surface hint
+  (privileged selectors present; guards unchecked). Ink's explorer
+  API rejects keyless clients (403), so Ink source comes from
+  Sourcify or bytecode fallback; a second public Ink RPC is used as
+  fallback. No second keyless verified-source route for Ink exists
+  that we could verify.
 - Keyless upstreams rate-limit: toncenter and TronScan especially.
   Under load a scan can honestly return `api-unavailable` (no score)
   or partial coverage instead of guessing.
 - Zcash shielded (`zs`/`u1`) balances and history are encrypted and
   cannot be inspected from an address; transparent checks are hygiene
   only — Zcash has no general smart contracts.
-- Mainnet only. Testnet addresses are rejected where they can be
-  detected (e.g. TON).
+- Testnet: TON testnet addresses (kQ.../0Q...) are scanned against
+  testnet toncenter and labelled testnet (no real value); Sepolia
+  is available as an EVM chain option. Other networks are mainnet
+  only. A TON raw-form address carries no testnet flag and is
+  treated as mainnet.
 
 ## Contributing
 
