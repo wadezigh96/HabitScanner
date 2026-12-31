@@ -142,6 +142,63 @@ def execute_plan(plan, package_dir=None):
                 "output_tail": out[-2000:], "plan": plan}
 
 
+SUI_DEMO_PLAN = {"dialect": "sui", "module": "vault",
+                 "function": "mint_vuln",
+                 "finding_id": "deep-move-unguarded-mint",
+                 "assert": {"kind": "balance_delta_at_least",
+                            "amount": 1000},
+                 "negative_control": "guarded variant aborts "
+                                     "(AdminCap + sender check)"}
+
+_SUI_DEMO_TESTS = ("test_attacker_mints_vuln",
+                   "test_admin_mints_guarded",
+                   "test_attacker_blocked_guarded",
+                   "test_attacker_has_no_cap")
+
+
+def execute_sui_demo():
+    """Sui demo executed for real when sui CLI is available (PATH
+    or HABITSCANNER_SUI_CLI): examples/sui-vault-demo, attacker
+    mints vulnerable, admin positive control, attacker blocked on
+    guarded (expected_failure) and owns no AdminCap. Verified with
+    sui mainnet-v1.86.1 `sui move test` on Colab 2026-12-31.
+    No CLI = honest L2 scaffold, no L3 claimed."""
+    cli = os.environ.get("HABITSCANNER_SUI_CLI") or shutil.which("sui")
+    pkg = os.path.join(os.path.dirname(__file__), "examples",
+                       "sui-vault-demo")
+    if cli and os.path.isdir(pkg):
+        try:
+            r = subprocess.run([cli, "move", "test", "--path", pkg],
+                               capture_output=True, text=True,
+                               timeout=600)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return {"tier": "L2", "verdict": "unavailable",
+                    "reason": f"sui move test failed to run: {e}",
+                    "scaffold": scaffold(SUI_DEMO_PLAN),
+                    "plan": SUI_DEMO_PLAN}
+        out = (r.stdout or "") + (r.stderr or "")
+        passes = len(re.findall(r"\[ PASS\s+\]", out))
+        named = all(re.search(r"\[ PASS\s+\][^\n]*" + re.escape(t),
+                              out) for t in _SUI_DEMO_TESTS)
+        if r.returncode == 0 and passes >= 4 and named:
+            return {"tier": "L3", "verdict": "sui-move-test-proven",
+                    "detail": ("attacker mints vulnerable shared "
+                               "vault, blocked on guarded "
+                               "(expected_failure abort 1, owns no "
+                               "AdminCap), admin positive control; "
+                               "local sui move test only"),
+                    "output_tail": out[-1500:],
+                    "plan": SUI_DEMO_PLAN}
+        return {"tier": "L2", "verdict": "not-proven",
+                "output_tail": out[-1500:], "plan": SUI_DEMO_PLAN}
+    return {"tier": "L2", "verdict": "unavailable",
+            "reason": ("no sui CLI (PATH/HABITSCANNER_SUI_CLI) or "
+                       "demo package missing; scaffold emitted, "
+                       "not executed, no L3 claimed"),
+            "scaffold": scaffold(SUI_DEMO_PLAN),
+            "plan": SUI_DEMO_PLAN}
+
+
 def execute_demo():
     """Aptos demo executed for real when aptos CLI is available
     (PATH or HABITSCANNER_APTOS_CLI); else honest L2 scaffold."""

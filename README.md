@@ -245,7 +245,8 @@ python3 cli.py quantum --source lib.rs --json
 python3 cli.py quantum --dialect move --source vault.move  # Move Q-Score
 python3 cli.py quantum --dialect xlayer --source Token.sol  # EVM/X Layer Q-Score
 python3 cli.py quantum --dialect zcash --source wallet.rs   # Zcash Q-Score (or lone address)
-python3 cli.py cockroach-move --demo         # Move cockroach scaffold/local test
+python3 cli.py cockroach-move --demo         # Aptos vault demo, local aptos move test (L3)
+python3 cli.py cockroach-move --sui-demo     # Sui vault demo, local sui move test (L3)
 ```
 
 `quantum` scores source for quantum exposure (Solana Rust/Anchor

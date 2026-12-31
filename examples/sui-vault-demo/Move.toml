@@ -1,0 +1,9 @@
+[package]
+name = "demo"
+edition = "2024"
+version = "0.1.0"
+
+[dependencies]
+
+[addresses]
+demo = "0x0"

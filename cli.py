@@ -251,7 +251,9 @@ def _cmd_cockroach_solana(args):
 
 
 def _cmd_cockroach_move(args):
-    if args.demo:
+    if args.sui_demo:
+        out = cockroach_move.execute_sui_demo()
+    elif args.demo:
         out = cockroach_move.execute_demo()
     elif args.plan:
         with open(args.plan, encoding="utf-8") as fh:
@@ -261,7 +263,8 @@ def _cmd_cockroach_move(args):
             return 2
         out = cockroach_move.execute_plan(plan, package_dir=args.package_dir)
     else:
-        print("error: --demo or --plan required", file=sys.stderr)
+        print("error: --demo, --sui-demo, or --plan required",
+              file=sys.stderr)
         return 2
     print(json.dumps(out, indent=2))
     return 0 if out.get("tier") == "L3" else 3
@@ -603,7 +606,12 @@ def build_parser():
                         "-> local sui/aptos move test; L3 only if "
                         "exploit passes + negative control fails "
                         "(scaffold + honest unavailable without CLI)")
-    cm.add_argument("--demo", action="store_true")
+    cm.add_argument("--demo", action="store_true",
+                    help="Aptos vault demo (aptos CLI / "
+                         "HABITSCANNER_APTOS_CLI)")
+    cm.add_argument("--sui-demo", action="store_true",
+                    help="Sui vault demo (sui CLI / "
+                         "HABITSCANNER_SUI_CLI)")
     cm.add_argument("--plan", default=None)
     cm.add_argument("--package-dir", default=None)
     cm.set_defaults(func=_cmd_cockroach_move)

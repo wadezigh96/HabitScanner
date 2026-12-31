@@ -1,6 +1,18 @@
 # Changelog
 
 ## Unreleased
+- Phase-16 Sui cockroach L3 (709 tests): `examples/sui-vault-demo`
+  shared Vault + AdminCap, vulnerable `mint_vuln` vs guarded
+  `mint_guarded` (AdminCap + sender check), 4 Move unit tests
+  (attacker mints vuln, admin positive control, attacker blocked
+  guarded expected_failure abort 1, attacker owns no AdminCap).
+  Executed for real 2026-12-31 on Colab with sui CLI
+  mainnet-v1.86.1 (`sui move test`, 4/4 PASS, rc 0; 1.16 GB
+  release tarball fetched there in 18 s after local timeout).
+  `cockroach_move.execute_sui_demo()` + CLI
+  `cockroach-move --sui-demo` return L3 `sui-move-test-proven`
+  only when sui CLI (PATH/`HABITSCANNER_SUI_CLI`) runs all four
+  named tests PASS; otherwise honest L2 scaffold, no L3 claimed.
 - Phase-15 X Layer/EVM quantum + Zcash parity (704 tests):
   `quantum_evm.py` Quantum Exposure Graph + Q-Score for
   Solidity/EVM incl. X Layer dialect (chain 196 cross-chain key
