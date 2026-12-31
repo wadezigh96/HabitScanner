@@ -155,7 +155,8 @@ class CpuCaps(unittest.TestCase):
         r = self.assert_fast(app.scan_solidity, src)
         self.assertIn("deep-audit-skipped", ids(r))
         self.assertIn("partial", r["meta"]["coverage"])
-        self.assertEqual(r["score"], 0)
+        # identical mint copies dedupe to one critical (phase 3)
+        self.assertLessEqual(r["score"], 54)
 
     def test_unclosed_setters_and_imports(self):
         self.assert_fast(

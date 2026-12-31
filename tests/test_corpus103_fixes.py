@@ -124,7 +124,7 @@ class CockroachWiring(unittest.TestCase):
         self.assertEqual(meta["cockroach"]["results"], [])
 
     def test_oversized_source_inconclusive_not_null(self):
-        src = "\n".join(f"pub fn f{i}(){{}}" for i in range(801))
+        src = "\n".join(f"pub fn f{i}(){{}}" for i in range(2501))
         meta = app._with_cockroach({}, src, [], "rust")
         self.assertEqual(meta["cockroach"]["summary"]["inconclusive"],
                          1)

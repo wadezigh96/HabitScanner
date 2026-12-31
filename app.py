@@ -52,14 +52,14 @@ COCKROACH_FACTOR = {"confirmed": 1.5, "blocked": 0.5, "inconclusive": 1.0}
 COCKROACH_UNMATCHED_CONFIRMED_PENALTY = 8.0
 COCKROACH_UNMATCHED_CONFIRMED_CAP = 24.0
 SCAN_DEADLINE_SECONDS = 45.0
-MAX_BODY_BYTES = 1_000_000        # HTTP request body cap
-MAX_SOURCE_CHARS = 400_000        # pasted-source cap (regex CPU bound)
+MAX_BODY_BYTES = 2_500_000        # HTTP request body cap
+MAX_SOURCE_CHARS = 1_200_000      # pasted-source cap (Socket 702k class; CPU-budgeted)
 MAX_UPSTREAM_BYTES = 8_000_000    # upstream response cap (memory bound)
 MAX_FINDINGS = 200
 BODY_READ_TIMEOUT_SECONDS = 10.0  # total slow-body budget (not per chunk)
 SOURCE_CPU_BUDGET_SECONDS = 8.0   # cooperative budget for regex loops
-MAX_DEEP_FUNCTIONS = 800          # above this, deep audit is skipped+labelled
-MAX_DEEP_CONTRACTS = 80
+MAX_DEEP_FUNCTIONS = 2500          # above this, deep audit is skipped+labelled
+MAX_DEEP_CONTRACTS = 200
 # Nothing was actually scanned -> no score/grade (never a fake "A").
 UNSCORED_IDS = {"empty", "not-found", "no-code", "api-unavailable",
                 "zec-api-unavailable", "zec-shielded-uninspectable",
@@ -74,7 +74,8 @@ PARTIAL_IDS = {"authority-unverified", "coverage-unverified",
                "scan-timeout", "diamond-proxy", "diamond-facet-unverified",
                "owner-unknown",
                "deep-audit-skipped",
-               "proxy-impl-unverified", "aptos-no-package-registry"}
+               "proxy-impl-unverified", "proxy-initialize-unverified",
+               "aptos-no-package-registry"}
 SEV_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 
 
@@ -209,8 +210,19 @@ def _validate_findings(findings):
 
 def summarize(kind, findings, meta=None):
     findings = _validate_findings(list(findings))
-    findings = sorted(findings, key=lambda f: (SEV_ORDER[f["severity"]], f["line"] or 0))
+    # Exact-duplicate dedupe BEFORE counts/score: concatenated
+    # verified bundles repeat base contracts verbatim, and counting
+    # each copy inflated crit/high noise (holdout2: 220).
+    _orig_n = len(findings)
+    _seen0, _uniq = set(), []
+    for _f in findings:
+        _k = (_f["id"], _f["title"], _f.get("evidence", ""))
+        if _k in _seen0:
+            continue
+        _seen0.add(_k); _uniq.append(_f)
+    findings = sorted(_uniq, key=lambda f: (SEV_ORDER[f["severity"]], f["line"] or 0))
     meta = dict(meta or {})
+    meta["duplicates_removed"] = _orig_n - len(_uniq)
     # Score/caps/counts from ALL findings, then truncate for display.
     counts = {}
     for f in findings:
@@ -1086,6 +1098,30 @@ def scan_solidity(src):
                          "    __Ownable_init(owner_);\n}\n"
                          "// + constructor() { _disableInitializers(); }", i))
 
+    # --- proxy shell pasted without implementation: initialize()
+    # lives in the implementation, which is not in this source, so
+    # its guard/initialized state is unverified (PikeFinance class).
+    # Partial coverage, grade capped — never a clean A on a shell.
+    if re.search(r"ERC1967Proxy|TransparentUpgradeableProxy|"
+                 r"UUPSUpgradeable|_IMPLEMENTATION_SLOT|"
+                 r"eip1967\.proxy\.implementation", src) and \
+            re.search(r"delegatecall|_fallback|fallback\s*\(", src) and \
+            not re.search(r"function\s+initialize\s*\([^)]*\)"
+                          r"[^;{]*\{", src):
+        f.append(finding(
+            "proxy-initialize-unverified",
+            "Proxy shell scanned without implementation: "
+            "initialize() guard unverified",
+            "medium", "high", "ERC1967/UUPS proxy pattern",
+            "This source is a proxy shell delegating to an "
+            "implementation that is not included, so whether "
+            "initialize() is guarded and already consumed cannot "
+            "be verified here; an uninitialized proxy can be "
+            "seized by the first initialize() caller "
+            "(PikeFinance class).",
+            "// Scan the implementation address, verify "
+            "initialized state on-chain, and disable initializers "
+            "in the implementation constructor."))
     # --- timestamp / randomness
     # Randomness only when the timestamp itself feeds a hash, a
     # modulo/selection, or a random/winner/seed value — judged on
@@ -1676,6 +1712,11 @@ def scan_solidity(src):
         "deep-oracle-fallback-bypass": {"spot-price-oracle",
                                         "chainlink-staleness"},
         "deep-arbitrary-call": {"arbitrary-call"},
+        "deep-lp-live-balance-oracle": {"spot-price-oracle"},
+        "deep-virtual-price-valuation": {"spot-price-oracle"},
+        "deep-erc777-hook-reentrancy": {"reentrancy-risk",
+                                        "reentrancy-interface",
+                                        "erc721-hook-reentrancy"},
         "deep-admin-function-unguarded": {"unguarded-setter"},
         "deep-config-setter-unguarded": {"unguarded-setter"},
     }

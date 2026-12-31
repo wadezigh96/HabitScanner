@@ -303,6 +303,9 @@ def _local_aliases(body, params, state_vars):
         var, expr = m.group(1), m.group(2).strip()
         if var in (params or ()):
             continue
+        if state_vars and var in state_vars:
+            continue  # state assignment, not a local alias
+            # (governanceAddress = g must not poison the guard)
         if expr in (params or ()):
             param_alias.add(var)
             continue
@@ -347,9 +350,11 @@ def _sender_check(body, params=(), state_vars=None,
 
     def bound(other):
         other = (other or "").replace(" ", "")
-        if other in ("address(0)", "address(this)", "tx.origin",
+        if other in ("address(0)", "tx.origin",
                       "msg.sender", "_msgSender()"):
             return False
+        if other == "address(this)":
+            return True  # governance self-call only
         base = other[:-2] if other.endswith("()") else other
         if base in params or base in sender_alias \
                 or base in param_alias:
@@ -358,7 +363,7 @@ def _sender_check(body, params=(), state_vars=None,
                 or re.search(r"owner|admin|pauser|minter|guardian|"
                              r"operator|controller|authority|"
                              r"coordinator|treasury|multisig|timelock|"
-                             r"rescuer|blacklister|governor|manager|"
+                             r"rescuer|blacklister|governor|governance|manager|"
                              r"keeper|recipient|beneficiary|vault|"
                              r"gateway|bridge|validator|sequencer|"
                              r"factory|router", base, re.I):
@@ -419,7 +424,7 @@ def _sender_check(body, params=(), state_vars=None,
     for m in re.finditer(
             r"hasRole\s*\([^)]*msg\.sender|"
             r"\b(isAdmin|isOwner|isOperator|isMinter|isPauser|"
-            r"isGuardian)\s*\(\s*msg\.sender\s*\)", body):
+            r"isGuardian)\s*\(\s*(?:msg\.sender\s*)?\)", body):
         if enforced(m.start(), m.end()) and ok(m.start()):
             return True
     for m in re.finditer(
@@ -485,18 +490,21 @@ _SENSITIVE = [
      "critical", "ownership/admin"),
     (re.compile(r"implementation|beacon|proxyAdmin", re.I),
      "critical", "proxy implementation/admin"),
-    (re.compile(r"fee|tax|rate|bps|percent|commission", re.I),
-     "high", "fee/tax"),
+    (re.compile(r"^(fee|tax|commission)(Rate|Bps|Percent|Percentage)?$|"
+                r"(fee|tax)(Rate|Bps|Percent|Percentage)$|^bps$",
+                re.I), "high", "fee/tax"),
     (re.compile(r"paus|frozen|halted|stopped", re.I),
      "high", "pause/freeze"),
     (re.compile(r"blacklist|blocklist|banned|denylist|allowlist|whitelist",
                 re.I), "high", "blacklist/allowlist"),
     (re.compile(r"totalSupply|supply|minted|cap$", re.I),
      "high", "supply"),
-    (re.compile(r"oracle|priceFeed|feed|router|pair|pool", re.I),
+    (re.compile(r"^(oracle|priceFeed|feed|router|pair|pool|"
+                r"oracleAddress|priceOracle|dexRouter)$", re.I),
      "high", "oracle/DEX address"),
-    (re.compile(r"treasury|recipient|vault|beneficiary|payout|collector",
-                re.I), "high", "fund recipient"),
+    (re.compile(r"^(treasury|recipient|vault|beneficiary|payout|"
+                r"collector|feeRecipient|treasuryAddress)$", re.I),
+     "high", "fund recipient"),
     (re.compile(r"maxTx|maxWallet|limit|threshold", re.I),
      "medium", "trading limit"),
     (re.compile(r"^_?(roles?|admins|operators|minters|pausers|permissions|"
@@ -1728,8 +1736,15 @@ def _analyse_functions(contracts):
             called = set(re.findall(r"(?<![\w.])([A-Za-z_]\w*)\s*\(",
                                     f.body))
             # qualified base calls: L2GatewayToken._initialize(...)
+            # (this.foo() is an EXTERNAL self-call: msg.sender
+            # changes, so guards/writes must not propagate through it)
             called |= set(re.findall(r"\.\s*([A-Za-z_]\w*)\s*\(",
                                      f.body))
+            _this_only = set(re.findall(
+                r"this\s*\.\s*([A-Za-z_]\w*)\s*\(", f.body))
+            called -= {nm for nm in _this_only
+                       if not re.search(r"(?<![\w.])" + nm + r"\s*\(",
+                                        f.body)}
             f.internal_calls = [nm for nm in called
                                 if (nm in func_names
                                     or nm in _ALL_BY_NAME)
@@ -2273,6 +2288,103 @@ def _phase2_issues(c, f, body_all):
     return issues
 
 
+
+def _phase3_issues(c, f, body_all):
+    """Phase-3 detectors (fresh holdout 2026-12-31): view-function
+    LP/live-balance oracles + latestAnswer staleness (Sentiment/
+    Sturdy A-grade misses — phase-2 skipped view functions), and
+    ERC777/callback-token transfer before accounting writes
+    (LendfMe). Returns [(id,title,sev,conf,why,fix)]."""
+    issues = []
+    if not f.public:
+        return issues
+    price_ctx = bool(re.search(r"price|oracle|value|rate|worth",
+                               f.name + " " + c.name, re.I))
+    # LP price from live pool balances / invariant / totalSupply:
+    # read-only reentrancy + flash-loan imbalance move it intra-tx.
+    if price_ctx and re.search(
+            r"getPoolTokens|getReserves|getNormalizedWeights|"
+            r"invariant", body_all) and re.search(
+            r"balances|totalSupply|weights", body_all):
+        issues.append((
+            "deep-lp-live-balance-oracle",
+            f"Deep audit: {f.name}() prices LP tokens from live "
+            "pool balances (read-only reentrancy surface)",
+            "high", "medium",
+            "Phase-3 check: LP valuation reads live pool balances/"
+            "invariant and totalSupply with no reentrancy/lock "
+            "check on the pool/vault, so during a pool exit the "
+            "balances are mid-update and the price is wrong "
+            "(Balancer read-only reentrancy, Sentiment class); a "
+            "flash-loan imbalance moves it the same way.",
+            "// Check the vault/pool reentrancy lock (e.g. Balancer "
+            "Vault getReentrancyState / managed-pool guard) or use "
+            "a TWAP/Chainlink price; never price from live "
+            "balances alone."))
+    elif price_ctx and re.search(
+            r"get_virtual_price|getVirtualPrice|getRate\s*\(|"
+            r"exchangeRate\s*\(|pricePerShare\s*\(", body_all):
+        issues.append((
+            "deep-virtual-price-valuation",
+            f"Deep audit: {f.name}() values assets via virtual "
+            "price / exchange rate",
+            "high", "medium",
+            "Phase-3 check: virtual price / exchange rate is "
+            "manipulable within a transaction (pool imbalance, "
+            "donation, read-only reentrancy during liquidity "
+            "removal), so pricing deposits/borrows/liquidations "
+            "from it lets an attacker transact at a forced rate "
+            "(Curve/Balancer LP oracle class).",
+            "// Use a manipulation-resistant oracle (TWAP / "
+            "Chainlink with staleness) and guard read-only "
+            "reentrancy."))
+    if re.search(r"\.latestAnswer\s*\(", f.body or ""):
+        issues.append((
+            "deep-latest-answer-no-staleness",
+            f"Deep audit: {f.name}() uses latestAnswer() with no "
+            "staleness check",
+            "high", "medium",
+            "Phase-3 check: latestAnswer() returns a price with "
+            "no updatedAt, so a stale/halted feed is trusted "
+            "indefinitely for valuation (Sturdy oracle class).",
+            "// Use latestRoundData() and require price > 0, "
+            "answeredInRound >= roundId and "
+            "block.timestamp - updatedAt <= heartbeat."))
+    # ERC777/callback token: transfer before accounting writes.
+    if not f.view and not f.non_reentrant and re.match(
+            r"supply|withdraw|borrow|repay|deposit|redeem|stake|"
+            r"unstake|liquidate", f.name):
+        body = f.body or ""
+        tm = re.search(
+            r"doTransferIn\s*\(|doTransferOut\s*\(|"
+            r"\.(?:safe)?[Tt]ransferFrom\s*\(|"
+            r"\.(?:safe)?[Tt]ransfer\s*\([^)]*,", body)
+        if tm:
+            after = body[tm.end():]
+            acct = re.search(
+                r"\b(principal|totalSupply|totalBorrows|"
+                r"supplyBalances|borrowBalances|balances|shares|"
+                r"totalShares)\b[^;\n]{0,80}(?:\+=|-=|=(?![=>]))",
+                after)
+            if acct:
+                issues.append((
+                    "deep-erc777-hook-reentrancy",
+                    f"Deep audit: {f.name}() transfers tokens "
+                    "before updating accounting (ERC777 hook "
+                    "reentrancy)",
+                    "high", "medium",
+                    "Phase-3 check: the token transfer (which "
+                    "fires ERC777 tokensReceived / callback hooks "
+                    "for hook-capable assets) runs before "
+                    "principal/totalSupply/balance accounting is "
+                    "written, with no nonReentrant guard, so the "
+                    "hook can re-enter against stale accounting "
+                    "(LendfMe imBTC class).",
+                    "// CEI + nonReentrant: write principal/"
+                    "totalSupply/balances first, then transfer; "
+                    "or guard the whole market entry."))
+    return issues
+
 def _signature_issues(c, f, body_all):
     """[(id, title, severity, why, fix)] for signature binding gaps:
     nonce read but never consumed, amount not in the signed hash,
@@ -2473,6 +2585,7 @@ def _deep_audit_impl(src):
             _c.functions = _c.functions[:keep]
             _budget -= keep
     _ALL_BY_NAME.clear()
+    _BY_NAME.clear()  # id(c) keys are reused after GC across scans
     for _c in contracts:
         for _f in _c.functions:
             _ALL_BY_NAME.setdefault(_f.name, []).append(_f)
@@ -2720,11 +2833,11 @@ def _deep_audit_impl(src):
         # timelock bypass: direct sensitive write while a timelock /
         # queue exists in the same contract
         if id(c) not in _timelock_cache:
+            _sv = " ".join(c.state_vars)
             _timelock_cache[id(c)] = bool(
-                re.search(r"timelock|queue|eta|delay",
-                          " ".join(c.state_vars), re.I)
-                or any(re.match(r"queue|execute|schedule", g.name)
-                       for g in c.functions))
+                re.search(r"timelock|queued|eta|executeAfter", _sv, re.I)
+                and any(re.match(r"queue|execute|schedule", g.name)
+                        for g in c.functions))
         has_timelock = _timelock_cache[id(c)]
         sens_vars = [var for var, _p, cat in f.writes_all if cat]
         if has_timelock and sens_vars and not f.guarded and \
@@ -2734,6 +2847,7 @@ def _deep_audit_impl(src):
             f.guarded = True
             continue
         if (has_timelock and sens_vars and not f.guarded
+                and re.match(r"set|update|change|configure", f.name)
                 and not re.match(r"queue|execute|schedule|cancel",
                                  f.name)):
             bypass_replace.add(id(f))
@@ -2897,11 +3011,28 @@ def _deep_audit_impl(src):
                     f.line, f.end_line)
 
         # -- mint / burn paths
+        _asset_pull = bool(re.search(
+            r"(?:safe)?[Tt]ransferFrom\s*\(\s*(?:msg\.sender|"
+            r"_msgSender\s*\(\s*\))|doTransferIn\s*\(|"
+            r"\w+\s*\[\s*msg\.sender\s*\]\s*-=|"
+            r"balanceOf\s*\(\s*address\s*\(\s*this\s*\)\s*\)",
+            body_all))
         backed_mint = bool(re.search(
             r"_mint\s*\([^)]*msg\.value", body_all)) or (
             f.payable and f.name in ("deposit", "depositTo", "receive",
                                      "fallback")) or \
-            _erc4626_vault_mint(c, f, body_all)
+            _erc4626_vault_mint(c, f, body_all) or (
+            _asset_pull and re.match(
+                r"deposit|stake|addLiquidity|buy|supply|borrow|repay|"
+                r"liquidate|seize|leverage|cross|handle|clear|refund|"
+                r"initiate|claim|mint", f.name)) or (
+            # internal share/debt mint inside market accounting, not
+            # a mint-named entry: recipient/amount are computed, and
+            # collateral/debt state is checked in the same path
+            not re.match(r"mint", f.name) and re.search(
+                r"collateral|debt|shares|totalAssets|exchangeRate|"
+                r"liquidity|healthFactor|accountLiquidity", body_all,
+                re.I))
         if is_mint and backed_mint:
             # 1:1 ETH-backed wrap, or ERC4626 shares minted against
             # assets pulled from the caller: public by design, not
@@ -2942,8 +3073,18 @@ def _deep_audit_impl(src):
                         "can inflate without limit.",
                         "// Immutable MAX_SUPPLY checked inside mint().",
                         f.line, f.end_line)
-        if is_burn and id(f) not in bypass_replace and not f.guarded and re.search(
-                r"_burn\s*\(\s*(?!msg\.sender)", body_all):
+        _burn_backed = bool(re.search(
+            r"_burn\s*\(\s*(?:msg\.sender|_msgSender\s*\(\s*\))|"
+            r"_spendAllowance|allowances?\s*\[[^\]]+\]\s*\[\s*"
+            r"(?:msg\.sender|_msgSender)|"
+            r"\w+\s*\[\s*msg\.sender\s*\]\s*(?:-=|=\s*0)|"
+            r"super\.burnFrom", body_all)) or (
+            re.match(r"withdraw|redeem|exit|unstake|removeLiquidity|"
+                     r"liquidate|seize|repay|sell", f.name)
+            and re.search(r"safeTransfer|transfer\s*\(|shares|"
+                          r"liquidity|collateral", body_all, re.I))
+        if is_burn and not _burn_backed and id(f) not in bypass_replace and not f.guarded and re.search(
+                r"_burn\s*\(\s*(?!msg\.sender|_msgSender)", body_all):
             add(("burn", c.name, f.name),
                 "deep-unguarded-burn",
                 f"Deep audit: {f.name}() can burn another account's "
@@ -2990,10 +3131,36 @@ def _deep_audit_impl(src):
                                       "fallback", "withdraw",
                                       "withdrawTo")):
                     continue
+                # Accounting paths update pooled/fee/supply state by
+                # design; only privileged categories with a direct
+                # caller-parameter assignment are admin surface there.
+                _acct_fn = bool(re.match(
+                    r"deposit|withdraw|redeem|stake|unstake|swap|buy|"
+                    r"sell|addLiquidity|removeLiquidity|borrow|repay|"
+                    r"liquidate|seize|claim|supply|createPool|mint|burn",
+                    f.name))
+                _param_assign = any(re.search(
+                    r"\b" + re.escape(var) +
+                    r"\b\s*(?:\[[^\]]+\]\s*)?=\s*[^;]*\b" +
+                    re.escape(pn) + r"\b", body_all)
+                    for pn in _sol_param_names(f.params))
+                if _acct_fn and cat[1] not in (
+                        "ownership/admin", "proxy implementation/admin",
+                        "role/admin membership",
+                        "trusted caller/relayer"):
+                    continue
+                if cat[1] in ("fee/tax", "oracle/DEX address",
+                              "fund recipient", "supply",
+                              "trading limit") and not _param_assign \
+                        and not re.match(r"set|update|change|configure",
+                                         f.name):
+                    continue
                 done_vars.add(var)
                 sev, label = cat
                 paired = [g for g in writers.get((c.name, var), [])
-                          if g.guarded and g is not f]
+                          if g.guarded and g is not f and re.match(
+                              r"set|update|change|configure|migrate",
+                              g.name)]
                 if paired:
                     add(("paired", c.name, f.name, var),
                         "deep-paired-setter-unguarded",
@@ -3070,6 +3237,10 @@ def _deep_audit_impl(src):
             add((_sid, c.name, f.name), _sid, _title, _sev, "high",
                 ev, _why, _fix, f.line, f.end_line)
         for _sid, _title, _sev, _conf, _why, _fix in _phase2_issues(
+                c, f, body_all):
+            add((_sid, c.name, f.name), _sid, _title, _sev, _conf,
+                ev, _why, _fix, f.line, f.end_line)
+        for _sid, _title, _sev, _conf, _why, _fix in _phase3_issues(
                 c, f, body_all):
             add((_sid, c.name, f.name), _sid, _title, _sev, _conf,
                 ev, _why, _fix, f.line, f.end_line)

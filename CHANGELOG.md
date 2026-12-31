@@ -1,6 +1,28 @@
 # Changelog
 
 ## Unreleased
+- Phase-3 fresh-holdout fixes (567 tests): view-function LP
+  live-balance oracle (`deep-lp-live-balance-oracle`, Balancer
+  read-only-reentrancy class), `latestAnswer()` staleness
+  (`deep-latest-answer-no-staleness`), ERC777/callback-token
+  transfer-before-accounting (`deep-erc777-hook-reentrancy`),
+  pasted proxy shell without implementation is partial coverage
+  (`proxy-initialize-unverified`, grade capped). Noise gating:
+  backed mint/burn (asset pull, own-balance/allowance burn,
+  market-accounting share/debt mint), accounting-path sensitive
+  writes, paired-setter and timelock-bypass now require
+  caller-controlled privileged writes; governance/self-call
+  guards bind (self-call still bypass-flagged when a public
+  `this.` caller exists); exact-duplicate findings dedupe before
+  counts/score. Source cap 400k -> 1.2M chars (SocketGateway
+  702k class), deep-audit caps raised. Fresh holdout 2
+  (pre-change): exact 4/26, partial 8, miss 14, 528 findings /
+  220 critical+high, Sentiment 100/A and Sturdy 92/A misses.
+  Post-tuning re-run of the same set (not a holdout): exact 6/26,
+  partial 9, miss 11 (Hermes-adjudicated, Sturdy partial),
+  448 findings / 146 critical+high, no A/B false reassurance
+  (worst miss Qubit 66/C), safe controls WETH 70/C, LINK 80/B,
+  DAI 80/B with no critical/high.
 - Phase-2 logic/accounting + precision (558 tests): new deep
   detectors for arbitrary caller-chosen call target+calldata
   (`deep-arbitrary-call`, route/step arrays incl. tuple
