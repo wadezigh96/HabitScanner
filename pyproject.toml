@@ -21,4 +21,4 @@ Homepage = "https://habitscanner.onrender.com"
 Repository = "https://github.com/wadezigh96/HabitScanner"
 
 [tool.setuptools]
-py-modules = ["app", "cli", "cockroach_agent", "deep_audit", "mcp_server"]
+py-modules = ["app", "cli", "cockroach_agent", "cockroach_fork", "cockroach_move", "cockroach_near", "cockroach_solana", "cockroach_soroban", "cockroach_ton", "cockroach_tron", "deep_audit", "mcp_server", "poc_generator", "quantum_move", "quantum_near", "quantum_solana", "quantum_soroban", "quantum_ton", "quantum_tron", "solc_ast"]
