@@ -1,6 +1,13 @@
 # Changelog
 
-## Unreleased
+## 1.8.0 — 2026-12-31
+Phases 1–14: guard/permit/noise fixes, logic/accounting detectors,
+noise gating + proxy source, fork PoC generator + evidence tiers,
+solc AST + taint, cockroach real fork execution (Hermes planner,
+mainnet fork-state), Rust/Solana + LiteSVM L3, Quantum Exposure
+Graph + Q-Score, and Move/TON/NEAR/Soroban/Tron parity each with
+quantum variant + cockroach local proof. 696 tests.
+
 - Phase-14 Tron parity + quantum Tron: deep detectors tx.origin-auth,
   ecrecover-no-domain (cross-chain replay), unguarded-issuer-control
   (blacklist/mint/pause/fee), unguarded-freeze-vote, TRC10
@@ -344,8 +351,8 @@
   Cockroach gates mirror this (vault mint/exit and guarded
   delegatecall blocked, proxy inconclusive, fake vault confirmed).
   Test suite: 420 tests.
-## 1.7.4
-- MCP tool hints (v1.7.4): all 14 tools now declare explicit
+## 1.8.0
+- MCP tool hints (v1.8.0): all 14 tools now declare explicit
   boolean annotations on both stdio and remote /mcp —
   readOnlyHint true, destructiveHint false, idempotentHint
   true, and openWorldHint true for address scans that read

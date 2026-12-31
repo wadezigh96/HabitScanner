@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "habitscanner"
-version = "1.7.4"
+version = "1.8.0"
 description = "Paste a contract address, get risky patterns + a fix for each finding. Keyless scanner for EVM, Solana, NEAR, Sui, Zcash, Stellar, Injective, TON, Aptos, Tron + Solidity/Rust/Move/TON source. Not an audit."
 readme = "README.md"
 license = { text = "MIT" }
