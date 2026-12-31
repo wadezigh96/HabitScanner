@@ -331,7 +331,40 @@ curl -s https://habitscanner.onrender.com/api/scan \
   -d '{"kind":"solidity","source":"contract C { function f() public { msg.sender.call(\"\"); } }"}'
 
 curl -s https://habitscanner.onrender.com/api/health
+
+# Cockroach fork demo (prebuilt demos only — see below)
+curl -s https://habitscanner.onrender.com/api/cockroach-demo
+curl -s https://habitscanner.onrender.com/api/cockroach-demo \
+  -H 'Content-Type: application/json' \
+  -d '{"demo":"unguarded-mint"}'
 ```
+
+### Cockroach fork demo (hosted, prebuilt only)
+
+The web UI and `POST /api/cockroach-demo` run two fixed demos of the
+cockroach fork engine (`unguarded-mint`, `unprotected-initialize`):
+the exploit must pass on the vulnerable contract **and revert** on
+its guarded twin (negative control) to earn L3. Visitors send a
+demo id and nothing else — any `source`/`plan`/`rpc`/`address`
+field is rejected with 400, so the endpoint can never execute
+visitor code. No keys, no broadcast, no RPC.
+
+Execution is honest about where it happened. If the host has a
+forge binary, the fixed demo runs there, sandboxed (`forge test
+--offline`, scrubbed environment, tempdir, 30s process-group
+timeout, rlimits, single-flight + 10-minute cache, 6 runs/min/IP)
+and the tier reads `L3 (executed on this server)`. The hosted
+Render free tier has no forge — the Foundry release tarball is
+131 MB, so provisioning it per cold start is not feasible there —
+so it serves the recorded transcript
+(`cockroach_demo_recorded.json`, captured where forge ran) with
+tier `L3-recorded` / "not re-executed here", while re-deriving the
+plan validation, generated Foundry test, SHA-256 and L2 simulation
+live on the server; a stale transcript degrades to inconclusive
+instead of claiming proof. Self-hosters can install forge, point
+`HABITSCANNER_FORGE` at it, or opt in to a pinned, SHA-256-verified
+fetch with `HABITSCANNER_FETCH_FORGE=1` (default off everywhere,
+refused on Render); `HABITSCANNER_NO_FORGE=1` forces recorded mode.
 
 Kinds: `evm`, `solana`, `near`, `sui`, `zcash`, `stellar`,
 `injective`, `ton`, `aptos`, `tron` (address), and `solidity`,

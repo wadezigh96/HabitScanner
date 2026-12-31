@@ -1,0 +1,27 @@
+{
+  "recorded_with": "cockroach_demo.run_live (sandboxed, --offline)",
+  "demos": {
+    "unguarded-mint": {
+      "demo_sha256": "e43f76d43ce695135bb260c2e7bd98bc974dfd4b613516a8f89084c80048247b",
+      "verdict": "fork-proven",
+      "tier": "L3",
+      "exploit_pass": true,
+      "negative_control_pass": true,
+      "duration_ms": 287,
+      "forge_version": "forge Version: 1.10.1",
+      "recorded_at": "2026-12-31T13:31:17+00:00",
+      "forge_tail": "Compiling 1 files with Solc 0.8.24\nSolc 0.8.24 finished in 33.38ms\nCompiler run successful!\n\nRan 2 tests for test/CockroachFork.t.sol:CockroachForkTest\n[PASS] testExploit() (gas: 284877)\n[PASS] testNegativeControl() (gas: 365428)\nSuite result: ok. 2 passed; 0 failed; 0 skipped; finished in 19.04ms (32.46ms CPU time)\n\nRan 1 test suite in 19.56ms (19.04ms CPU time): 2 tests passed, 0 failed, 0 skipped (2 total tests)\n"
+    },
+    "unprotected-initialize": {
+      "demo_sha256": "aca340de6533a978f32d0bbce482d635ba07bcb5202d325e3872527df07b8103",
+      "verdict": "fork-proven",
+      "tier": "L3",
+      "exploit_pass": true,
+      "negative_control_pass": true,
+      "duration_ms": 100,
+      "forge_version": "forge Version: 1.10.1",
+      "recorded_at": "2026-12-31T13:31:17+00:00",
+      "forge_tail": "Compiling 1 files with Solc 0.8.24\nSolc 0.8.24 finished in 27.79ms\nCompiler run successful!\n\nRan 2 tests for test/CockroachFork.t.sol:CockroachForkTest\n[PASS] testExploit() (gas: 309552)\n[PASS] testNegativeControl() (gas: 351904)\nSuite result: ok. 2 passed; 0 failed; 0 skipped; finished in 667.22\u00b5s (727.79\u00b5s CPU time)\n\nRan 1 test suite in 3.68ms (667.22\u00b5s CPU time): 2 tests passed, 0 failed, 0 skipped (2 total tests)\n"
+    }
+  }
+}

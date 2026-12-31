@@ -33,6 +33,7 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 import bundle as _bundle
 import cockroach_agent as _cockroach
+import cockroach_demo as _cockroach_demo
 import deep_audit as _deep_audit
 import poc_generator as _poc
 import solc_ast as _solc_ast
@@ -8008,20 +8009,30 @@ _rate_hits = {}
 _rate_lock = threading.Lock()
 
 
-def _rate_limited(ip):
+def _rate_limited(ip, hits_map=None, per_min=None):
+    hits_map = _rate_hits if hits_map is None else hits_map
+    per_min = _RATE_PER_MIN if per_min is None else per_min
     now = time.monotonic()
     with _rate_lock:
-        hits = [t for t in _rate_hits.get(ip, []) if now - t < 60]
-        limited = len(hits) >= _RATE_PER_MIN
+        hits = [t for t in hits_map.get(ip, []) if now - t < 60]
+        limited = len(hits) >= per_min
         if not limited:
             hits.append(now)
         # Move to newest end, then evict OLDEST buckets only:
         # clear-all reset every client's limit under IP churn.
-        _rate_hits.pop(ip, None)
-        _rate_hits[ip] = hits
-        while len(_rate_hits) > 4096:  # bound memory under IP churn
-            _rate_hits.pop(next(iter(_rate_hits)))
+        hits_map.pop(ip, None)
+        hits_map[ip] = hits
+        while len(hits_map) > 4096:  # bound memory under IP churn
+            hits_map.pop(next(iter(hits_map)))
         return limited
+
+
+# Cockroach demo (phase D): prebuilt demos only, stricter bucket
+# than scans because a live-forge host spends CPU per execution
+# (cache + single-flight in cockroach_demo bound it further).
+_DEMO_RATE_PER_MIN = _env_int("HABIT_DEMO_RATE_PER_MIN", 6, 1, 100000)
+_demo_rate_hits = {}
+DEMO_MAX_BODY_BYTES = 4096
 
 
 class _HeaderDeadlineReader:
@@ -8238,6 +8249,9 @@ class Handler(BaseHTTPRequestHandler):
                 "kinds": sorted(_ADDRESS_KINDS | _SOURCE_KINDS),
                 "bundle_kinds": sorted(_BUNDLE_KINDS),
                 "mcp": "/mcp",
+                "cockroach_demo": {
+                    "mode": _cockroach_demo.status()["mode"],
+                    "demos": sorted(_cockroach_demo.DEMOS)},
                 "solc_ast": _solc_ast.compiler_status(),
                 "queues": {
                     "scan_slots_free": getattr(_SCAN_SLOTS, "_value", None),
@@ -8250,6 +8264,9 @@ class Handler(BaseHTTPRequestHandler):
                               "soroban-rpc", "injective-lcd", "toncenter",
                               "aptos-fullnode", "trongrid",
                               "tronscan"]}))
+        elif self._path == "/api/cockroach-demo":
+            # Lists prebuilt demos + execution mode; executes nothing.
+            self._send(200, json.dumps(_cockroach_demo.status()))
         elif self._path == "/mcp":
             # Streamable HTTP MCP: no server-initiated SSE stream offered.
             self._send(405, json.dumps({"jsonrpc": "2.0", "id": None, "error": {
@@ -8307,6 +8324,38 @@ class Handler(BaseHTTPRequestHandler):
             remaining -= len(chunk)
         return b"".join(chunks)
 
+    def _cockroach_demo(self, payload):
+        """Phase D hosted demo: the ONLY accepted input is a demo
+        id from the server-side allowlist. Source/plan/RPC/address
+        fields are rejected outright — this endpoint must never
+        become a code-execution service."""
+        if not isinstance(payload, dict):
+            return self._send(400, json.dumps(
+                {"error": "Body must be a JSON object."}))
+        extra = sorted(set(payload) - {"demo"})
+        if extra:
+            return self._send(400, json.dumps(
+                {"error": "Only {\"demo\": \"<id>\"} is accepted; "
+                          "source, plan and RPC are server-side "
+                          "constants and are never taken from "
+                          "visitors.",
+                 "rejected_fields": extra,
+                 "demos": sorted(_cockroach_demo.DEMOS)}))
+        demo_id = payload.get("demo")
+        if demo_id not in _cockroach_demo.DEMOS:
+            return self._send(400, json.dumps(
+                {"error": "Unknown demo id.",
+                 "demos": sorted(_cockroach_demo.DEMOS)}))
+        try:
+            result = _cockroach_demo.run_demo(demo_id)
+        except _cockroach_demo.DemoBusy as e:
+            return self._send(503, json.dumps({"error": str(e)}),
+                              extra_headers={"Retry-After": "5"})
+        except Exception:  # honest, no internal detail
+            return self._send(502, json.dumps(
+                {"error": "Demo failed on this host."}))
+        return self._send(200, json.dumps(result))
+
     def do_POST(self):
         _post_t0 = time.monotonic()
         _host_err = self._host_error()
@@ -8319,7 +8368,8 @@ class Handler(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             length = -1
-        if self._path not in ("/api/scan", "/mcp"):
+        if self._path not in ("/api/scan", "/mcp",
+                              "/api/cockroach-demo"):
             return self._reject(404, json.dumps({"error": "not found"}),
                                 length)
         # Cross-site POST guard for BOTH endpoints: browser Origin must
@@ -8342,9 +8392,12 @@ class Handler(BaseHTTPRequestHandler):
         if length < 0:
             return self._reject(400, json.dumps(
                 {"error": "Bad Content-Length."}))
-        if length > MAX_BODY_BYTES:
+        _body_cap = (DEMO_MAX_BODY_BYTES
+                     if self._path == "/api/cockroach-demo"
+                     else MAX_BODY_BYTES)
+        if length > _body_cap:
             return self._reject(413, json.dumps(
-                {"error": f"Body too large (max {MAX_BODY_BYTES} bytes)."}),
+                {"error": f"Body too large (max {_body_cap} bytes)."}),
                 length)
         # Body first, scan slot later: slow bodies hold no slot.
         try:
@@ -8375,7 +8428,14 @@ class Handler(BaseHTTPRequestHandler):
             isinstance(payload, dict)
             and payload.get("method") == "tools/call"
             and "id" in payload)
-        if _chargeable and _rate_limited(self._client_ip()):
+        if self._path == "/api/cockroach-demo":
+            if _rate_limited(self._client_ip(), _demo_rate_hits,
+                             _DEMO_RATE_PER_MIN):
+                return self._send(429, json.dumps(
+                    {"error": "Rate limit: too many demo runs, "
+                              "retry in a minute."}),
+                    extra_headers={"Retry-After": "60"})
+        elif _chargeable and _rate_limited(self._client_ip()):
             return self._send(429, json.dumps(
                 {"error": "Rate limit: too many scans, retry in a minute."}),
                 extra_headers={"Retry-After": "60"})
@@ -8391,6 +8451,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("X-Content-Type-Options", "nosniff")
                 return self.end_headers()
             return self._send(200, json.dumps(response))
+        if self._path == "/api/cockroach-demo":
+            return self._cockroach_demo(payload)
         _log(f"post path={self._path} body_ms="
              f"{int((time.monotonic() - _post_t0) * 1000)}")
         try:
@@ -8499,6 +8561,11 @@ if __name__ == "__main__":
     # before the first Solidity scan. Failure stays honest fallback.
     try:
         _solc_ast.warm_compiler_async()
+    except Exception:
+        pass
+    try:
+        # No-op unless operator set HABITSCANNER_FETCH_FORGE=1.
+        _cockroach_demo.warm_forge_async()
     except Exception:
         pass
     port = _env_int("PORT", 8788, 1, 65535)

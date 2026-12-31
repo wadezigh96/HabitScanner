@@ -197,6 +197,30 @@ pre{margin:0;background:#fff;border:1px solid var(--line);border-radius:6px;
 .disc button{background:var(--surface);border:1px solid var(--line-2);border-radius:6px;
  color:var(--panel);font:inherit;font-size:14px;font-weight:700;min-height:44px;
  padding:8px 16px;cursor:pointer;margin-bottom:10px}
+
+.demo{margin-top:36px;border-top:2px solid var(--panel);padding-top:20px}
+.demo h2{margin:0 0 8px;color:var(--ink);font-size:21px}
+.demo .lede{margin:0 0 16px;font-size:15px;line-height:1.65;max-width:75ch}
+.demo-grid{display:grid;gap:16px}
+@media(min-width:900px){.demo-grid{grid-template-columns:1fr 1fr}}
+.demo-card{background:var(--surface);border:1px solid var(--line);
+ border-radius:12px;padding:18px}
+.demo-card h3{margin:0 0 6px;color:var(--ink);font-size:17px}
+.demo-card p{margin:0 0 12px;font-size:14.5px;line-height:1.6}
+.demo-card button{background:var(--panel);color:#fff;border:0;
+ border-radius:8px;font:inherit;font-size:14.5px;font-weight:700;
+ min-height:44px;padding:8px 18px;cursor:pointer}
+.demo-card button:hover{background:var(--accent)}
+.demo-card button:disabled{opacity:.5;cursor:wait}
+.demo-out{margin-top:14px;font-size:14.5px;line-height:1.65}
+.demo-out .tier{display:inline-block;font-family:var(--mono);
+ font-size:13px;font-weight:700;border:1.5px solid var(--clear);
+ color:var(--clear);border-radius:6px;padding:2px 8px;margin-bottom:8px}
+.demo-out .tier.l2{border-color:var(--sev-medium);color:var(--sev-medium)}
+.demo-out ul{margin:6px 0;padding-left:20px}
+.demo-out details{margin-top:10px}
+.demo-out summary{cursor:pointer;font-weight:600;color:var(--muted)}
+.demo .caps{margin:14px 0 0;font-size:13.5px;color:var(--muted);line-height:1.6}
 footer{margin-top:36px;border-top:2px solid var(--panel);padding-top:16px;
  display:flex;gap:16px;flex-wrap:wrap;justify-content:space-between;
  font-size:14px;color:var(--muted)}
@@ -290,6 +314,41 @@ footer .reg{display:inline-block;width:11px;height:11px;margin-right:8px;
 <div id="findings"></div>
 </section>
 </div>
+
+<section class="demo" id="cockroachDemo" aria-label="Cockroach fork demo">
+<h2>Cockroach fork demo — exploit proven, negative control included</h2>
+<p class="lede">Two prebuilt demos of the cockroach fork engine. Each one
+attacks a deliberately vulnerable contract and replays the same exploit
+against its guarded twin: <b>L3</b> is earned only when the exploit passes
+on the vulnerable variant <b>and reverts</b> on the guarded one. You pick a
+demo id and nothing else — source, attack plan and compiler are fixed in
+the repo, so this page can never run visitor code. No keys, no broadcast,
+no RPC: execution is a local EVM (<span class="mono">forge test --offline</span>),
+sandboxed and capped.</p>
+<div class="demo-grid">
+<div class="demo-card">
+<h3>Unguarded mint</h3>
+<p>Anyone can call <code>mint(address,uint256)</code> and give themselves
+shares. The guarded variant requires the owner.</p>
+<button type="button" data-demo="unguarded-mint">Run demo</button>
+<div class="demo-out" id="demo-out-unguarded-mint" aria-live="polite"></div>
+</div>
+<div class="demo-card">
+<h3>Unprotected initialize</h3>
+<p>Anyone can call <code>initialize(address)</code> and become owner. The
+guarded variant initializes in its constructor, so the call reverts.</p>
+<button type="button" data-demo="unprotected-initialize">Run demo</button>
+<div class="demo-out" id="demo-out-unprotected-initialize" aria-live="polite"></div>
+</div>
+</div>
+<p class="caps" id="demoCaps">Honest tier: if this host has no forge binary
+(the free hosted tier — the Foundry tarball is 131&nbsp;MB), the result is
+labelled <b>L3 (recorded)</b>: the recorded execution transcript is served
+while the plan, generated test, SHA-256 and L2 simulation are re-derived
+live on this server. It is never presented as live execution. Caps:
+6 runs/min/IP, 30s execution timeout, single-flight with a 10-minute
+result cache.</p>
+</section>
 <section class="notes"><h2>Inspection notes</h2>
 <div class="notes-grid">
 <p class="disc"><span class="nh">Warning</span>Pattern scanner only — <b>not an audit</b>. It flags known risky patterns; a clean result does <b>not</b> guarantee a contract is safe. Get a professional audit before holding real funds.</p>
@@ -523,6 +582,44 @@ $('scan').onclick=async()=>{
  }catch(e){showOut(`<p class="err">${esc(e.name==='AbortError'?'Scan timed out twice — an upstream provider is very slow right now. Please retry in a minute.':e.message)}</p>`)}
  clearInterval(tick);$('scan').disabled=false;document.body.classList.remove('scanning');
 };
+
+// Cockroach fork demo (phase D): prebuilt demos only. The request
+// carries a demo id and nothing else; the server rejects any other
+// field, so this UI cannot be turned into a code-execution form.
+document.querySelectorAll('[data-demo]').forEach(btn=>{
+ btn.onclick=async()=>{
+  const id=btn.dataset.demo,out=$('demo-out-'+id);
+  btn.disabled=true;
+  out.innerHTML='<p><span class="spin" aria-hidden="true"></span> Running…</p>';
+  try{
+   const ctl=new AbortController();setTimeout(()=>ctl.abort(),90000);
+   const r=await fetch('/api/cockroach-demo',{method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({demo:id}),signal:ctl.signal});
+   let d=null;try{d=await r.json()}catch(e){}
+   if(!r.ok)throw new Error((d&&d.error)||('Demo failed (HTTP '+r.status+').'));
+   const sim=(d.simulation&&d.simulation.summary)||{};
+   const rec=d.recorded?`<li>Recorded ${esc(d.recorded.recorded_at||'')} with ${esc(d.recorded.forge_version||'forge')} (${esc(d.recorded.duration_ms)} ms); hash re-derived live here: <b>${d.recorded_hash_match?'match':'MISMATCH'}</b></li>`:'';
+   const tail=(d.forge_tail||(d.recorded&&d.recorded.forge_tail)||'').trim();
+   out.innerHTML=`<span class="tier${String(d.tier).startsWith('L3')?'':' l2'}">${esc(d.tier_label||d.tier)}</span>
+   <ul>
+   <li>Verdict: <b>${esc(d.verdict)}</b> · execution: <b>${esc(d.execution)}</b>${d.cached?' · cached result':''}</li>
+   <li>Exploit on vulnerable variant: <b>${d.exploit_pass?'passed':'did not pass'}</b></li>
+   <li>Negative control (guarded variant): <b>${d.negative_control_pass?'exploit reverted':'NOT reverted'}</b></li>
+   <li>Live L2 simulation on this server: ${esc(sim.confirmed??0)} confirmed · ${esc(sim.blocked??0)} blocked · ${esc(sim.inconclusive??0)} inconclusive</li>
+   ${rec}
+   <li>Demo SHA-256 (source+plan+generated test): <code>${esc((d.demo_sha256||'').slice(0,16))}…</code></li>
+   </ul>
+   <p>${esc(d.reason||'')}</p>
+   <details><summary>Demo source + generated Foundry test</summary>
+   <pre>${esc(d.source||'')}</pre><pre>${esc(d.generated_test||'')}</pre></details>
+   ${tail?`<details><summary>Forge output (tail)</summary><pre>${esc(tail)}</pre></details>`:''}`;
+  }catch(e){
+   out.innerHTML=`<p class="err">${esc(e.name==='AbortError'?'Demo timed out — the free host may have been waking up. Please retry.':e.message)}</p>`;
+  }
+  btn.disabled=false;
+ };
+});
 // Warm the free host on page load so the wake-up overlaps the user
 // typing an address instead of adding to the first scan.
 fetch('/api/health').catch(()=>{});

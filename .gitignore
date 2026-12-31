@@ -31,3 +31,6 @@ examples/tron-vault-demo/cache/
 
 # Pinned solc fetched at build/runtime (render.yaml / solc_ast.py)
 .solc/
+
+# Opt-in pinned forge fetched by cockroach_demo.py
+.foundry/

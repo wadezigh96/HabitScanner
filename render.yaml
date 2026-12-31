@@ -20,3 +20,7 @@ services:
         value: /opt/render/project/src/.solc/solc
       - key: HABITSCANNER_FETCH_SOLC
         value: "1"
+# Cockroach demo: recorded mode on this tier by design (forge
+# tarball is 131 MB; HABITSCANNER_FETCH_FORGE is refused on Render).
+# The endpoint re-derives plan/test/hash/L2 simulation live and
+# labels the proof L3-recorded — see cockroach_demo.py.

@@ -1,6 +1,36 @@
 # Changelog
 
 ## Unreleased
+- Phase-D hosted cockroach fork demo (870 tests): `GET/POST
+  /api/cockroach-demo` + UI section with two prebuilt demos
+  (unguarded mint, unprotected initialize), each with a guarded
+  negative control. Visitors send only a demo id from a
+  server-side allowlist; source/plan/RPC/address fields are
+  rejected 400, body cap 4 KB, separate 6/min/IP rate bucket,
+  same Origin/Content-Type guards as scans. Where forge exists on
+  the host the fixed demo runs sandboxed (tempdir, scrubbed env,
+  `forge test --offline`, solc pinned to the provisioned binary,
+  30s process-group timeout, CPU/FSIZE/NOFILE/AS/core rlimits,
+  truncated path-scrubbed output, single-flight, 10-min cache
+  keyed by demo hash, global min interval) and earns
+  `L3 (executed on this server)`. On the Render free tier forge
+  provisioning is infeasible (131 MB tarball / 115 MB binary per
+  cold start), so the endpoint serves the recorded transcript
+  (`cockroach_demo_recorded.json`, forge 1.10.1) as tier
+  `L3-recorded` with `live_execution: false` and recorded-vs-live
+  claims separated, re-deriving plan validation, generated test,
+  SHA-256 and the L2 simulation live on the server; a stale
+  transcript degrades to inconclusive/L2. Opt-in pinned forge
+  fetch (`HABITSCANNER_FETCH_FORGE=1`, tarball + binary SHA-256
+  verified, exact-member extraction) is default-off and refused
+  on Render; `HABITSCANNER_NO_FORGE=1` forces recorded mode. No
+  user code execution, no keys, no broadcast, no RPC. Hermes
+  (Simular Box, DeepSeek Flash) adversarial design review
+  GO-WITH-FIXES incorporated (recorded-tier labelling, Render
+  fetch refusal, binary hash pin, cache keying, output scrubbing,
+  RLIMIT_AS; netns/L2-probe-sandbox findings adjudicated with
+  reasons in code); spend $0.001942066 estimated, box hibernated
+  verified.
 - Phase-C cross-contract multi-file/imports (849 tests): Solidity
   source bundles as one system across CLI (repeat `--file`, `--dir`,
   `--entry`, `--remap`), HTTP API (`files`/`entry`/`remappings`,
