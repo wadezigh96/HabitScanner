@@ -739,6 +739,14 @@ _TON_DEDUPE = {
     "deep-ton-paired-unguarded": {"ton-source-unguarded-privileged"},
 }
 _TON_SUPPRESS = {"ton-source-unguarded-privileged"}
+_NEAR_DEDUPE = {
+    "deep-near-callback-not-private": {"near-callback-not-private"},
+    "deep-near-callback-result-ignored": {"near-callback-result-unchecked"},
+    "deep-near-migrate-unguarded": {"near-unchecked-predecessor"},
+    "deep-near-fake-predecessor-guard": {"near-unchecked-predecessor"},
+}
+_NEAR_SUPPRESS = {"near-unchecked-predecessor",
+                  "near-no-predecessor-check"}
 
 # ---------------------------------------------------------------- Solidity
 def scan_solidity(src):
@@ -3547,6 +3555,10 @@ def scan_near_source(src):
     f, _meta = _with_deep(f, src, _deep_audit.deep_audit_rust,
                           _RUST_DEDUPE, _RUST_SUPPRESS,
                           {"lines": len(ls), "near_sdk": True})
+    _rust_deep = _meta.get("deep_audit")
+    f, _meta = _with_deep(f, src, _deep_audit.deep_audit_near,
+                          _NEAR_DEDUPE, _NEAR_SUPPRESS, _meta)
+    _meta["deep_audit_rust"] = _rust_deep
     return summarize("near_source", f,
                      _with_cockroach(_meta, src, f, "near_source"))
 

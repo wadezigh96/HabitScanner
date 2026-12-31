@@ -20,3 +20,6 @@ venv/
 examples/solana-vault-demo/**/target/
 examples/solana-vault-demo/**/Cargo.lock
 *-keypair.json
+
+examples/near-vault-demo/target/
+examples/near-vault-demo/Cargo.lock

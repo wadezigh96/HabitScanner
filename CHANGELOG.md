@@ -1,6 +1,21 @@
 # Changelog
 
 ## Unreleased
+- Phase-12 NEAR parity + quantum NEAR (681 tests): deep detectors
+  fake-predecessor-guard (self-service keyed-state suppressed),
+  callback-not-private, ft_on_transfer unchecked token predecessor,
+  callback-result-ignored, migrate-unguarded, yocto-deposit
+  unchecked, async-state-after-promise, storage-refund-missing.
+  `quantum_near.py` Quantum Exposure Graph + Q-Score NEAR variant
+  (owner/migrate single curve key grouped once at max, unguarded
+  migrate active capped 49, locked/multisig/timelock/PQ credits;
+  readiness only, never quantum-proof). CLI `quantum --dialect
+  near`, `cockroach-near --demo|--plan`: near-sdk vault demo
+  executed via cargo test mocked VM context (attacker drains
+  vulnerable, guarded rejects, owner positive control) = L3
+  unit-proven local only, not mainnet fork, honest L2 unavailable
+  without cargo. Seeded pairs `benchmark/near_benchmark.py`
+  TP11/FN0/FP0/TN8 (seed, not holdout).
 - Phase-11 TON parity + quantum TON (675 tests): deep detectors
   fake-sender-guard, bounced jetton credit unchecked, recv_external
   unsigned / no-seqno replay, jetton admin change unguarded, mint

@@ -6258,3 +6258,225 @@ def _deep_audit_ton_impl(src):
                    units, fns, findings,
                    _partial_meta_extra(_total, _skipped))
     return findings, meta
+
+
+def deep_audit_near(src, deadline=None):
+    return _run_deep(_deep_audit_near_impl, src, deadline, "near")
+
+
+def _deep_audit_near_impl(src):
+    """Phase 12: deep near-sdk detectors. Binding-aware: a
+    predecessor check against a caller-supplied parameter binds
+    nobody; ft_on_transfer/callback trust is checked against
+    stored identities, not parameter names."""
+    stripped = strip_comments_strings(src or "")
+    stripped, _macro_defs, _macro_unexp = _expand_rust_macros(stripped)
+    lines = _Lines(stripped)
+    fns = _rust_functions(stripped, lines)
+    fns, _total, _skipped = _cap_fns(fns)
+    _local_names = {f.name for f in fns}
+    _g_link(fns, _RUST_GUARD,
+            guard_fn=lambda f: _rust_guarded(f, _local_names))
+    for f in fns:
+        if re.search(r"#\[private\]|#\[init\]", f.attrs or ""):
+            f.guarded = True
+        f.writes = _sens_writes(f.body_all)
+        if re.search(r"Promise::new|\.transfer\s*\(|function_call",
+                     f.body_all):
+            f.actions.add("fund-outflow")
+        if f.writes:
+            f.actions.add("sensitive-write:" + ",".join(
+                sorted(set(f.writes))[:4]))
+    findings, seen = [], set()
+    if _skipped:
+        findings.append(_partial_finding(
+            f"{_skipped} of {_total} functions skipped "
+            f"(cap {MAX_FUNCTIONS_ANALYZED})"))
+
+    def add(key, *args, **kw):
+        if key not in seen:
+            seen.add(key)
+            findings.append(_finding(*args, **kw))
+
+    for f in fns:
+        if not f.public:
+            continue
+        body = f.body_all
+        params = set(_rust_param_names(f.params))
+        attrs = f.attrs or ""
+        # 1. fake predecessor guard: predecessor compared only to a
+        # caller-supplied parameter — attacker passes their own id.
+        fake = None
+        for m in re.finditer(
+                r"predecessor_account_id\(\)\s*==\s*(?:&)?(\w+)|"
+                r"assert_eq!\s*\(\s*(?:env::)?predecessor_account_id"
+                r"\(\)\s*,\s*(?:&)?(\w+)|"
+                r"assert_eq!\s*\(\s*(?:&)?(\w+)\s*,\s*(?:env::)?"
+                r"predecessor_account_id\(\)", body):
+            var = next(g for g in m.groups() if g)
+            if var in params:
+                fake = var
+        stored_cmp = bool(re.search(
+            r"predecessor_account_id\(\)\s*==\s*self\.|"
+            r"assert_eq!\s*\([^;]*predecessor[^;]*self\.|"
+            r"assert_eq!\s*\(\s*self\.\w+\s*,\s*(?:env::)?"
+            r"predecessor|assert_owner|only_owner|assert_self",
+            body))
+        # self-service is legitimate: predecessor == account_id
+        # where state is keyed by that same param (own balance)
+        self_service = bool(fake) and fake not in (
+            "admin", "owner", "authority") and bool(re.search(
+            r"(?:get|insert|remove|contains_key)\s*\(\s*&?"
+            + re.escape(fake or "") + r"\b", body))
+        if fake and not stored_cmp and not self_service:
+            add(("near-fake-guard", f.name),
+                "deep-near-fake-predecessor-guard",
+                f"Deep audit: {f.name}() checks predecessor against "
+                f"caller-supplied parameter '{fake}' — anyone passes "
+                "their own account id",
+                "critical", "high", f.header,
+                "Structural check: predecessor_account_id is "
+                "authenticated, but comparing it to a parameter "
+                "authenticates nobody; the caller simply passes "
+                "their own id. NEAR's fake-guard.",
+                "assert_eq!(env::predecessor_account_id(), "
+                "self.owner, \"only owner\");",
+                f.line, f.end_line)
+        # 2. promise callback not #[private]
+        is_callback = bool(re.search(
+            r"callback", f.name, re.I) or re.match(r"on_\w+", f.name)
+            or "callback_result" in f.params
+            or "#[callback" in attrs)
+        if is_callback and "#[private]" not in attrs and \
+                not re.search(r"assert_self|predecessor_account_id"
+                              r"\(\)\s*==\s*env::current_account_id",
+                              body):
+            add(("near-callback-private", f.name),
+                "deep-near-callback-not-private",
+                f"Deep audit: callback {f.name}() is not #[private] "
+                "— anyone can call it directly with forged args",
+                "critical", "high", f.header,
+                "Structural check: NEAR callbacks are ordinary "
+                "public methods unless #[private] restricts the "
+                "predecessor to the contract itself; direct calls "
+                "skip the cross-contract call being awaited.",
+                "#[private]\npub fn on_done(&mut self, "
+                "#[callback_result] result: Result<U128, "
+                "PromiseError>) { /* ... */ }",
+                f.line, f.end_line)
+        # 3. ft_on_transfer credits without token-contract check
+        if f.name == "ft_on_transfer":
+            credits = bool(re.search(
+                r"insert|\+=|balance|deposit|credit", body, re.I))
+            token_checked = bool(re.search(
+                r"predecessor_account_id\(\)\s*==\s*self\.|"
+                r"assert_eq!\s*\([^;]*predecessor[^;]*self\.|"
+                r"assert_eq!\s*\(\s*self\.\w+\s*,\s*(?:env::)?"
+                r"predecessor", body))
+            if credits and not token_checked:
+                add(("near-ft-on-transfer", f.name),
+                    "deep-near-ft-on-transfer-unchecked",
+                    "Deep audit: ft_on_transfer credits sender_id "
+                    "without verifying predecessor is the token "
+                    "contract",
+                    "critical", "high", f.header,
+                    "Structural check: anyone can call "
+                    "ft_on_transfer directly naming any sender_id "
+                    "and amount; only the real token contract as "
+                    "predecessor proves tokens actually moved.",
+                    "assert_eq!(env::predecessor_account_id(), "
+                    "self.token_id, \"only token contract\");",
+                    f.line, f.end_line)
+        # 4. callback ignores promise result before crediting
+        if is_callback and re.search(
+                r"insert|\+=|balance|refund|unlock|credit", body,
+                re.I) and not re.search(
+                r"is_err|is_ok|Err\s*\(|Ok\s*\(|match\s+\w*result|"
+                r"promise_result|is_promise_success", body):
+            add(("near-callback-result", f.name),
+                "deep-near-callback-result-ignored",
+                f"Deep audit: callback {f.name}() credits/unlocks "
+                "without inspecting the promise result",
+                "high", "medium", f.header,
+                "Structural check: NEAR promises fail "
+                "independently; crediting in the callback without "
+                "branching on success/failure creates funds from "
+                "failed transfers.",
+                "match result { Ok(amount) => { /* credit */ } "
+                "Err(_) => { /* refund / revert state */ } }",
+                f.line, f.end_line)
+        # 5. migrate/upgrade unguarded
+        if re.match(r"migrate|upgrade", f.name) and not f.guarded:
+            add(("near-migrate", f.name),
+                "deep-near-migrate-unguarded",
+                f"Deep audit: {f.name}() is public with no "
+                "#[private]/assert_self/owner guard",
+                "critical", "high", f.header,
+                "Structural check: state migration runs with full "
+                "authority over stored state; an unguarded migrate "
+                "lets anyone reshape ownership/balances after an "
+                "upgrade.",
+                "#[private]\npub fn migrate() -> Self { /* read "
+                "old state, return new state */ }",
+                f.line, f.end_line)
+        # 6. 1-yocto deposit requirement unchecked on token moves
+        if re.search(r"ft_transfer(_call)?\s*\(|nft_transfer|"
+                     r"storage_unregister", body) and \
+                f.name not in ("ft_on_transfer",) and \
+                not re.search(r"attached_deposit\(\)\s*==\s*1|"
+                              r"assert_one_yocto|one_yocto", body):
+            # only when this contract itself initiates the move
+            if re.search(r"Promise::new|ext_contract|::ext\s*\(|"
+                         r"fungible_token|non_fungible_token", body):
+                add(("near-yocto", f.name),
+                    "deep-near-yocto-deposit-unchecked",
+                    f"Deep audit: {f.name}() initiates a token "
+                    "transfer without the 1-yocto attached-deposit "
+                    "check",
+                    "medium", "medium", f.header,
+                    "Structural check: NEP-141/171 require exactly "
+                    "1 yoctoNEAR attached to prove the caller "
+                    "controls a full-access key; skipping the check "
+                    "lets function-call keys move tokens.",
+                    "assert_one_yocto();  // near_sdk helper, or "
+                    "assert_eq!(env::attached_deposit(), 1);",
+                    f.line, f.end_line)
+        # 7. state debit after promise, no callback: async assume
+        pm = re.search(r"Promise::new\((?:[^()]|\([^()]*\))*\)\s*\.\s*"
+                       r"(transfer|function_call)\s*\(", body)
+        if pm and ".then(" not in body and \
+                "callback" not in body:
+            after = body[pm.end():]
+            if re.search(r"self\.\w+\s*[-+]?=|insert|remove",
+                         after):
+                add(("near-async-state", f.name),
+                    "deep-near-async-state-after-promise",
+                    f"Deep audit: {f.name}() mutates state after "
+                    "creating a transfer promise with no callback",
+                    "high", "medium", f.header,
+                    "Structural check: NEAR promises settle in a "
+                    "later receipt and can fail; mutating accounting "
+                    "as if the transfer succeeded (with no callback "
+                    "to reconcile) diverges state from funds.",
+                    "Debit before the promise and chain a "
+                    "#[private] callback that refunds on Err.",
+                    f.line, f.end_line)
+        # 8. storage unregister/withdraw without refund transfer
+        if re.match(r"storage_(unregister|withdraw)", f.name) and \
+                not re.search(r"\.transfer\s*\(|Promise::new", body):
+            add(("near-storage-refund", f.name),
+                "deep-near-storage-refund-missing",
+                f"Deep audit: {f.name}() releases storage without "
+                "refunding the storage deposit",
+                "medium", "medium", f.header,
+                "Structural check: NEP-145 deposits are the "
+                "user's NEAR held against state bytes; unregister "
+                "without a refund transfer keeps their deposit.",
+                "Promise::new(env::predecessor_account_id())"
+                ".transfer(refund_amount)",
+                f.line, f.end_line)
+    units = len(re.findall(r"#\[near_bindgen\]|#\[near\(",
+                           stripped)) or 1
+    meta = _g_meta("near-sdk", "contract(s)", units, fns, findings,
+                   _partial_meta_extra(_total, _skipped))
+    return findings, meta

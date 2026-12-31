@@ -218,7 +218,7 @@ class NearSource(unittest.TestCase):
         r = app.scan_rust(VULN_NEAR); got = ids(r)
         self.assertEqual(r["kind"], "near_source")
         for want in ("near-signer-auth", "near-payable-no-deposit-check",
-                     "near-unprotected-init", "near-callback-not-private",
+                     "near-unprotected-init", "deep-near-callback-not-private",
                      "near-storage-deposit-unchecked", "unwrap-in-program"):
             self.assertIn(want, got, want)
         self.assertTrue(all(f["fix"] and f["why"] for f in r["findings"]))
@@ -226,7 +226,7 @@ class NearSource(unittest.TestCase):
         r = app.scan_near_source(SAFE_NEAR)
         self.assertGreater(r["score"], app.scan_near_source(VULN_NEAR)["score"])
         for bad in ("near-signer-auth", "near-unprotected-init",
-                    "near-callback-not-private", "near-unchecked-predecessor"):
+                    "deep-near-callback-not-private", "near-unchecked-predecessor"):
             self.assertNotIn(bad, ids(r), bad)
 
 class MoveSource(unittest.TestCase):
