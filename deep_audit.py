@@ -6090,6 +6090,169 @@ def _deep_audit_ton_impl(src):
                         "require(ctx.sender == self.owner, \"not owner\");",
                         f.line, f.end_line)
                 break
+    # ---- phase 11: deep TON classes (sender/bounce/seqno/jetton) ----
+    _src_line = lambda pos: lines.no(pos)  # noqa: E731
+    # fake sender guard: real sender compared to a message field, or
+    # a message field named sender compared to stored admin. The
+    # attacker chooses message fields, so this binds nobody.
+    _fake = re.search(
+        r"(?:ctx\.sender|sender\s*\(\s*\))\s*==\s*"
+        r"(?!self\.)[A-Za-z_]\w*\.(?:admin|owner|authority)\b|"
+        r"\b(?!ctx\b)[A-Za-z_]\w*\.sender\s*==\s*self\.\w+|"
+        r"equal_slices\s*\(\s*(?!sender)[A-Za-z_]\w*"
+        r"(?:_address)?\s*,\s*(?:admin|owner)\w*\s*\)",
+        stripped)
+    if _fake and re.search(r"send|set_code|set_data|mint|withdraw|"
+                           r"self\.\w+\s*(?:\+=|-=|=)",
+                           stripped[_fake.start():_fake.start() + 800],
+                           re.I):
+        add(("ton-fake-sender",), "deep-ton-fake-sender-guard",
+            "Deep audit: sender check compares against a "
+            "message-supplied field (fake guard)", "critical", "high",
+            " ".join(stripped[_fake.start():_fake.start() + 120].split()),
+            "The compared identity comes from the message itself, "
+            "which the attacker chooses — this is not a sender "
+            "check at all.",
+            "require(ctx.sender == self.owner, \"not owner\");\n"
+            "// FunC: throw_unless(401, equal_slices(sender_address, admin_address));",
+            _src_line(_fake.start()), _src_line(_fake.start()))
+    # bounced messages credited as fresh jetton deposits
+    _notif = re.search(r"transfer_notification|TransferNotification|"
+                       r"excesses|Excesses", stripped)
+    if _notif and not re.search(
+            r"bounced|flags\s*&\s*1|msg_flags|is_bounced", stripped) \
+            and re.search(r"self\.\w+\s*(?:\+=|=)|balance|credit|deposit",
+                          stripped[_notif.start():_notif.start() + 900],
+                          re.I):
+        add(("ton-bounce-credit",),
+            "deep-ton-bounced-credit-unchecked",
+            "Deep audit: jetton notification credited without a "
+            "bounced-flag check", "high", "medium",
+            " ".join(stripped[_notif.start():_notif.start() + 120].split()),
+            "Bounced messages re-enter the handler; crediting a "
+            "transfer_notification without checking the bounced "
+            "flag lets a failed transfer mint balance.",
+            "if (flags & 1) { return (); }  ;; FunC: ignore bounced\n"
+            "// Tact: handle bounced(msg) separately, never credit it",
+            _src_line(_notif.start()), _src_line(_notif.start()))
+    # external messages: signature + seqno/replay
+    _ext = re.search(r"recv_external|receive\s*\(\s*msg:\s*Slice|"
+                     r"external\s*\(", stripped)
+    if _ext:
+        _ext_body = stripped[_ext.start():_ext.start() + 2500]
+        _sig = bool(re.search(r"check_signature|check_data_signature|"
+                              r"verify.*sign|signature.*valid",
+                              _ext_body, re.I))
+        _seqno = bool(re.search(r"seqno|valid_until|expiry|nonce",
+                                _ext_body, re.I))
+        if not _sig and re.search(r"accept_message|send|set_data|"
+                                  r"self\.\w+\s*(?:\+=|-=|=)",
+                                  _ext_body):
+            add(("ton-ext-unsigned",), "deep-ton-external-unsigned",
+                "Deep audit: recv_external acts without signature "
+                "verification", "critical", "high",
+                " ".join(stripped[_ext.start():_ext.start() + 120].split()),
+                "External messages have no sender; without "
+                "check_signature anyone can forge the command.",
+                "throw_unless(401, check_signature(hash, signature, public_key));\n"
+                "accept_message();",
+                _src_line(_ext.start()), _src_line(_ext.start()))
+        elif _sig and not _seqno:
+            add(("ton-ext-replay",), "deep-ton-external-no-seqno",
+                "Deep audit: signed external message has no "
+                "seqno/expiry (replayable)", "high", "high",
+                " ".join(stripped[_ext.start():_ext.start() + 120].split()),
+                "A valid signed external message can be replayed "
+                "forever without a stored seqno or valid_until "
+                "check.",
+                "throw_unless(402, msg_seqno == stored_seqno);\n"
+                ";; store seqno + 1 and check valid_until > now()",
+                _src_line(_ext.start()), _src_line(_ext.start()))
+    # jetton admin change / mint cap / forward amount
+    for f in fns:
+        if not f.public:
+            continue
+        _ln = f.name.lower()
+        if ("changeadmin" in _ln.replace("_", "")
+                or "change_admin" in _ln) and not f.guarded:
+            add(("ton-jetton-admin-change", f.name),
+                "deep-ton-jetton-admin-change-unguarded",
+                f"Deep audit: handler {f.name} changes jetton admin "
+                "without a sender check", "critical", "high",
+                f.header,
+                "Anyone can replace the jetton admin, then mint "
+                "without limit.",
+                "require(ctx.sender == self.admin, \"not admin\");",
+                f.line, f.end_line)
+        if "mint" in _ln and f.guarded and not re.search(
+                r"max_supply|supply_cap|total_supply\s*[<+]|cap\s*[:=]",
+                stripped, re.I):
+            add(("ton-jetton-mint-nocap", f.name),
+                "deep-ton-jetton-mint-no-cap",
+                f"Deep audit: guarded mint {f.name} has no supply "
+                "cap check", "medium", "medium", f.header,
+                "Admin mint is sender-checked but unbounded; a "
+                "compromised admin key inflates supply without limit.",
+                "require(self.total_supply + amount <= self.max_supply, \"cap\");",
+                f.line, f.end_line)
+    _fwd = re.search(r"forward_ton_amount|forwardAmount", stripped)
+    if _fwd and not re.search(
+            r"msg_value\s*[<>]=?|ctx\.value\s*[<>]=?|value\s*>=\s*"
+            r"forward|require\s*\([^)]*value", stripped):
+        add(("ton-forward-unchecked",),
+            "deep-ton-forward-amount-unchecked",
+            "Deep audit: jetton forward amount sent without "
+            "checking attached value covers it", "medium", "medium",
+            " ".join(stripped[_fwd.start():_fwd.start() + 120].split()),
+            "Forwarding more TON than the message carried (plus "
+            "fees/storage) drains the wallet contract balance on "
+            "every transfer.",
+            "require(ctx.value >= forward_ton_amount + fees, \"value\");",
+            _src_line(_fwd.start()), _src_line(_fwd.start()))
+    # async class (bench phase 11): state updated after an outbound
+    # send in the same handler — TON messages are asynchronous, a
+    # bounced/queued reply can re-enter before the update is the
+    # state other handlers observe. Flag only value handlers.
+    for f in fns:
+        if not f.public:
+            continue
+        _send = re.search(r"send_raw_message|nativeSendMessage|"
+                          r"\bsend\s*\(", f.body_all)
+        if not _send:
+            continue
+        _after = f.body_all[_send.end():]
+        if re.search(r"self\.\w+\s*(?:\+=|-=|=(?![=>]))", _after) \
+                and not re.search(r"bounced|flags\s*&\s*1",
+                                  stripped):
+            add(("ton-async-after-send", f.name),
+                "deep-ton-async-state-after-send",
+                f"Deep audit: handler {f.name} updates state after "
+                "sending a message (async re-entry surface)",
+                "medium", "medium", f.header,
+                "TON execution is asynchronous: update accounting "
+                "before sending, or a bounced/queued message can "
+                "re-enter against stale state.",
+                "// update self.* accounting first, then send();\n"
+                "// handle bounced(msg) to roll back on failure",
+                f.line, f.end_line)
+            break
+    # signature domain separation: signed external without binding
+    # to this contract / subwallet id replays across deployments.
+    if _ext and re.search(r"check_signature|check_data_signature",
+                          stripped[_ext.start():_ext.start() + 2500]) \
+            and not re.search(r"my_address|contract_address|subwallet|"
+                              r"domain|wallet_id",
+                              stripped[_ext.start():_ext.start() + 2500],
+                              re.I):
+        add(("ton-sig-domain",), "deep-ton-signature-no-domain",
+            "Deep audit: signed external message not bound to this "
+            "contract (cross-deployment replay)", "medium", "medium",
+            " ".join(stripped[_ext.start():_ext.start() + 120].split()),
+            "Without the contract address/subwallet id inside the "
+            "signed hash, the same signature replays on another "
+            "deployment or workchain.",
+            ";; include my_address() + subwallet_id in the signed hash",
+            _src_line(_ext.start()), _src_line(_ext.start()))
     units = len(re.findall(r"\bcontract\s+\w+", stripped)) or 1
     meta = _g_meta("ton-tact" if is_tact else "ton-func", "contract(s)",
                    units, fns, findings,

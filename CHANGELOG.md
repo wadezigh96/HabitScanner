@@ -1,6 +1,20 @@
 # Changelog
 
 ## Unreleased
+- Phase-11 TON parity + quantum TON (675 tests): deep detectors
+  fake-sender-guard, bounced jetton credit unchecked, recv_external
+  unsigned / no-seqno replay, jetton admin change unguarded, mint
+  no cap, forward amount unchecked, async state-after-send,
+  signature no-domain. `quantum_ton.py` Quantum Exposure Graph +
+  Q-Score TON variant (set_code/jetton admin single Ed25519 key,
+  unguarded upgrade active capped 49, immutable/admin-burned/
+  multisig/timelock/PQ credits; readiness only, never
+  quantum-proof). CLI `quantum --dialect ton`,
+  `cockroach-ton --demo|--plan`: Tact vault demo executed in
+  @ton/sandbox (attacker drains vulnerable ~5 TON, guarded keeps
+  funds, owner positive control) = L3 local only, honest L2
+  unavailable without node/deps. Seeded pairs
+  `benchmark/ton_benchmark.py` TP11/FN0/FP0/TN8.
 - Phase-10 Move/Sui/Aptos parity + quantum Move: deep detectors
   cap-copy (drop-only cap still guards), hot-potato drop/store/key
   with outflow, witness reuse/create_currency outside init,

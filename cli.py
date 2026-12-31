@@ -33,6 +33,8 @@ import cockroach_solana
 import quantum_solana
 import quantum_move
 import cockroach_move
+import quantum_ton
+import cockroach_ton
 
 ADDRESS_KINDS = {
     "evm": "EVM contract address (use --chain)",
@@ -256,6 +258,23 @@ def _cmd_cockroach_move(args):
     return 0 if out.get("tier") == "L3" else 3
 
 
+def _cmd_cockroach_ton(args):
+    if args.demo:
+        out = cockroach_ton.execute_demo()
+    elif args.plan:
+        with open(args.plan, encoding="utf-8") as fh:
+            plan, errs = cockroach_ton.parse_hermes_plan(fh.read())
+        if plan is None:
+            print("invalid plan: " + "; ".join(errs), file=sys.stderr)
+            return 2
+        out = cockroach_ton.execute_plan(plan)
+    else:
+        print("error: --demo or --plan required", file=sys.stderr)
+        return 2
+    print(json.dumps(out, indent=2))
+    return 0 if out.get("tier") == "L3" else 3
+
+
 def _cmd_quantum(args):
     try:
         source = _read_source(args.source)
@@ -270,6 +289,8 @@ def _cmd_quantum(args):
     try:
         result = quantum_move.scan_quantum_move(source, args.dialect) \
             if args.dialect in ("move", "sui", "aptos") \
+            else quantum_ton.scan_quantum_ton(source) \
+            if args.dialect == "ton" \
             else quantum_solana.scan_quantum(source)
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -497,7 +518,7 @@ def build_parser():
                         "(readiness only, separate from the "
                         "security score)")
     qs.add_argument("--dialect", default="solana",
-                    choices=["solana", "move", "sui", "aptos"],
+                    choices=["solana", "move", "sui", "aptos", "ton"],
                     help="source dialect (default solana)")
     qs.add_argument("--source", required=True,
                     help="Rust source file ('-' = stdin)")
@@ -515,6 +536,16 @@ def build_parser():
     cm.add_argument("--plan", default=None)
     cm.add_argument("--package-dir", default=None)
     cm.set_defaults(func=_cmd_cockroach_move)
+
+
+    ct = sub.add_parser("cockroach-ton", help="TON cockroach plan "
+                        "-> local @ton/sandbox execution; L3 only if "
+                        "exploit drains + guarded keeps + owner "
+                        "control succeeds (scaffold + honest "
+                        "unavailable without node/deps)")
+    ct.add_argument("--demo", action="store_true")
+    ct.add_argument("--plan", default=None)
+    ct.set_defaults(func=_cmd_cockroach_ton)
 
     kinds = sub.add_parser("kinds", help="list scan kinds and EVM chains")
     kinds.set_defaults(func=_cmd_kinds)

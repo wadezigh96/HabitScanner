@@ -1,0 +1,10 @@
+{
+  "name": "ton-vault-demo",
+  "private": true,
+  "description": "HabitScanner cockroach TON demo: vulnerable vs guarded Tact vault in @ton/sandbox (local only)",
+  "dependencies": {
+    "@tact-lang/compiler": "^1.6.0",
+    "@ton/core": "^0.63.0",
+    "@ton/sandbox": "^0.45.0"
+  }
+}
