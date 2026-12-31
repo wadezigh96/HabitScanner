@@ -1,6 +1,17 @@
 # Changelog
 
 ## Unreleased
+- Phase-8b LiteSVM demo executed for real (628 tests): shipped
+  `examples/solana-vault-demo/` — native vault program built
+  vulnerable + guarded (`--features guarded` = is_signer check)
+  with cargo-build-sbf 4.6.0/platform-tools v1.58, executed in
+  LiteSVM 0.18 locally: vulnerable drain ok=true attacker
+  +3,999,995,000 lamports, guarded ok=false -5,000 (fee only),
+  guarded+legitimate signer ok=true +3,999,990,000 (positive
+  control). `habitscanner cockroach-solana --demo` now runs it
+  and returns tier L3 / litesvm-proven; honest unavailable
+  without cargo/built .so. Scaffold generator updated to
+  litesvm 0.18 split crates. Local only, never mainnet.
 - Phase-8 Rust/Solana alive like Solidity (625 tests): deep
   Anchor detectors `deep-rust-authority-not-signer` (has_one bound
   to a non-Signer — Anchor's fake guard, critical),

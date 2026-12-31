@@ -217,8 +217,7 @@ def _cmd_cockroach_fork(args):
 
 def _cmd_cockroach_solana(args):
     if args.demo:
-        out = cockroach_solana.execute_plan(
-            cockroach_solana.DEMO_PLAN)
+        out = cockroach_solana.execute_demo()
     elif args.plan:
         with open(args.plan, encoding="utf-8") as fh:
             raw = fh.read()

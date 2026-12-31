@@ -119,13 +119,11 @@ def generate_litesvm_test(plan):
 // Earns L3 only when exploit_passes_on_vulnerable AND
 // exploit_fails_on_guarded both execute green. Never mainnet.
 use litesvm::LiteSVM;
-use solana_sdk::{{
-    instruction::{{AccountMeta, Instruction}},
-    pubkey::Pubkey,
-    signature::Keypair,
-    signer::Signer,
-    transaction::Transaction,
-}};
+use solana_address::Address as Pubkey;
+use solana_instruction::{{AccountMeta, Instruction}};
+use solana_keypair::Keypair;
+use solana_signer::Signer;
+use solana_transaction::Transaction;
 
 fn run_exploit(program_so: &[u8]) -> (bool, i64) {{
     let mut svm = LiteSVM::new();
@@ -248,8 +246,12 @@ def execute_plan(plan, vulnerable_so=None, guarded_so=None,
         with open(os.path.join(td, "Cargo.toml"), "w") as fh:
             fh.write('[package]\nname = "cockroach-solana"\n'
                      'version = "0.1.0"\nedition = "2021"\n'
-                     '[dev-dependencies]\nlitesvm = "0.6"\n'
-                     'solana-sdk = "2"\n')
+                     '[dev-dependencies]\nlitesvm = "0.18"\n'
+                     'solana-address = "1"\n'
+                     'solana-instruction = "3"\n'
+                     'solana-keypair = "3"\n'
+                     'solana-signer = "3"\n'
+                     'solana-transaction = "4"\n')
         with open(os.path.join(td, "src", "lib.rs"), "w") as fh:
             fh.write("")
         with open(os.path.join(td, "tests", "cockroach.rs"),
@@ -272,3 +274,49 @@ def execute_plan(plan, vulnerable_so=None, guarded_so=None,
             "note": "LiteSVM local execution only; no mainnet "
                     "transaction was sent.",
         }
+
+
+DEMO_DIR = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)),
+    "examples", "solana-vault-demo")
+
+
+def execute_demo(timeout=600):
+    """Run the shipped LiteSVM demo for real: vault program built
+    vulnerable + guarded (examples/solana-vault-demo), exploit
+    executed locally in LiteSVM. L3 only if both tests pass:
+    drain succeeds on vulnerable, rejected on guarded. Honest
+    unavailable when cargo or the built .so files are missing."""
+    test_dir = os.path.join(DEMO_DIR, "litesvm-test")
+    sos = [os.path.join(DEMO_DIR, "program", "target", "deploy", n)
+           for n in ("vulnerable.so", "guarded.so")]
+    cargo = shutil.which("cargo")
+    if not cargo or not all(os.path.exists(s) for s in sos):
+        return {"tier": "unavailable", "verdict": "scaffold-only",
+                "missing": (["cargo"] if not cargo else []) +
+                (["built vulnerable/guarded .so"]
+                 if not all(os.path.exists(s) for s in sos) else []),
+                "note": "Build first: see "
+                        "examples/solana-vault-demo/README.md. "
+                        "LiteSVM local only; never mainnet."}
+    try:
+        proc = subprocess.run(
+            [cargo, "test", "--", "--nocapture"], cwd=test_dir,
+            capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return {"tier": "unavailable", "verdict": "exec-failed",
+                "error": str(e)}
+    out = proc.stdout + proc.stderr
+    passed = (proc.returncode == 0
+              and "exploit_passes_on_vulnerable ... ok" in out
+              and "exploit_fails_on_guarded ... ok" in out)
+    deltas = re.findall(r"(vulnerable|guarded): ok=(\w+) "
+                        r"attacker_delta=(-?\d+)", out)
+    return {"tier": "L3" if passed else "inconclusive",
+            "verdict": "litesvm-proven" if passed else "not-proven",
+            "finding_id": DEMO_PLAN["finding_id"],
+            "runs": [{"variant": v, "ok": ok == "true",
+                      "attacker_delta_lamports": int(d)}
+                     for v, ok, d in deltas],
+            "note": "LiteSVM local execution only; no mainnet "
+                    "transaction was sent."}

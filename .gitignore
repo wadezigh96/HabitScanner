@@ -15,3 +15,8 @@ venv/
 .idea/
 .vscode/
 *.swp
+
+# Rust demo build artifacts / program keypairs — never commit
+examples/solana-vault-demo/**/target/
+examples/solana-vault-demo/**/Cargo.lock
+*-keypair.json
