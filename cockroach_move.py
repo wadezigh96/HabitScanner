@@ -143,4 +143,27 @@ def execute_plan(plan, package_dir=None):
 
 
 def execute_demo():
+    """Aptos demo executed for real when aptos CLI is available
+    (PATH or HABITSCANNER_APTOS_CLI); else honest L2 scaffold."""
+    cli = os.environ.get("HABITSCANNER_APTOS_CLI") or shutil.which("aptos")
+    pkg = os.path.join(os.path.dirname(__file__), "examples",
+                       "aptos-vault-demo")
+    if cli and os.path.isdir(pkg):
+        try:
+            r = subprocess.run([cli, "move", "test", "--package-dir", pkg],
+                               capture_output=True, text=True, timeout=600)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return {"tier": "L2", "verdict": "unavailable",
+                    "reason": f"aptos move test failed to run: {e}",
+                    "scaffold": scaffold(DEMO_PLAN), "plan": DEMO_PLAN}
+        out = (r.stdout or "") + (r.stderr or "")
+        passes = len(re.findall(r"\[ PASS\s+\]", out))
+        if r.returncode == 0 and passes >= 3:
+            return {"tier": "L3", "verdict": "aptos-move-test-proven",
+                    "detail": ("attacker mints vulnerable, blocked on "
+                               "guarded (expected_failure), admin "
+                               "positive control; local only"),
+                    "output_tail": out[-1500:], "plan": DEMO_PLAN}
+        return {"tier": "L2", "verdict": "not-proven",
+                "output_tail": out[-1500:], "plan": DEMO_PLAN}
     return execute_plan(DEMO_PLAN)
