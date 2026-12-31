@@ -33,6 +33,7 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 import cockroach_agent as _cockroach
 import deep_audit as _deep_audit
+import poc_generator as _poc
 DISCLAIMER = ("Pattern + structural scanner only — not an audit. It flags "
               "known risky patterns; "
               "a clean result does NOT guarantee the contract is safe. "
@@ -282,8 +283,19 @@ def summarize(kind, findings, meta=None):
         s = min(s, 74)
     grade = ("A" if s >= 90 else "B" if s >= 75 else "C" if s >= 55
              else "D" if s >= 35 else "F")
-    return {"kind": kind, "score": s, "grade": grade, "counts": counts,
-            "findings": shown, "meta": meta, "disclaimer": DISCLAIMER}
+    for f in shown:
+        f["evidence_tier"] = _poc.evidence_tier(f)
+    # Status beside score: a high score with only low/info findings
+    # must not read as "safe" (holdout Qubit 66/C, Hundred 82/B).
+    _ch = counts.get("critical", 0) + counts.get("high", 0)
+    status = ("pattern-scan only, not proof of safety; coverage: "
+              + str(meta.get("coverage", "unknown"))
+              + f"; {_ch} critical/high finding(s) at evidence tier "
+              "L0-L2 (fork PoC required for L3 proof)")
+    meta["status"] = status
+    return {"kind": kind, "score": s, "grade": grade, "status": status,
+            "counts": counts, "findings": shown, "meta": meta,
+            "disclaimer": DISCLAIMER}
 
 
 def _line_offsets(src):

@@ -27,6 +27,7 @@ import sys
 import textwrap
 
 import app
+import poc_generator
 
 ADDRESS_KINDS = {
     "evm": "EVM contract address (use --chain)",
@@ -87,6 +88,8 @@ def format_human(result, color=False, width=None, max_findings=None):
         lines.append(_paint(
             f"Score: {result['score']}/100  Grade: {result.get('grade', '?')}",
             _BOLD, color))
+    if result.get("status"):
+        lines.append(_wrap(f"Status: {result['status']}", width, indent=""))
     if meta.get("coverage"):
         lines.append(f"Coverage: {meta['coverage']}")
     da = meta.get("deep_audit") or {}
@@ -152,11 +155,24 @@ def format_human(result, color=False, width=None, max_findings=None):
 
 
 def _read_source(path):
-    cap = 400_001  # handle_scan cap + 1 so oversize still errors
+    cap = app.MAX_SOURCE_CHARS + 1  # handle_scan cap + 1
     if path == "-":
         return sys.stdin.read(cap)
     with open(path, "r", encoding="utf-8", errors="replace") as fh:
         return fh.read(cap)
+
+
+def _cmd_poc(args):
+    if args.demo:
+        print(poc_generator.demo_solidity())
+        return 0
+    finding = {"id": args.id,
+               "title": f"{args.function or 'entrypoint'}() flagged by {args.id}"}
+    out = poc_generator.generate_poc(finding, args.address, args.chain)
+    print(f"// {out['filename']} tier={out['tier']} class={out['class']}")
+    print(f"// {out['instructions']}")
+    print(out["solidity"])
+    return 0
 
 
 def _cmd_kinds(_args):
@@ -277,6 +293,16 @@ def build_parser():
     scan.add_argument("--verbose", action="store_true",
                       help="show the one-line scan log on stderr")
     scan.set_defaults(func=_cmd_scan)
+
+    poc = sub.add_parser("poc", help="emit a Foundry fork PoC scaffold "
+                         "for a finding id (local fork only)")
+    poc.add_argument("--id", required=True, help="finding id, e.g. deep-unguarded-mint")
+    poc.add_argument("--function", default=None, help="entrypoint name")
+    poc.add_argument("--address", default=None, help="victim contract address")
+    poc.add_argument("--chain", default="ethereum")
+    poc.add_argument("--demo", action="store_true",
+                     help="emit the self-contained vulnerable/safe demo pair")
+    poc.set_defaults(func=_cmd_poc)
 
     kinds = sub.add_parser("kinds", help="list scan kinds and EVM chains")
     kinds.set_defaults(func=_cmd_kinds)

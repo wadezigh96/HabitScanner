@@ -1,6 +1,22 @@
 # Changelog
 
 ## Unreleased
+- Phase-4 fork PoC generator + evidence tiers + status beside score
+  (574 tests): `poc_generator.py` emits Foundry fork-test scaffolds
+  per finding class (unguarded mint/withdraw/admin, arbitrary-call,
+  spot/LP oracle, share inflation, reentrancy, permit, initialize)
+  with attack sketch, assertion TODOs and a negative-control test;
+  local fork only, generator emits code and scanning stays
+  zero-dependency. Evidence tiers L0 pattern / L1 structural / L2
+  cockroach simulation / L3 fork-proven (only a human-run passing
+  fork test + reverting negative control earns L3). Every result
+  now carries `status` beside the score ("pattern-scan only, not
+  proof of safety...") and per-finding `evidence_tier`. CLI:
+  `habitscanner poc --id deep-unguarded-mint --function mint
+  --address 0x...` and `poc --demo` (self-contained vulnerable/safe
+  pair, forge-verified). Fresh holdout 3 (pre-change, be8421e):
+  exact 3/21, partial 6, miss 12, HundredFinance 82/B and bZx 79/B
+  false-reassurance misses, controls WETH 70/C LINK 80/B DAI 70/C.
 - Phase-3 fresh-holdout fixes (567 tests): view-function LP
   live-balance oracle (`deep-lp-live-balance-oracle`, Balancer
   read-only-reentrancy class), `latestAnswer()` staleness
