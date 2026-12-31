@@ -39,13 +39,13 @@ class Audit5(unittest.TestCase):
         r = app.scan_solidity(
             "contract T{function execute(address t,bytes calldata d) "
             "external{(bool ok,)=t.call(d);require(ok);}}")
-        self.assertIn(("critical", "arbitrary-call"), ids(r))
+        self.assertIn(("critical", "deep-arbitrary-call"), ids(r))
 
     def test_guarded_execute_not_critical(self):
         r = app.scan_solidity(
             "contract T{function execute(address t,bytes calldata d) "
             "external onlyOwner{(bool ok,)=t.call(d);require(ok);}}")
-        self.assertNotIn(("critical", "arbitrary-call"), ids(r))
+        self.assertNotIn(("critical", "deep-arbitrary-call"), ids(r))
 
     def test_ton_unguarded_drain_critical(self):
         r = app.scan_ton_source(

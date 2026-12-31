@@ -1,6 +1,28 @@
 # Changelog
 
 ## Unreleased
+- Phase-2 logic/accounting + precision (558 tests): new deep
+  detectors for arbitrary caller-chosen call target+calldata
+  (`deep-arbitrary-call`, route/step arrays incl. tuple
+  destructuring; denylist reverts do not suppress), third-party
+  allowance spend (`deep-allowance-spend-third-party`), admin-named
+  and bare config setters (`deep-admin-function-unguarded`,
+  `deep-config-setter-unguarded`; trusted-forwarder/relayer/ward
+  state is sensitive, inherited base-contract writes included),
+  ERC4626 share inflation / balance-based accounting /
+  withdraw-without-share-burn / rounding-favours-exiter /
+  Curve virtual-price valuation / burn-on-transfer-sync, and
+  permit on a caller-chosen token (`deep-permit-token-not-confirmed`).
+  Precision: DAI-shape permit (`holder == ecrecover(...)`, expiry
+  via `now`, allowance spent via `sub()`, burn via
+  `totalSupply = sub(...)`) no longer false-positives; pre-0.8
+  pragma is medium (low with SafeMath), missing-visibility and
+  deprecated-var are info; display dedupes exact id+title repeats.
+  Benchmark seed set grows to 30 samples (TP 17/FN 0/FP 0/TN 13).
+  Post-tuning re-run of the 2026-12-31 DeFiHackLabs holdout set
+  (not a holdout anymore): exact root cause 5/23 -> 10/23,
+  safe controls WETH 51/D -> 70/C, LINK 41/D -> 80/B,
+  DAI 0/F -> 70/C with no critical/high.
 - Phase-1 guard/permit/noise fixes + benchmark (542 tests): a bare
   sender comparison that is never enforced (`bool isOwner =
   msg.sender == owner;` then the write) no longer counts as an auth

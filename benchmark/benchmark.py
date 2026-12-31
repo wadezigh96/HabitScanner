@@ -137,6 +137,113 @@ contract Vault { address public owner; uint256 public fee; address public treasu
     require(t != address(0), "zero");
     treasury = t;
   } }"""),
+
+    # --- phase 2: arbitrary call / allowance spend (holdout) ---
+    ("arbitrary-call", "route-execute", True, HEAD + """
+contract Z { struct Step { address target; bytes data; }
+  function execute(Step[] calldata steps) external {
+    for (uint i = 0; i < steps.length; i++) {
+      (bool ok, ) = steps[i].target.call(steps[i].data);
+      require(ok);
+    } } }"""),
+    ("arbitrary-call", "guarded-execute", False, HEAD + """
+contract Z { address public owner;
+  modifier onlyOwner() { require(msg.sender == owner); _; }
+  function execute(address target, bytes calldata data)
+      external onlyOwner {
+    (bool ok, ) = target.call(data); require(ok);
+  } }"""),
+    ("allowance-spend", "buy-for-victim", True, HEAD + """
+interface T { function transferFrom(address, address, uint256)
+  external returns (bool); }
+contract B { T public token;
+  function buyFor(address user, uint256 amt) external {
+    token.transferFrom(user, msg.sender, amt);
+  } }"""),
+    ("allowance-spend", "buy-own-funds", False, HEAD + """
+interface T { function transferFrom(address, address, uint256)
+  external returns (bool); }
+contract B { T public token;
+  function buy(uint256 amt) external {
+    token.transferFrom(msg.sender, address(this), amt);
+  } }"""),
+    # --- phase 2: accounting ---
+    ("accounting", "vault-share-inflation", True, HEAD + """
+interface T { function balanceOf(address) external view
+  returns (uint256); }
+contract V { T public asset; uint256 public totalSupply;
+  mapping(address => uint256) public shares;
+  function deposit(uint256 assets) external returns (uint256 s) {
+    s = assets * totalSupply / asset.balanceOf(address(this));
+    shares[msg.sender] += s; totalSupply += s;
+  } }"""),
+    ("accounting", "withdraw-no-burn", True, HEAD + """
+interface T { function transfer(address, uint256) external
+  returns (bool); }
+contract V { T public token;
+  mapping(address => uint256) public shares;
+  function withdrawInvestment(uint256 amt) external {
+    token.transfer(msg.sender, amt);
+  } }"""),
+    ("accounting", "withdraw-burns-shares", False, HEAD + """
+interface T { function transfer(address, uint256) external
+  returns (bool); }
+contract V { T public token;
+  mapping(address => uint256) public shares;
+  function withdraw(uint256 amt) external {
+    shares[msg.sender] -= amt;
+    token.transfer(msg.sender, amt);
+  } }"""),
+    # --- phase 2: admin-named / config setter ---
+    ("access-control", "buy-by-admin", True, HEAD + """
+contract M { uint256 public price;
+  function buyBYAdmin(address to, uint256 amt) external payable {
+    price = amt;
+  } }"""),
+    ("access-control", "set-trusted-forwarder", True, HEAD + """
+contract C { address public trustedForwarder;
+  function setTrustedForwarder(address f) external {
+    trustedForwarder = f;
+  } }"""),
+    ("access-control", "bare-set-address", True, HEAD + """
+contract P { address public token;
+  function set(address t) external { token = t; } }"""),
+    # --- phase 2: signature / permit token ---
+    ("signature", "permit-token-not-confirmed", True, HEAD + """
+interface T { function permit(address, address, uint256, uint256,
+    uint8, bytes32, bytes32) external;
+  function transferFrom(address, address, uint256) external
+    returns (bool); }
+contract R {
+  function pull(address token, address owner, uint256 amt,
+      uint256 dl, uint8 v, bytes32 r, bytes32 s) external {
+    T(token).permit(owner, address(this), amt, dl, v, r, s);
+    T(token).transferFrom(owner, msg.sender, amt);
+  } }"""),
+    ("signature", "dai-style-permit", False, HEAD + """
+contract D { mapping(address => uint256) public nonces;
+  mapping(address => mapping(address => uint256)) public allowance;
+  bytes32 public DOMAIN_SEPARATOR;
+  function permit(address holder, address spender, uint256 value,
+      uint256 deadline, uint8 v, bytes32 r, bytes32 s) external {
+    require(block.timestamp <= deadline);
+    bytes32 hash = keccak256(abi.encode(DOMAIN_SEPARATOR, holder,
+        spender, value, nonces[holder]++, deadline));
+    require(holder == ecrecover(hash, v, r, s));
+    allowance[holder][spender] = value;
+  } }"""),
+    # --- phase 2: safe controls (precision) ---
+    ("noise", "weth-like-old-solidity",
+     False, "pragma solidity 0.4.19;\n" + """
+contract W { mapping(address => uint256) public balanceOf;
+  function deposit() public payable {
+    balanceOf[msg.sender] += msg.value;
+  }
+  function withdraw(uint256 wad) public {
+    require(balanceOf[msg.sender] >= wad);
+    balanceOf[msg.sender] -= wad;
+    msg.sender.transfer(wad);
+  } }"""),
 ]
 
 

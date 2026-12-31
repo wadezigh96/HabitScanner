@@ -504,6 +504,12 @@ _SENSITIVE = [
      "critical", "role/admin membership"),
     (re.compile(r"^(delay|timelockDelay|minDelay|eta|queued|timelock)$",
                 re.I), "high", "timelock"),
+    # Phase 2 (holdout misses): trusted forwarder / relayer / ward
+    # state decides whose calls are trusted (crosswise
+    # setTrustedForwarder, DAI wards) — writing it is admin surface.
+    (re.compile(r"trusted|forwarder|relayer|wards?$|signer|validator|"
+                r"sequencer|bridge|gateway", re.I),
+     "critical", "trusted caller/relayer"),
 ]
 
 
@@ -1622,6 +1628,9 @@ def _unconditional_calls(body):
 
 
 def _analyse_functions(contracts):
+    _all_state_vars = set()
+    for _c in contracts:
+        _all_state_vars |= set(_c.state_vars)
     all_funcs = []
     for c in contracts:
         # A modifier DEFINED in this source must prove its guard in
@@ -1656,12 +1665,26 @@ def _analyse_functions(contracts):
             # state writes: ONE pass over the body (linear even for
             # sources with thousands of functions)
             if c.state_vars:
+                _params = set(_sol_param_names(f.params))
+                _locals = set(re.findall(
+                    r"\b(?:address|uint\d*|int\d*|bool|bytes32|"
+                    r"string|var)\s+(?:payable\s+)?([A-Za-z_]\w*)\s*"
+                    r"(?:=|;|,|\))", f.body))
                 for wm in re.finditer(
                         r"(?<![\w.])([A-Za-z_]\w*)\s*"
                         r"(\[[^\]]*\]\s*)?(\+\+|--|\+=|-=|\*=|/=|%=|"
                         r"=(?![=>]))", f.body):
                     var = wm.group(1)
-                    if var in c.state_vars:
+                    # Inherited sensitive state (e.g. trustedForwarder
+                    # declared in a base contract) is not in this
+                    # contract's state_vars; a write to a
+                    # sensitive-named non-local, non-param variable
+                    # is still a sensitive write (crosswise class).
+                    if var in c.state_vars or (
+                            _sensitive(var)
+                            and var in _all_state_vars
+                            and var not in _params
+                            and var not in _locals):
                         f.writes.append((var, wm.start(),
                                          _sensitive(var)))
                 for wm in re.finditer(r"\bdelete\s+([A-Za-z_]\w*)",
@@ -1902,6 +1925,354 @@ def _oracle_checked(c, f):
     return False
 
 
+def _typed_params(f):
+    """[(type, name)] for a function parameter list."""
+    out = []
+    for part in _split_top(f.params or ""):
+        toks = part.strip().split()
+        toks = [t for t in toks if t not in ("calldata", "memory",
+                                             "storage", "indexed")]
+        if len(toks) >= 2:
+            out.append((toks[0], toks[-1]))
+    return out
+
+
+def _phase2_issues(c, f, body_all):
+    """Phase-2 detectors (holdout 2026-12-31 misses): arbitrary call /
+    third-party allowance spend, accounting invariant smells,
+    permit-token confirmation, admin-named / config setters.
+    Returns [(id, title, severity, confidence, why, fix)]."""
+    issues = []
+    if f.view or not f.public:
+        return issues
+    typed = _typed_params(f)
+    params = [n for _t, n in typed]
+    addr_params = [n for t, n in typed if t.startswith("address")]
+    bytes_params = [n for t, n in typed if t.startswith("bytes")]
+    # locals derived from parameters (route = routes[i] etc.)
+    derived = set(params)
+    for m in re.finditer(r"\b(?:address|bytes|uint\d*|var)?\s*"
+                         r"([A-Za-z_]\w*)\s*=\s*([^;]+);", body_all):
+        if any(re.search(r"\b" + re.escape(p) + r"\b", m.group(2))
+               for p in params):
+            derived.add(m.group(1))
+    for m in re.finditer(r"\(([^()]{0,400})\)\s*=\s*\(([^;]{0,400})\);",
+                         body_all):
+        if any(re.search(r"\b" + re.escape(p) + r"\b", m.group(2))
+               for p in derived):
+            for tok in re.findall(r"[A-Za-z_]\w*", m.group(1)):
+                if tok not in ("address", "bytes", "memory", "calldata",
+                               "uint256", "uint", "bool"):
+                    derived.add(tok)
+    sig_checked = bool(re.search(
+        r"ecrecover\s*\(|ECDSA\.recover|tryRecover|_hashTypedData",
+        body_all))
+
+    # ---- arbitrary external call: caller-chosen target + calldata.
+    # BeefyZap/BankrollStackPlus class: a crafted route executes
+    # token.transferFrom(victim, attacker, amt) spending allowances
+    # granted to this contract. Guarded executors and fixed-target
+    # calls with hardcoded selectors are the safe shapes.
+    if not f.guarded:
+        for m in re.finditer(
+                r"([A-Za-z_]\w*(?:\s*\[[^\]]+\])?(?:\s*\.\s*\w+)?)"
+                r"\s*\.\s*call\s*(?:\{[^}]*\})?\s*\(\s*"
+                r"([A-Za-z_]\w*(?:\s*\[[^\]]+\])?(?:\s*\.\s*\w+)?)",
+                body_all):
+            recv, data = m.group(1), m.group(2)
+            recv_base = re.match(r"[A-Za-z_]\w*", recv).group(0)
+            data_base = re.match(r"[A-Za-z_]\w*", data).group(0)
+            if recv_base in ("msg", "address", "payable"):
+                continue
+            if recv_base in c.state_vars and recv_base not in derived:
+                continue  # fixed stored target
+            if recv_base in derived and data_base in derived:
+                if re.search(r"require\s*\(\s*\w+\s*\[\s*" +
+                             re.escape(recv_base) + r"\s*\]|"
+                             r"require\s*\(\s*" +
+                             re.escape(recv_base) +
+                             r"\s*==\s*[A-Za-z_]\w*|"
+                             r"require\s*\(\s*[A-Za-z_]\w*\s*==\s*" +
+                             re.escape(recv_base) + r"\b", body_all):
+                    continue  # allowlisted / pinned target (a
+                    # denylist revert on specific targets does not
+                    # count: BeefyZap blocked permit2/tokenManager
+                    # and was still drained via other targets)
+                sev = "critical"
+                issues.append((
+                    "deep-arbitrary-call",
+                    f"Deep audit: {f.name}() executes a caller-chosen "
+                    f"call (target '{recv_base}', calldata "
+                    f"'{data_base}') without access control",
+                    sev, "medium",
+                    "Phase-2 check: both the call target and the "
+                    "calldata come from caller-supplied parameters "
+                    "(directly or via a route/step array), so anyone "
+                    "can make this contract call e.g. "
+                    "token.transferFrom(victim, attacker, amount) and "
+                    "spend allowances users granted to this contract "
+                    "(BeefyZap/BankrollStackPlus exploit class).",
+                    "// Allowlist targets+selectors, or bind execution "
+                    "to msg.sender's own funds:\n"
+                    "require(allowedTarget[target], \"target\");\n"
+                    "// and never execute transferFrom with a "
+                    "caller-chosen 'from'."))
+                break
+
+    # ---- third-party allowance spend: transferFrom(param, ...)
+    # where 'from' is not bound to msg.sender and no signature
+    # authorizes it. migrateStake/buyFor class.
+    if not f.guarded and not sig_checked and f.name != "transferFrom":
+        for m in re.finditer(
+                r"\.\s*(?:safe)?[Tt]ransferFrom\s*\(\s*([A-Za-z_]\w*)\s*,\s*"
+                r"(msg\.sender|address\s*\(\s*this\s*\)|"
+                r"[A-Za-z_]\w*)",
+                body_all):
+            frm, to = m.group(1), m.group(2).replace(" ", "")
+            if frm not in params:
+                continue
+            if re.search(r"\b" + re.escape(frm) +
+                         r"\s*==\s*msg\.sender|msg\.sender\s*==\s*" +
+                         re.escape(frm), body_all):
+                continue
+            if to in ("msg.sender", "address(this)") or to in params:
+                issues.append((
+                    "deep-allowance-spend-third-party",
+                    f"Deep audit: {f.name}() spends transferFrom "
+                    f"allowance of caller-chosen '{frm}'",
+                    "high", "medium",
+                    "Phase-2 check: the 'from' account is a parameter "
+                    "never bound to msg.sender and no signature "
+                    "authorizes the spend, so anyone can pull tokens "
+                    "from any account that approved this contract, "
+                    "to themselves or a chosen recipient "
+                    "(migrateStake/buyFor exploit class).",
+                    "require(from == msg.sender, \"own funds only\");\n"
+                    "// or verify a signature by 'from' over "
+                    "(to, amount, nonce, deadline)."))
+                break
+
+    # ---- admin-named / config setter without guard.
+    # buyBYAdmin, setTrustedForwarder, set(address) class: the name
+    # or shape says privileged, the guard is absent.
+    writes_state = [v for v, _p, _cat in f.writes_all]
+    moves_value = bool(re.search(
+        r"\.\s*(transfer|transferFrom|call)\s*\(|_mint\s*\(|_burn\s*\(",
+        body_all))
+    if not f.guarded and f.name != "constructor":
+        admin_named = bool(re.search(
+            r"admin|owner|trusted|forwarder", f.name, re.I)) and \
+            not re.match(r"transferOwnership|renounceOwnership|"
+                         r"owner$|isAdmin|isOwner", f.name)
+        if admin_named and (writes_state or moves_value) and not any(
+                cat for _v, _p, cat in f.writes_all):
+            issues.append((
+                "deep-admin-function-unguarded",
+                f"Deep audit: {f.name}() is admin-named but has no "
+                "access control",
+                "high", "medium",
+                "Phase-2 check: the function name signals a "
+                "privileged operation and it writes state or moves "
+                "value, yet no owner/role guard binds the caller "
+                "(buyBYAdmin/setTrustedForwarder exploit class).",
+                f"function {f.name}(...) external onlyOwner "
+                "{ ... }"))
+        elif re.match(r"set[A-Z_]|set$", f.name) and writes_state \
+                and f.name not in ("setApprovalForAll",):
+            # scalar config write from a parameter, not own-keyed
+            # mapping state (balances[msg.sender] style is user state)
+            scalar = [v for v in writes_state
+                      if not re.search(
+                          re.escape(v) + r"\s*\[\s*msg\.sender\s*\]",
+                          body_all)]
+            param_written = any(
+                re.search(r"\b" + re.escape(v) + r"\b\s*=\s*[^;]*\b" +
+                          re.escape(p) + r"\b", body_all)
+                for v in scalar for p in params)
+            already = any(cat for _v, _p, cat in f.writes_all)
+            if scalar and param_written and not already:
+                issues.append((
+                    "deep-config-setter-unguarded",
+                    f"Deep audit: {f.name}() sets config state "
+                    f"'{scalar[0]}' from a parameter without access "
+                    "control",
+                    "high", "medium",
+                    "Phase-2 check: a public setter writes contract "
+                    "configuration straight from a caller parameter "
+                    "with no owner/role guard, so anyone can "
+                    "reconfigure the contract (set(address) presale "
+                    "exploit class).",
+                    f"function {f.name}(...) external onlyOwner "
+                    "{ ... }"))
+
+    # ---- accounting invariant smells.
+    is_deposit = bool(re.match(r"deposit|mint|stake|buy", f.name))
+    is_exit = bool(re.match(r"withdraw|redeem|exit|unstake|sell",
+                            f.name))
+    share_math = bool(re.search(
+        r"totalSupply\s*\(\s*\)|totalSupply\b|totalShares|"
+        r"convertToShares|previewDeposit", body_all))
+    balance_assets = bool(re.search(
+        r"balanceOf\s*\(\s*address\s*\(\s*this\s*\)\s*\)|"
+        r"address\s*\(\s*this\s*\)\s*\.\s*balance", body_all))
+    virtual_offset = bool(re.search(
+        r"_decimalsOffset|virtualShares|virtualAssets|"
+        r"MINIMUM_LIQUIDITY|0x000000000000000000000000000000000000dEaD|"
+        r"deadShares|totalSupply\s*\(\s*\)\s*\+\s*1\b|"
+        r"totalAssets\s*\(\s*\)\s*\+\s*1\b", body_all))
+    if is_deposit and share_math and balance_assets \
+            and not virtual_offset:
+        issues.append((
+            "deep-vault-share-inflation",
+            f"Deep audit: {f.name}() prices shares off live balance "
+            "with no virtual offset / dead shares",
+            "high", "medium",
+            "Phase-2 check: share issuance divides by a "
+            "balance-derived total (donation-sensitive) with no "
+            "virtual shares/assets offset or minimum-liquidity "
+            "burn, so a first depositor can donate to inflate the "
+            "share price and steal later deposits (ERC4626 "
+            "inflation class).",
+            "// OpenZeppelin ERC4626 virtual offset:\n"
+            "function _decimalsOffset() internal pure override "
+            "returns (uint8) { return 6; }\n"
+            "// or burn MINIMUM_LIQUIDITY shares on first deposit."))
+    elif balance_assets and share_math and (is_deposit or is_exit) \
+            and re.search(r"totalAssets|sharePrice|pricePerShare|"
+                          r"exchangeRate", body_all):
+        issues.append((
+            "deep-balance-based-accounting",
+            f"Deep audit: {f.name}() derives share value from "
+            "token.balanceOf(address(this))",
+            "medium", "medium",
+            "Phase-2 check: valuation reads the live token balance "
+            "instead of an internal ledger, so direct donations / "
+            "fee-on-transfer / rebasing change the share price "
+            "without any deposit (balance-vs-ledger accounting "
+            "class).",
+            "// Track totalAssets in internal state updated only "
+            "by deposit/withdraw paths."))
+    if is_exit and moves_value:
+        burns = bool(re.search(
+            r"_burn\s*\(|totalShares\s*-=|totalSupply\s*-=|"
+            r"shares\s*\[\s*msg\.sender\s*\]\s*-=|"
+            r"\w+\s*\[\s*msg\.sender\s*\]\s*-=|"
+            r"\w+\s*\[\s*msg\.sender\s*\]\s*=\s*0\b", body_all))
+        if not burns and re.search(
+                r"shares|stake|investment|deposit",
+                body_all + " " + " ".join(c.state_vars), re.I):
+            issues.append((
+                "deep-withdraw-no-share-burn",
+                f"Deep audit: {f.name}() pays out without burning/"
+                "decrementing shares",
+                "high", "medium",
+                "Phase-2 check: the exit path transfers assets out "
+                "but never burns shares or decrements the caller's "
+                "share/stake balance, so the same position can be "
+                "withdrawn repeatedly (withdrawInvestment "
+                "exploit class).",
+                "// Burn/decrement shares BEFORE paying out (CEI):\n"
+                "_burn(msg.sender, shares);"))
+    if is_exit and re.search(
+            r"mulDivUp|ceilDiv|Math\.ceil|"
+            r"\(\s*\w+\s*\+\s*\w+\s*-\s*1\s*\)\s*/", body_all):
+        issues.append((
+            "deep-rounding-favors-exiter",
+            f"Deep audit: {f.name}() rounds payout up in the "
+            "exiter's favour",
+            "medium", "low",
+            "Phase-2 check: exit math rounds up (ceil division / "
+            "mulDivUp) on the amount paid out; repeated small "
+            "exits can extract more than the position is worth "
+            "(rounding-direction class). Vaults must round "
+            "against the user on both entry and exit.",
+            "// Round down on withdraw/redeem, up on "
+            "deposit/mint (ERC4626 convention)."))
+    if re.search(r"get_virtual_price|getVirtualPrice", body_all) \
+            and (is_deposit or is_exit or re.search(
+                r"price|value|worth", f.name, re.I)):
+        issues.append((
+            "deep-virtual-price-valuation",
+            f"Deep audit: {f.name}() values assets via Curve "
+            "get_virtual_price",
+            "high", "medium",
+            "Phase-2 check: virtual price is manipulable within "
+            "a transaction (pool imbalance / read-only "
+            "reentrancy during remove_liquidity), so using it to "
+            "price deposits/withdrawals lets an attacker mint or "
+            "redeem at a forced rate (Yearn yDAI class).",
+            "// Use a manipulation-resistant oracle (TWAP / "
+            "Chainlink) and guard read-only reentrancy."))
+    if re.match(r"_?transfer", f.name) and re.search(
+            r"_burn\s*\(", body_all) and re.search(
+            r"pair|pool|sync\s*\(", body_all):
+        issues.append((
+            "deep-burn-on-transfer-sync",
+            f"Deep audit: {f.name}() burns on transfer toward the "
+            "pair/pool",
+            "medium", "medium",
+            "Phase-2 check: transfers burn tokens while the pair "
+            "reserves still count them; a sync()/skim() after the "
+            "burn reprices the pool in the attacker's favour "
+            "(FPC burn-sync exploit class).",
+            "// Do not burn on pair transfers; if deflationary, "
+            "exclude the pair and document reserve effects."))
+
+    # ---- permit token not confirmed (Anyswap class): caller picks
+    # the token, router trusts its permit() success, then pulls.
+    if re.search(r"\.\s*permit\s*\(", body_all) and re.search(
+            r"[Tt]ransferFrom\s*\(", body_all):
+        for m in re.finditer(
+                r"(?:[A-Za-z_]\w*\s*\(\s*)?([A-Za-z_]\w*)"
+                r"(?:\s*\))?\s*\.\s*permit\s*\(",
+                body_all):
+            tok = m.group(1)
+            if tok in derived and tok not in c.state_vars:
+                confirmed = bool(re.search(
+                    r"\b" + re.escape(tok) +
+                    r"\s*==\s*[A-Za-z_]\w*|[A-Za-z_]\w*\s*==\s*" +
+                    re.escape(tok) + r"\b|allowed\w*\s*\[\s*" +
+                    re.escape(tok) + r"\s*\]", body_all))
+                if not confirmed:
+                    issues.append((
+                        "deep-permit-token-not-confirmed",
+                        f"Deep audit: {f.name}() trusts permit() on "
+                        f"caller-chosen token '{tok}'",
+                        "critical", "medium",
+                        "Phase-2 check: the token address is a "
+                        "parameter and its permit() success is "
+                        "trusted before transferFrom, without "
+                        "confirming it is the expected token — a "
+                        "fake token whose permit always succeeds "
+                        "lets the caller pull the real asset "
+                        "(Anyswap permit exploit class).",
+                        "require(token == expectedToken, \"token\");\n"
+                        "// verify permit on the real token contract "
+                        "only."))
+                break
+
+    # ---- signature domain gap: hash built in-function with no
+    # chainId / verifyingContract / domain separator binding.
+    if sig_checked and re.search(r"keccak256\s*\(", body_all) \
+            and moves_value and not re.search(
+                r"DOMAIN_SEPARATOR|domainSeparator|chainid|chainId|"
+                r"address\s*\(\s*this\s*\)|_hashTypedDataV4|"
+                r"EIP712", body_all):
+        issues.append((
+            "deep-signature-no-domain",
+            f"Deep audit: {f.name}() signed hash binds no domain "
+            "(chainId / verifying contract)",
+            "medium", "low",
+            "Phase-2 check: the recovered signature's hash is "
+            "built without an EIP-712 domain separator, chainId, "
+            "or this contract's address, so a signature is "
+            "replayable across chains and sibling deployments.",
+            "bytes32 digest = _hashTypedDataV4(keccak256(abi.encode"
+            "(TYPEHASH, ...)));  // EIP-712 domain binds chainId + "
+            "verifyingContract"))
+    return issues
+
+
 def _signature_issues(c, f, body_all):
     """[(id, title, severity, why, fix)] for signature binding gaps:
     nonce read but never consumed, amount not in the signed hash,
@@ -2022,9 +2393,10 @@ def _signature_issues(c, f, body_all):
                            if "deadline" in p.lower()
                            or "expiry" in p.lower()]
         enforced = any(re.search(
-            r"block\.timestamp\s*(<=|<|>|>=)\s*" + re.escape(d) +
-            r"\b|\b" + re.escape(d) +
-            r"\s*(>=|>|<=|<)\s*block\.timestamp", body_all)
+            r"(?:block\.timestamp|now)\s*(<=|<|>|>=)\s*" +
+            re.escape(d) + r"\b|\b" + re.escape(d) +
+            r"\s*(>=|>|<=|<)\s*(?:block\.timestamp|now)\b|"
+            r"\b" + re.escape(d) + r"\s*==\s*0\s*\|\|", body_all)
             for d in deadline_params)
         if not enforced:
             issues.append((
@@ -2248,7 +2620,7 @@ def _deep_audit_impl(src):
                 f.line, f.end_line)
 
     for c, f in pairs:
-        if not f.public or c.kind == "interface" or f.view:
+        if not f.public or c.kind == "interface":
             continue
         if id(f) in bypass_replace or not _sensitive_action(c, f):
             continue
@@ -2395,7 +2767,8 @@ def _deep_audit_impl(src):
         is_mint = (bool(re.match(r"mint", f.name)) and _mint_effect) \
             or "_mint(" in body_all
         is_burn = (bool(re.match(r"burn", f.name)) and bool(re.search(
-            r"_burn\s*\(|totalSupply\s*-=", body_all))) \
+            r"_burn\s*\(|totalSupply\s*-=|"
+            r"totalSupply\s*=\s*sub\s*\(", body_all))) \
             or "_burn(" in body_all
         is_withdraw = bool(re.match(
             r"withdraw|sweep|rescue|recover|drain|claimFees", f.name))
@@ -2696,6 +3069,10 @@ def _deep_audit_impl(src):
                 c, f, body_all):
             add((_sid, c.name, f.name), _sid, _title, _sev, "high",
                 ev, _why, _fix, f.line, f.end_line)
+        for _sid, _title, _sev, _conf, _why, _fix in _phase2_issues(
+                c, f, body_all):
+            add((_sid, c.name, f.name), _sid, _title, _sev, _conf,
+                ev, _why, _fix, f.line, f.end_line)
         if re.search(r"ecrecover\s*\(|ECDSA\.recover|tryRecover",
                      f.body):
             if not re.search(r"nonce|deadline|DOMAIN|domainSeparator|"
@@ -2964,9 +3341,9 @@ def _deep_audit_impl(src):
             r"(?:address\s+)?(\w+)\s*=\s*(?:ecrecover|ECDSA\.recover|"
             r"tryRecover)\s*\(", body_all) if (
             "ecrecover" in body_all or "recover" in body_all) else None
-        if rec or ("ecrecover" in body_all
+        if not f.view and (rec or ("ecrecover" in body_all
                    and re.search(r"ecrecover\s*\(|ECDSA\.recover",
-                                 body_all)):
+                                 body_all))):
             var = rec.group(1) if rec else None
             bound = False
             if var:
@@ -2985,9 +3362,16 @@ def _deep_audit_impl(src):
                     + v + r"\s*\)\s*(?:\{\s*)?(?:revert|throw)",
                     body_all))
             else:
+                # Inline recovery compared either direction:
+                # ecrecover(...) == holder AND holder == ecrecover(...)
+                # (the DAI permit shape; phase-2 precision fix — the
+                # reversed form was a critical FP on DAI).
                 bound = bool(re.search(
-                    r"(?:ecrecover|ECDSA\.recover)\s*\([^;]*\)\s*==\s*"
-                    r"(?!address\s*\(\s*0)\w+", body_all))
+                    r"(?:ecrecover|ECDSA\.recover|tryRecover)\s*"
+                    r"\([^;]*\)\s*==\s*(?!address\s*\(\s*0)\w+|"
+                    r"\b(?!address\s*\(\s*0)[A-Za-z_]\w*\s*==\s*"
+                    r"(?:ecrecover|ECDSA\.recover|tryRecover)\s*\(",
+                    body_all))
             if not bound:
                 add(("bypass-sig", c.name, f.name),
                     "deep-signature-signer-bypass",
@@ -3015,7 +3399,7 @@ def _deep_audit_impl(src):
             spent = bool(re.search(
                 r"_spendAllowance|super\.transferFrom|"
                 r"allowances?\s*\[[^\]]+\]\s*\[[^\]]+\]\s*"
-                r"(-=|=[^;]*-\s*" + re.escape(amt) + r"\b)|"
+                r"(-=|=\s*sub\s*\(|=[^;]*-\s*" + re.escape(amt) + r"\b)|"
                 r"_decreaseAllowance", body_all))
             correct_key = bool(re.search(
                 r"allowances?\s*\[\s*" + re.escape(frm) +

@@ -149,15 +149,22 @@ def score(findings, cockroach=None):
     # Cockroach verdict factor scales each matched finding (see
     # COCKROACH_FACTOR); grade caps in summarize still apply on top.
     by_key, by_id, unmatched = _cockroach_verdicts(cockroach)
-    seen, penalty = {}, 0.0
+    seen, penalty, low_penalty = {}, 0.0, 0.0
     for f in findings:
         n = seen.get(f["id"], 0)
         seen[f["id"]] = n + 1
         verdict = by_key.get((f["id"], f.get("line"))) or by_id.get(f["id"])
-        penalty += (SEV_WEIGHT.get(f["severity"], 0)
-                    * CONF_FACTOR.get(f.get("confidence"), 0.75)
-                    * (1.0 if n == 0 else 0.34)
-                    * COCKROACH_FACTOR.get(verdict, 1.0))
+        p = (SEV_WEIGHT.get(f["severity"], 0)
+             * CONF_FACTOR.get(f.get("confidence"), 0.75)
+             * (1.0 if n == 0 else 0.34)
+             * COCKROACH_FACTOR.get(verdict, 1.0))
+        if f["severity"] == "low":
+            low_penalty += p
+        else:
+            penalty += p
+    # Hygiene lows (pragma/visibility/zero-check class) cannot bury
+    # a contract by accumulation: aggregate cap (phase-2 precision).
+    penalty += min(low_penalty, 10.0)
     penalty += min(COCKROACH_UNMATCHED_CONFIRMED_CAP,
                    unmatched * COCKROACH_UNMATCHED_CONFIRMED_PENALTY)
     return max(0, round(100 - penalty))
@@ -216,7 +223,17 @@ def summarize(kind, findings, meta=None):
     if len(findings) > MAX_FINDINGS:
         meta["findings_total"] = len(findings)
         meta["findings_truncated"] = True
-    shown = findings[:MAX_FINDINGS]
+    # Display dedupe: exact duplicates (same id + title) arise when
+    # verified source concatenates base + implementation copies;
+    # score/counts above still use every finding.
+    _seen, _deduped = set(), []
+    for _f in findings:
+        _k = (_f["id"], _f["title"])
+        if _k in _seen:
+            continue
+        _seen.add(_k)
+        _deduped.append(_f)
+    shown = _deduped[:MAX_FINDINGS]
     if len(findings) > MAX_FINDINGS:
         # Partial/unscored markers must survive truncation: they are
         # why the grade is capped, even under thousands of repeats.
@@ -738,8 +755,13 @@ def scan_solidity(src):
                              "pragma solidity 0.8.24;  // exact version, no ^"))
         m = re.search(r"0\.(\d+)\.(\d+)", pv)
         if m and int(m.group(1)) < 8:
+            # Phase-2 calibration (holdout controls): pre-0.8 alone
+            # is age, not exploitability — WETH/LINK scored D on
+            # this high. SafeMath present -> low; otherwise medium.
+            # Real overflow paths still fire their own findings.
+            _old_sev = "low" if re.search(r"SafeMath", src) else "medium"
             f.append(finding("old-solidity", "Pre-0.8 Solidity: no built-in overflow checks",
-                             "high", "high", pragma.group(0),
+                             _old_sev, "high", pragma.group(0),
                              "Before 0.8.0 arithmetic wraps silently; overflow/underflow bugs are classic.",
                              "// Upgrade to >=0.8.0, or use OpenZeppelin SafeMath everywhere:\n"
                              "using SafeMath for uint256;\nbalance = balance.add(amount);"))
@@ -1254,12 +1276,12 @@ def scan_solidity(src):
                    and "constructor" not in ln and not ln.rstrip().endswith(";")]
     for i, ln in missing_vis[:3]:
         f.append(finding("missing-visibility", "Misalignment: function without explicit visibility",
-                         "low", "medium", ln,
+                         "info", "medium", ln,
                          "Implicit visibility hides the intended interface (defaults differ by version).",
                          "// State visibility explicitly: external / public / internal / private.", i))
     if re.search(r"\bvar\s+\w+\s*=", src):
         for i, ln in find_lines(src, r"\bvar\s+\w+\s*="):
-            f.append(finding("deprecated-var", "Deprecated 'var' keyword", "low", "high", ln,
+            f.append(finding("deprecated-var", "Deprecated 'var' keyword", "info", "high", ln,
                              "'var' infers surprising types and was removed in modern Solidity.",
                              "// Declare the explicit type, e.g. uint256 x = ...;", i))
             break
@@ -1270,7 +1292,9 @@ def scan_solidity(src):
     # --- ecrecover without zero-address / malleability handling
     for i, ln in find_lines(src, r"ecrecover\s*\("):
         window = "\n".join(_lines[max(0, i - 2):i + 4])
-        if not re.search(r"address\(0\)|ECDSA\.recover|tryRecover", window):
+        if not re.search(r"address\(0\)|ECDSA\.recover|tryRecover|"
+                         r"\w+\s*==\s*ecrecover\s*\(|"
+                         r"ecrecover\s*\([^)]*\)\s*==\s*\w+", window):
             f.append(finding("ecrecover-unchecked",
                              "ecrecover result not checked against address(0)",
                              "high", "medium", ln,
@@ -1651,6 +1675,9 @@ def scan_solidity(src):
         "deep-signature-signer-bypass": {"ecrecover-unchecked"},
         "deep-oracle-fallback-bypass": {"spot-price-oracle",
                                         "chainlink-staleness"},
+        "deep-arbitrary-call": {"arbitrary-call"},
+        "deep-admin-function-unguarded": {"unguarded-setter"},
+        "deep-config-setter-unguarded": {"unguarded-setter"},
     }
     # Structural proof beats regex suspicion: if deep audit proved a
     # function guarded / nonReentrant, drop regex findings inside it
