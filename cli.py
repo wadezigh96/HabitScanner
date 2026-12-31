@@ -30,6 +30,7 @@ import app
 import poc_generator
 import cockroach_fork
 import cockroach_solana
+import quantum_solana
 
 ADDRESS_KINDS = {
     "evm": "EVM contract address (use --chain)",
@@ -236,6 +237,79 @@ def _cmd_cockroach_solana(args):
     return 0 if out.get("tier") == "L3" else 3
 
 
+def _cmd_quantum(args):
+    try:
+        source = _read_source(args.source)
+    except OSError as exc:
+        print(f"error: cannot read {args.source}: "
+              f"{exc.strerror or exc}", file=sys.stderr)
+        return 2
+    if not source.strip():
+        print("error: source is empty — nothing to scan.",
+              file=sys.stderr)
+        return 2
+    try:
+        result = quantum_solana.scan_quantum(source)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+        return 0
+    color = _use_color(args.no_color, sys.stdout)
+    lines = [_paint(
+        f"HabitScanner {app.VERSION} — quantum-solana "
+        f"(Quantum Exposure Graph)", _BOLD, color),
+        _paint(f"Q-Score: {result['q_score']}/100  "
+               f"Grade: {result['grade']} "
+               f"({result['grade_label']})", _BOLD, color),
+        _wrap(f"Status: {result['status_line']}", 88, indent=""),
+        "Q-Score is separate from the security score and never "
+        "merged into it."]
+    for d in result["deductions"]:
+        note = f" ({d['note']})" if d.get("note") else ""
+        lines.append(f"  -{d['applied']}  {d['label']}{note}")
+    for c in result["credits"]:
+        lines.append(f"  +{c['points']}  {c['label']} — {c['why']}")
+    if result["active_high_cap_applied"]:
+        lines.append("  Q-Score capped at 49: active present-day "
+                     "high (WOTS reuse / truncation <128-bit); "
+                     "credits never mask it.")
+    graph = result["exposure_graph"]
+    if graph["edges"]:
+        lines.append("")
+        lines.append("Exposure graph:")
+        for e in graph["edges"]:
+            lines.append(f"  {e['from']} -[{e['relation']}]-> "
+                         f"{e['to']}")
+    for i, f in enumerate(result["findings"], 1):
+        lines.append("")
+        head = (f"[{i}] {f['severity'].upper()} "
+                f"({f['quantum_severity']}, {f['evidence_tier']})")
+        if f.get("line"):
+            head += f" line {f['line']}"
+        head += f" — {f['title']}"
+        lines.append(_paint(head, _SEV_COLOR.get(f["severity"], ""),
+                            color))
+        if f.get("evidence"):
+            lines.append(_wrap(f"Evidence: {f['evidence']}", 88))
+        lines.append(_wrap(f"Exposure: {f['exposure_path']}", 88))
+        lines.append(_wrap(f"Why: {f['why']}", 88))
+        lines.append(_wrap(f"Migration fix: {f['fix']}", 88))
+    if not result["findings"]:
+        lines.append("")
+        lines.append("No quantum-exposure findings in source "
+                     "(deployed authority metadata not checked).")
+    lines.append("")
+    lines.append(_wrap(result["disclaimer"], 88, indent=""))
+    out = "\n".join(lines)
+    out = re.sub(r"\x1b(?!\[[0-9;]*m)", "", out) if color else \
+        out.replace("\x1b", "")
+    print(re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1a\x1c-\x1f\x7f]",
+                 "", out))
+    return 0
+
+
 def _cmd_kinds(_args):
     print("Address kinds (scan --kind KIND --address ADDR):")
     for kind, desc in ADDRESS_KINDS.items():
@@ -396,6 +470,18 @@ def build_parser():
     cs.add_argument("--guarded-so", default=None,
                     help="built guarded program .so (negative control)")
     cs.set_defaults(func=_cmd_cockroach_solana)
+
+    qs = sub.add_parser("quantum", help="Quantum Exposure Graph + "
+                        "Q-Score for Solana Rust/Anchor source "
+                        "(readiness only, separate from the "
+                        "security score)")
+    qs.add_argument("--source", required=True,
+                    help="Rust source file ('-' = stdin)")
+    qs.add_argument("--json", action="store_true",
+                    help="machine-readable JSON output")
+    qs.add_argument("--no-color", action="store_true",
+                    help="disable ANSI colors (also: NO_COLOR env)")
+    qs.set_defaults(func=_cmd_quantum)
 
     kinds = sub.add_parser("kinds", help="list scan kinds and EVM chains")
     kinds.set_defaults(func=_cmd_kinds)

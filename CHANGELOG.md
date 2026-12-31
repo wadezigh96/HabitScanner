@@ -1,6 +1,27 @@
 # Changelog
 
 ## Unreleased
+- Phase-9 Quantum Exposure Graph + Q-Score for Solana source
+  (662 tests): `quantum_solana.py` with 12 detectors
+  (keypair upgrade/mint/freeze + Token-2022 authorities,
+  single-key vault drain, relayed Ed25519/secp256k1/BLS +
+  alt_bn128 value gates with dataflow-to-value requirement,
+  WOTS reuse and PQ hash truncation <128-bit as present-day
+  highs, HNDL ciphertext, no-migration marker, PDA-safe and
+  PQ-registry credits). Transitive exposure (PDA inherits
+  upgrade/multisig-signer exposure), same key deducted once at
+  max, Q-Score 0-100 separate from the security score, capped
+  at 49 on a present-day high, credits cannot lift a live
+  >=25-point exposure into grade A. Always: quantum-readiness
+  only, no CRQC today, not an active vulnerability except
+  WOTS-reuse/truncation; never claims safety against a CRQC.
+  CLI `habitscanner quantum --source file.rs [--json]`, MCP
+  tool `quantum_scan` (15 tools). Seeded pairs
+  `benchmark/quantum_benchmark.py`: TP12/FN0/FP0/TN12
+  (regression seed, not holdout). Bench kill-test (Hermes on
+  Simular Box + DeepSeek direct) fixed helper/sysvar relayed
+  verify, uncalled PQ-verify stub credit, renamed drain fn,
+  and credit-erasure to grade A before push.
 - Phase-8b LiteSVM demo executed for real (628 tests): shipped
   `examples/solana-vault-demo/` — native vault program built
   vulnerable + guarded (`--features guarded` = is_signer check)

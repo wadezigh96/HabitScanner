@@ -16,6 +16,7 @@ import json
 import sys
 
 import app as scanner
+import quantum_solana
 
 SERVER_INFO = {"name": "habitscanner", "version": scanner.VERSION}
 # Protocol versions this server speaks; echo the client's when supported.
@@ -495,6 +496,47 @@ TOOLS = [
         "annotations": {"readOnlyHint": True, "destructiveHint": False,
                         "idempotentHint": True, "openWorldHint": True},
     },
+    {
+        "name": "quantum_scan",
+        "title": "Quantum Exposure Graph + Q-Score (Solana source)",
+        "description": (
+            "Score quantum exposure of Solana Rust/Anchor source: "
+            "authority topology (upgrade/mint/freeze/single-key "
+            "vault, relayed Ed25519/secp256k1/BLS value gates, "
+            "WOTS reuse, PQ hash truncation, HNDL ciphertext) as "
+            "an exposure graph with a 0-100 Q-Score separate from "
+            "the security score. Readiness only: no CRQC exists "
+            "today and this is not an active vulnerability, "
+            "except WOTS-reuse / truncation <128-bit. Never "
+            "claims safety against a future CRQC. Source only; "
+            "deployed authority metadata is not checked."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "source": {"type": "string",
+                           "description": "Solana Rust/Anchor source code."},
+            },
+            "required": ["source"],
+            "additionalProperties": False,
+        },
+        "outputSchema": {"type": "object", "properties": {
+            "kind": {"type": "string"},
+            "q_score": {"type": "integer"},
+            "grade": {"type": "string"},
+            "status_line": {"type": "string"},
+            "counts": {"type": "object"},
+            "findings": {"type": "array",
+                         "items": {"type": "object"}},
+            "exposure_graph": {"type": "object"},
+            "disclaimer": {"type": "string"}},
+            "required": ["kind", "q_score", "grade", "status_line",
+                         "counts", "findings", "exposure_graph"]},
+        "annotations": {"readOnlyHint": True,
+                        "destructiveHint": False,
+                        "idempotentHint": True,
+                        "openWorldHint": False},
+    },
 ]
 
 
@@ -520,6 +562,7 @@ _TOOL_ARGS = {
     "scan_ton_source": {"source"},
     "scan_solidity_source": {"source"}, "scan_rust_source": {"source"},
     "scan_move_source": {"source"},
+    "quantum_scan": {"source"},
 }
 
 
@@ -563,6 +606,8 @@ def call_tool(name, args):
     if name in _src_tools:
         return scanner.handle_scan(
             {"kind": _src_tools[name], "source": _require_str(args, "source")})
+    if name == "quantum_scan":
+        return quantum_solana.scan_quantum(_require_str(args, "source"))
     raise KeyError(name)
 
 

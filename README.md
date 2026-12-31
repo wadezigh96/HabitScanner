@@ -117,7 +117,7 @@ third-party contract, or when reviewing code you inherited.
   source kinds (Solidity, Rust, NEAR Rust, Zcash Rust, Move, TON):
   16 scan kinds in total.
 - **Free, no sign-up, no API key.** Use the website, the CLI in
-  your terminal or CI, or the MCP server (14 tools) from your AI
+  your terminal or CI, or the MCP server (15 tools) from your AI
   agent.
 
 HabitScanner is still in its early stage. It is a scanner, **not an
@@ -141,7 +141,7 @@ is built the other way around:
   explorers; no account, no API key, no wallet connection.
 - **Fixes, not just flags.** Each finding explains the risk and shows
   a remediation snippet, so a developer can act on it directly.
-- **Agent-ready.** The same scanner is an MCP server (14 tools) for
+- **Agent-ready.** The same scanner is an MCP server (15 tools) for
   Claude, Codex, Grok, and other MCP clients — locally over stdio or
   remotely over HTTP.
 - **Zero dependencies.** Python standard library only. Clone, run,
@@ -240,7 +240,22 @@ python3 cli.py scan --kind evm --chain base --address 0x... --json
 python3 cli.py scan --kind solidity --file Token.sol
 python3 cli.py scan --kind rust --file lib.rs --no-color
 cat Token.sol | python3 cli.py scan --kind solidity --file -
+python3 cli.py quantum --source lib.rs        # Quantum Exposure Graph + Q-Score
+python3 cli.py quantum --source lib.rs --json
 ```
+
+`quantum` scores Solana Rust/Anchor source for quantum exposure:
+an authority-topology exposure graph (keypair upgrade/mint/freeze/
+Token-2022 authorities, single-key vault drain, relayed
+Ed25519/secp256k1/BLS value gates, WOTS reuse, PQ hash truncation,
+harvest-now-decrypt-later ciphertext; PDA-safe and PQ-registry
+credits) with a 0-100 Q-Score **separate from the security score**.
+Readiness only — no CRQC exists today and it is not an active
+vulnerability, except WOTS-reuse / truncation <128-bit, which are
+present-day flaws (Q-Score capped at 49). It never claims safety
+against a future CRQC, and source cannot show the deployed
+authority metadata. Same scan via MCP tool `quantum_scan`;
+seeded pairs in `benchmark/quantum_benchmark.py` (not holdout).
 
 Human output shows score/grade, coverage, findings by severity with a
 fix for each, and the not-an-audit disclaimer; `--json` prints the
@@ -282,12 +297,12 @@ Soroban / CosmWasm / Zcash flavors).
 ## Use it from your AI agent (MCP)
 
 `mcp_server.py` is an MCP server (stdlib only, JSON-RPC 2.0) with
-**14 tools**: `scan_evm_contract`, `scan_solana_program`,
+**15 tools**: `scan_evm_contract`, `scan_solana_program`,
 `scan_near_contract`, `scan_sui_package`, `scan_zcash_address`,
 `scan_stellar_contract`, `scan_injective_contract`,
 `scan_ton_contract`, `scan_aptos_contract`, `scan_tron_contract`,
 `scan_solidity_source`, `scan_rust_source`, `scan_move_source`,
-`scan_ton_source`. It runs over stdio locally, and remotely over
+`scan_ton_source`, `quantum_scan`. It runs over stdio locally, and remotely over
 Streamable HTTP at `POST /mcp` on the web app.
 
 **Claude Code** (local stdio, or remote with no clone):
