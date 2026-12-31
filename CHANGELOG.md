@@ -1,6 +1,21 @@
 # Changelog
 
 ## Unreleased
+- Phase-5 optional solc AST + taint (597 tests): `solc_ast.py`
+  compiles source via solc/solar `--standard-json` when a compiler
+  binary exists (env `HABITSCANNER_SOLC`, PATH, `~/.svm`,
+  `~/.foundry/bin/solar`) and analyses resolved identifiers —
+  state variables tracked by declaration id, so renaming `owner`
+  to `x1` no longer evades guard analysis. Detectors:
+  `ast-fake-guard` (sender comparison computed, never enforced),
+  `ast-taint-config-write`, `ast-taint-arbitrary-call`,
+  `ast-taint-transferfrom`, `ast-taint-selfdestruct`; taint from
+  parameters through assignments to sinks; param-comparison,
+  role-mapping, revert-style, bool-enforced and once-flag
+  initializer guards recognised. Evidence tier L1. No compiler /
+  compile error / `HABITSCANNER_NO_SOLC=1` -> zero AST findings,
+  status in `meta.solc_ast`, regex+structural layers unchanged
+  (hosted demo safe). Benchmark seed unchanged TP17/FN0/FP0/TN13.
 - Phase-4 fork PoC generator + evidence tiers + status beside score
   (574 tests): `poc_generator.py` emits Foundry fork-test scaffolds
   per finding class (unguarded mint/withdraw/admin, arbitrary-call,

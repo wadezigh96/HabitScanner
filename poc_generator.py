@@ -86,7 +86,7 @@ def evidence_tier(finding):
     """Tier a finding has earned so far. Never L3 from scanning."""
     if finding.get("cockroach_verdict") == "confirmed":
         return "L2"
-    if str(finding.get("id", "")).startswith("deep-"):
+    if str(finding.get("id", "")).startswith(("deep-", "ast-")):
         return "L1"
     return "L0"
 

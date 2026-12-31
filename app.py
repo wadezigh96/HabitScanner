@@ -34,6 +34,7 @@ if ROOT not in sys.path:
 import cockroach_agent as _cockroach
 import deep_audit as _deep_audit
 import poc_generator as _poc
+import solc_ast as _solc_ast
 DISCLAIMER = ("Pattern + structural scanner only — not an audit. It flags "
               "known risky patterns; "
               "a clean result does NOT guarantee the contract is safe. "
@@ -1747,10 +1748,51 @@ def scan_solidity(src):
     f = _dedupe_deep(f, deep_findings, _DEEP_DEDUPE, set(), [])
     if _budget.truncated:
         f.append(_budget.finding())
-    all_findings = f + deep_findings
+    # Phase 5: optional compiler AST + taint layer. Absent compiler
+    # (hosted demo) -> no findings, status in meta, layers unchanged.
+    # AST findings dedupe against same-class deep/regex findings on
+    # nearby lines; the AST one wins (resolved identifiers, L1).
+    try:
+        ast_findings, ast_meta = _solc_ast.analyze(src)
+    except Exception:
+        ast_findings, ast_meta = [], {"status": "failed (adapter error)"}
+    _AST_DEDUPE = {
+        "ast-fake-guard": {"deep-auth-bypass-weak-guard",
+                           "deep-config-setter-unguarded",
+                           "deep-unguarded-sensitive-write",
+                           "unguarded-setter"},
+        "ast-taint-config-write": {"deep-config-setter-unguarded",
+                                   "deep-unguarded-sensitive-write",
+                                   "unguarded-setter"},
+        "ast-taint-arbitrary-call": {"deep-arbitrary-call",
+                                     "arbitrary-call"},
+        "ast-taint-transferfrom": {"deep-allowance-spend-third-party"},
+        "ast-taint-selfdestruct": {"deep-asm-selfdestruct",
+                                   "selfdestruct"},
+    }
+    _existing = f + deep_findings
+    _kept_ast = []
+    for af in ast_findings:
+        # Same bug already named by deep/regex layer nearby: keep the
+        # existing finding (stable ids), AST adds only what the
+        # name-based layers missed (e.g. renamed owner).
+        _dup = [x for x in _existing
+                if x["id"] in _AST_DEDUPE.get(af["id"], set())
+                and x.get("line") and af.get("line")
+                and abs(x["line"] - af["line"]) <= 15]
+        if af["id"] == "ast-fake-guard" and _dup:
+            # Fake-guard is the sharper diagnosis; it replaces the
+            # generic unguarded-setter naming of the same write.
+            for x in _dup:
+                _existing.remove(x)
+            _kept_ast.append(af)
+        elif not _dup:
+            _kept_ast.append(af)
+    all_findings = _existing + _kept_ast
     return summarize("solidity", all_findings,
                      _with_cockroach(
-                         {"lines": len(_lines), "deep_audit": deep_meta},
+                         {"lines": len(_lines), "deep_audit": deep_meta,
+                          "solc_ast": ast_meta},
                          src, all_findings, "solidity"))
 
 
