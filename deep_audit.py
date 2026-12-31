@@ -2767,8 +2767,12 @@ def _phase6_issues(c, f, body_all):
         r"(?!address\s*\(\s*this\s*\))|"
         r"\.\s*safeMint\s*\(|"
         r"\bflashLoan\w*\s*\(|"
+        r"\.\s*transferFrom\s*\(\s*address\s*\(\s*this\s*\)\s*,|"
+        r"\bsendValue\s*\(|"
         r"\.\s*(?:withdraw|redeem|claim|swap|exchange|borrow|"
-        r"liquidate|take|fill)\s*\(")
+        r"liquidate|take|fill|deposit|mint|burn|stake|unstake|"
+        r"repay|harvest|collect|settle|execute|supply|"
+        r"removeLiquidity|exit)\s*\(")
     _locals = set(params) | set(re.findall(
         r"\b(?:address|uint\d*|int\d*|bool|bytes32|string|var|"
         r"[A-Z]\w*)\s+(?:payable\s+)?(?:memory\s+|calldata\s+|"
@@ -2781,6 +2785,13 @@ def _phase6_issues(c, f, body_all):
         out = []
         for wm in _write_rx.finditer(text):
             var = wm.group(1)
+            # storage-alias field write (Account storage a = ...;
+            # a.debt -= x) is an accounting write even though the
+            # base name is a local.
+            _field = (wm.group(3) or "").strip(" .")
+            if _field and _ACCT_VAR.search(_field):
+                out.append((_field, wm.start()))
+                continue
             if var in _locals and var not in c.state_vars:
                 continue
             if re.search(r"^(?:_status|_locked|locked|entered|"
@@ -3162,6 +3173,375 @@ def _phase6_issues(c, f, body_all):
             "enforce a mint/redeem cooldown + max price-deviation "
             "bound so position changes cannot move the entry/"
             "exit price atomically."))
+    return issues
+
+
+def _phase7_issues(c, f, body_all):
+    """Phase-7 detectors (accounting/reentrancy recall, general
+    shapes only): refund paid before debt/total accounting settles,
+    duplicate registry entry without an existence check, settlement
+    netted off the raw contract balance instead of a per-account
+    ledger, reward-per-share claims with no entry checkpoint,
+    permissionless harvest repricing shares off the live balance,
+    value-moving callbacks with no caller authentication, and
+    read-only-reentrancy price views. Returns
+    [(id,title,sev,conf,why,fix)]."""
+    issues = []
+    body = f.body or ""
+    _mod_guarded = any(_GUARD_MOD.search(m) for m in f.modifiers)
+
+    # ---- read-only reentrancy: price view over live balance while
+    # a sibling hands control out before its accounting settles.
+    if f.view and f.public and re.match(
+            r"getPrice|price|virtualPrice|exchangeRate|sharePrice|"
+            r"pricePerShare|getVirtualPrice|convertToAssets|"
+            r"totalAssets|getRate|rate", f.name) and re.search(
+            r"balanceOf\s*\(\s*address\s*\(\s*this\s*\)\s*\)|"
+            r"address\s*\(\s*this\s*\)\s*\.\s*balance|"
+            r"getReserves\s*\(|reserve[01]\b", body_all) and \
+            not re.search(r"locked|_status|entered|nonReentrant",
+                          body_all):
+        for g in c.functions:
+            if g is f or g.view or not g.public:
+                continue
+            gb = g.body or ""
+            call_m = re.search(
+                r"\.\s*(?:call|safeTransfer|transfer|withdraw|"
+                r"redeem|swap|claim)\s*(?:\{[^}]*\})?\s*\(", gb)
+            if not call_m:
+                continue
+            later_write = any(
+                _ACCT_VAR.search(wm.group(1)) and
+                wm.start() > call_m.start()
+                for wm in re.finditer(
+                    r"(?<![\w.])([A-Za-z_]\w*)\s*"
+                    r"(?:\[[^\]]*\]\s*)?(?:\.\s*[A-Za-z_]\w+\s*)?"
+                    r"(?:\+\+|--|\+=|-=|\*=|/=|=(?![=>]))", gb))
+            if later_write and not g.non_reentrant:
+                issues.append((
+                    "deep-readonly-reentrancy-price",
+                    f"Deep audit: {f.name}() prices off the live "
+                    f"balance while {g.name}() calls out before "
+                    "its accounting settles — read-only "
+                    "reentrancy price",
+                    "medium", "medium",
+                    "Phase-7 check: this price/share view reads "
+                    "the live token/ETH balance or reserves, and "
+                    f"sibling {g.name}() makes an external call "
+                    "before writing its accounting state with no "
+                    "nonReentrant lock. During that callback the "
+                    "view returns a stale/manipulated price that "
+                    "integrators (lending, vaults) consume as "
+                    "truth (read-only reentrancy class).",
+                    "// Guard the view with the same lock: "
+                    "require(!locked) / _reentrancyGuardEntered() "
+                    "check in the price view, and finish all "
+                    "accounting writes before external calls in "
+                    "siblings."))
+                break
+        return issues
+    if f.view or not f.public:
+        return issues
+
+    _out_m = re.search(
+        r"\.\s*(?:safeTransfer|transfer)\s*\(\s*"
+        r"(?!address\s*\(\s*this\s*\))|"
+        r"safeTransfer\w*\s*\(|"
+        r"\.\s*call\s*(?:\{[^}]*\})?\s*\(|"
+        r"payable\s*\([^)]*\)\s*\.\s*(?:call|transfer|send)\b",
+        body)
+    _acct_write_rx = re.compile(
+        r"(?<![\w.])([A-Za-z_]\w*)\s*(?:\[[^\]]*\]\s*)?"
+        r"(?:\.\s*([A-Za-z_]\w+)\s*)?"
+        r"(\+\+|--|\+=|-=|\*=|/=|=(?![=>]))")
+
+    def _acct_writes(text):
+        out = []
+        for wm in _acct_write_rx.finditer(text):
+            names = wm.group(1) + " " + (wm.group(2) or "")
+            if _ACCT_VAR.search(names) and (
+                    wm.group(1) in c.state_vars or wm.group(2)
+                    or "[" in text[wm.start():wm.start() + 80]):
+                out.append((wm.group(2) or wm.group(1),
+                            wm.start()))
+        return out
+
+    # ---- refund/excess paid BEFORE debt/total accounting settles.
+    # The receiver re-enters a sibling (redeem/withdraw/borrow)
+    # priced off the not-yet-updated debt/total. Fires even when
+    # this function is nonReentrant if a sibling touching the same
+    # accounting is not (guard asymmetry is the exploit path).
+    if re.match(r"repay|refund|redeem|withdraw|liquidate|settle|"
+                r"close|exit", f.name) and _out_m:
+        _later = [w for w in _acct_writes(body)
+                  if w[1] > _out_m.start() and re.search(
+                      r"debt|borrow|total|reserve|supply|balance|"
+                      r"share|principal|owed", w[0], re.I)]
+        _refund_ctx = bool(re.search(
+            r"refund|excess|overpay|change|remainder|surplus",
+            body, re.I)) or bool(re.match(r"repay", f.name))
+        if _later and _refund_ctx:
+            _vars = sorted({w[0] for w in _later})
+            _sibling_open = any(
+                g is not f and g.public and not g.view
+                and not g.non_reentrant and any(
+                    re.search(r"\b" + re.escape(v) + r"\b",
+                              g.body_all or g.body or "")
+                    for v in _vars)
+                for g in c.functions)
+            if not f.non_reentrant or _sibling_open:
+                _stipend_only = not re.search(
+                    r"\.\s*call\s*\{|safeTransfer|"
+                    r"\.\s*transfer\s*\([^)]*,", body)
+                issues.append((
+                    "deep-refund-before-accounting",
+                    f"Deep audit: {f.name}() pays out "
+                    "(refund/excess) before updating "
+                    f"{', '.join(_vars[:3])} — re-entry prices "
+                    "off stale debt/total accounting",
+                    "medium" if _stipend_only else "high",
+                    "medium",
+                    "Phase-7 check: value leaves to the payer/"
+                    "receiver before the debt/total/reserve "
+                    "accounting above is written, and "
+                    + ("a sibling function touching the same "
+                       "accounting has no nonReentrant guard"
+                       if f.non_reentrant else
+                       "no nonReentrant guard covers the "
+                       "function")
+                    + ". The receiver can re-enter redeem/"
+                    "withdraw/borrow during the refund while "
+                    "the exchange rate still reflects the "
+                    "pre-repayment debt/total, extracting more "
+                    "than the repaid position is worth "
+                    "(refund-before-accounting reentrancy "
+                    "class).",
+                    "// Settle ALL accounting first, refund "
+                    "last, under one shared nonReentrant lock:\n"
+                    "totalBorrows -= repaid; debt[user] -= "
+                    "repaid;\nif (excess > 0) token.safeTransfer"
+                    "(payer, excess);"))
+
+    # ---- duplicate registration: registry push / mapping set with
+    # no existence check, unguarded. Re-registering the same
+    # pair/market/pool resets or double-counts its accounting.
+    if re.match(r"register|addPair|addMarket|addPool|listPair|"
+                r"listMarket|listToken|createPair|createMarket|"
+                r"createVault|addVault|addToken|registerPair|"
+                r"registerMarket|registerPool", f.name) \
+            and not f.guarded and not _mod_guarded:
+        _push = re.search(
+            r"([A-Za-z_]\w*)\s*\.\s*push\s*\(", body)
+        _map_set = re.search(
+            r"([A-Za-z_]\w*)\s*\[[^\]]+\]\s*"
+            r"(?:\.\s*[A-Za-z_]\w+\s*)?=(?![=>])", body)
+        _exists = bool(re.search(
+            r"require\s*\([^;]*(?:==\s*address\s*\(\s*0|"
+            r"!=\s*address\s*\(\s*0|!\s*\w*(?:exists|registered|"
+            r"isPair|isMarket|known)\w*\s*(?:\[|\())|"
+            r"if\s*\([^)]*(?:exists|registered|isPair|isMarket)"
+            r"[^)]*\)\s*(?:revert|return)|"
+            r"\.contains\s*\(|alreadyRegistered|alreadyExists",
+            body_all, re.I))
+        _idempotent_bool = bool(_map_set and not _push and
+                                re.search(
+            r"=\s*true\s*;", body))
+        _registry = not _idempotent_bool and ((_push and re.search(
+            r"pair|market|pool|token|regist|list|vault|asset",
+            _push.group(1), re.I)) or (_map_set and re.search(
+            r"pair|market|pool|token|regist|vault|asset|index|id",
+            _map_set.group(1), re.I)))
+        if _registry and not _exists:
+            _reg = (_push or _map_set).group(1)
+            issues.append((
+                "deep-duplicate-registration",
+                f"Deep audit: {f.name}() registers into "
+                f"'{_reg}' with no existence check — duplicate "
+                "registration",
+                "high", "medium",
+                "Phase-7 check: this permissionless "
+                "registration appends/overwrites a registry "
+                "entry keyed by caller-chosen pair/market/"
+                "token input without checking whether it is "
+                "already registered. Registering the same "
+                "entry twice (or again after activity) can "
+                "reset its accumulated accounting, double-"
+                "count it in iteration/settlement, or split "
+                "one position across duplicate records that "
+                "each claim against the same balance "
+                "(duplicate-registration accounting class).",
+                "require(pairIndex[pair] == 0 && "
+                "pairs[0] != pair, \"already registered\");\n"
+                "// or require(!registered[pair]); "
+                "registered[pair] = true; before pushing."))
+
+    # ---- settlement netted off raw contract balance, no ledger.
+    if re.match(r"settle|net|clear|closePosition|finalize|"
+                r"liquidate|take|fill", f.name) and not f.guarded \
+            and len(re.findall(
+                r"balanceOf\s*\(\s*address\s*\(\s*this",
+                body_all)) < 2 and not re.search(
+                r"\b(?:delta|received|amountIn|balBefore|"
+                r"balanceBefore)\b", body_all) and re.search(
+            r"balanceOf\s*\(\s*address\s*\(\s*this\s*\)\s*\)|"
+            r"address\s*\(\s*this\s*\)\s*\.\s*balance", body_all) \
+            and re.search(
+            r"\.\s*(?:safeTransfer|transfer)\s*\(|"
+            r"safeTransfer\w*\s*\(|\.\s*call\s*\{[^}]*value",
+            body_all) and not re.search(
+            r"[A-Za-z_]\w*\s*\[[^\]]+\]\s*(?:\.\s*\w+\s*)?-=",
+            body_all):
+        issues.append((
+            "deep-settle-raw-balance-netting",
+            f"Deep audit: {f.name}() settles/netts off the "
+            "raw contract balance instead of a per-account "
+            "ledger",
+            "high", "medium",
+            "Phase-7 check: the settlement amount is derived "
+            "from token.balanceOf(address(this)) / the raw "
+            "ETH balance and paid out, with no per-account/"
+            "per-pair ledger debit in the function. Anyone "
+            "can move the raw balance first (donation, "
+            "callback supply/take, another pair's funds "
+            "sharing the contract) and settlement then pays "
+            "against funds that were never this position's "
+            "(raw-balance netting accounting class).",
+            "// Settle from the recorded ledger only:\n"
+            "uint owed = ledger[pair][user]; "
+            "ledger[pair][user] = 0;\n"
+            "token.safeTransfer(user, owed);  // never "
+            "balanceOf(address(this))"))
+
+    # ---- reward-per-share claim, no entry checkpoint. Pending =
+    # accPerShare * currentBalance - rewardDebt[acct]; if entry
+    # (deposit/stake/transfer-in) never sets rewardDebt, shares
+    # moved to a fresh account re-claim historical rewards.
+    if re.match(r"claim|harvest|getReward|collect|redeemRewards",
+                f.name) and re.search(
+            r"(?:acc\w*(?:PerShare|Reward)|rewardPerToken|"
+            r"accumulated\w*)\b[^;]*\*[^;]*-",
+            body_all, re.I) and re.search(
+            r"rewardDebt|userDebt|debt\s*\[|claimed\s*\[|"
+            r"checkpoint", body_all, re.I):
+        _entry_fns = [g for g in c.functions
+                      if g is not f and g.public and re.match(
+                          r"deposit|stake|supply|mint|transfer|"
+                          r"enter|join|provide|addLiquidity",
+                          g.name)]
+        _checkpointed = any(re.search(
+            r"rewardDebt|userDebt|checkpoint\w*\s*(?:\[[^\]]+\])?"
+            r"\s*(?:\.\s*\w+\s*)?=(?![=>])|"
+            r"_updateReward|updateReward\s*\(|"
+            r"_?checkpoint\s*\(",
+            g.body_all or g.body or "", re.I)
+            for g in _entry_fns)
+        if _entry_fns and not _checkpointed:
+            issues.append((
+                "deep-reward-checkpoint-missing",
+                f"Deep audit: {f.name}() pays acc-per-share "
+                "rewards minus a per-account debt, but entry "
+                "never checkpoints that debt — fresh accounts "
+                "re-claim historical rewards",
+                "high", "medium",
+                "Phase-7 check: pending rewards are computed "
+                "as accumulated-reward-per-share times the "
+                "account's current balance minus its recorded "
+                "reward debt, yet no deposit/stake/transfer "
+                "entry path in this contract initializes that "
+                "debt/checkpoint. Moving the same shares into "
+                "a fresh account (debt = 0) re-claims the "
+                "full historical reward stream again "
+                "(reward-checkpoint accounting class).",
+                "// Checkpoint on EVERY balance change:\n"
+                "user.rewardDebt = accRewardPerShare * "
+                "user.amount / PRECISION;\n// in deposit, "
+                "withdraw AND transfer hooks, before the "
+                "balance changes."))
+
+    # ---- permissionless harvest repricing shares off live balance
+    if re.match(r"harvest|compound|rebalance|collectFees|"
+                r"skim", f.name) and not f.guarded \
+            and not _mod_guarded:
+        _live = bool(re.search(
+            r"balanceOf\s*\(\s*address\s*\(\s*this\s*\)\s*\)|"
+            r"address\s*\(\s*this\s*\)\s*\.\s*balance|"
+            r"totalAssets\s*\(\s*\)", body_all))
+        _benefit = bool(re.search(
+            r"_mint\s*\(\s*msg\.sender|"
+            r"\.\s*(?:safeTransfer|transfer)\s*\(\s*msg\.sender|"
+            r"safeTransfer\w*\s*\([^,]+,\s*msg\.sender|"
+            r"shares?\s*\[[^\]]*msg\.sender[^\]]*\]\s*\+=",
+            body_all))
+        _reprice = bool(re.search(
+            r"(?:sharePrice|pricePerShare|"
+            r"exchangeRate|totalShares|"
+            r"totalSupply)\w*\s*(?:\+=|-=|=(?![=>]))",
+            body_all))
+        if _live and (_benefit or _reprice):
+            issues.append((
+                "deep-permissionless-harvest-reprice",
+                f"Deep audit: {f.name}() is permissionless "
+                "and reprices/pays shares off the live "
+                "contract balance",
+                "high" if _benefit else "medium", "medium",
+                "Phase-7 check: anyone can call this harvest/"
+                "compound path, which reads the live balance "
+                "and "
+                + ("pays/mints value to the caller"
+                   if _benefit else
+                   "rewrites the share price/total-assets "
+                   "accounting")
+                + ". A dominant shareholder (or flash-loaned "
+                "balance) can time harvest after inflating "
+                "the live balance so the reprice credits "
+                "value that was never earned yield, diluting "
+                "or draining other holders "
+                "(permissionless-harvest share-price class).",
+                "// Restrict harvest to a keeper/owner, or "
+                "price shares off internal accounting "
+                "(totalAssets tracked on deposit/withdraw), "
+                "never the live balance; add a harvest "
+                "cooldown + max price-move bound."))
+
+    # ---- value-moving callback, caller not authenticated.
+    if re.search(r"Callback$|onFlashLoan|executeOperation|"
+                 r"receiveFlashLoan|flashLoanCallback|"
+                 r"onERC721Received|onERC1155Received|"
+                 r"onERC1155BatchReceived|uniswapV2Call|"
+                 r"tokensReceived|onTransferReceived", f.name) \
+            and not f.guarded:
+        _moves = bool(re.search(
+            r"\.\s*(?:safeTransfer|transfer|transferFrom|"
+            r"approve|safeApprove)\s*\(|safeTransfer\w*\s*\(|"
+            r"\.\s*call\s*(?:\{[^}]*\})?\s*\(|_mint\s*\(",
+            body_all))
+        _caller_checked = bool(re.search(
+            r"msg\.sender\s*==|==\s*msg\.sender|"
+            r"require\s*\([^;]*msg\.sender|"
+            r"if\s*\([^)]*msg\.sender[^)]*\)\s*revert",
+            body_all))
+        # receiver hooks that only return a selector move nothing
+        if _moves and not _caller_checked:
+            issues.append((
+                "deep-callback-caller-unvalidated",
+                f"Deep audit: {f.name}() callback moves "
+                "value with no msg.sender authentication — "
+                "anyone can invoke it directly",
+                "high", "medium",
+                "Phase-7 check: this flash-loan/pool/token "
+                "callback transfers, approves or calls out, "
+                "but never checks msg.sender against the "
+                "expected pool/lender/token. The callback "
+                "is a public function: anyone can call it "
+                "directly with crafted data (e.g. encoding "
+                "transferFrom(victim, attacker)) and spend "
+                "allowances/balances this contract holds, "
+                "without any real loan/swap occurring "
+                "(unauthenticated-callback class).",
+                "require(msg.sender == expectedPool, "
+                "\"unauthorized callback\");\n// pin the "
+                "pool/lender address (or verify it via the "
+                "factory) before touching value."))
     return issues
 
 
@@ -3969,6 +4349,7 @@ def _deep_audit_impl(src):
                         f.line, f.end_line)
 
         _p6 = _phase6_issues(c, f, body_all)
+        _p7 = _phase7_issues(c, f, body_all)
         # -- CEI / reentrancy: external call before later state write
         # (phase-6's richer state-after-call finding supersedes it)
         # send()/ETH transfer() forward a 2300-gas stipend: a
@@ -3979,7 +4360,10 @@ def _deep_audit_impl(src):
                       if c[0] not in ("send", "transfer")]
         _cei_calls = _eff_calls or f.calls
         if _cei_calls and f.writes and not f.non_reentrant and not any(
-                _i[0] == "deep-reentrancy-cei" for _i in _p6):
+                _i[0] in ("deep-reentrancy-cei",
+                          "deep-refund-before-accounting",
+                          "deep-callback-caller-unvalidated")
+                for _i in _p6 + _p7):
             first_call = _cei_calls[0]
             later = [w for w in f.writes if w[1] > first_call[1]]
             if later:
@@ -4038,6 +4422,9 @@ def _deep_audit_impl(src):
             add((_sid, c.name, f.name), _sid, _title, _sev, _conf,
                 ev, _why, _fix, f.line, f.end_line)
         for _sid, _title, _sev, _conf, _why, _fix in _p6:
+            add((_sid, c.name, f.name), _sid, _title, _sev, _conf,
+                ev, _why, _fix, f.line, f.end_line)
+        for _sid, _title, _sev, _conf, _why, _fix in _p7:
             add((_sid, c.name, f.name), _sid, _title, _sev, _conf,
                 ev, _why, _fix, f.line, f.end_line)
         if re.search(r"ecrecover\s*\(|ECDSA\.recover|tryRecover",
@@ -5400,6 +5787,245 @@ def _rust_attr_guarded(f, by_name):
     return bool(_RUST_GUARD.search(attrs))
 
 
+def _rust_phase7(stripped, fns, add, lines):
+    """Phase-7 non-EVM accounting/crypto detectors (Rust family:
+    Solana/CosmWasm/Soroban/NEAR share this pass): field/scalar
+    equality on raw unreduced representation, oracle EMA blended
+    from a spot/leftover price with no deviation bound, share
+    minting priced off the live vault balance with no virtual
+    offset, oracle price consumed in borrow/liquidate with no
+    freshness check, reward-per-share claim with no entry
+    checkpoint. General shapes only."""
+    # ---- field/scalar equality without modular reduction.
+    # A field element stored as raw U256/bytes/limbs has many
+    # representatives (x and x+r); derived/manual Eq on the raw
+    # representation makes equal field elements compare unequal
+    # (and non-canonical encodings pass as distinct), breaking
+    # every equality/hash/dedup check built on it.
+    _reduced = bool(re.search(
+        r"reduce|canonical|%\s*(?:MODULUS|ORDER|R\b|modulus|"
+        r"order)|rem\s*\(|is_canonical|from_repr|"
+        r"from_canonical|from_bytes[^;]{0,200}"
+        r"(?:<|>=)\s*(?:MODULUS|ORDER|modulus|order)",
+        stripped))
+    if not _reduced:
+        for m in re.finditer(
+                r"#\[derive\(([^)]*)\)\]\s*"
+                r"(?:pub(?:\([^)]*\))?\s+)?struct\s+"
+                r"(Fr|Fp|Fq|Scalar|FieldElement|Field|G1\w*|G2\w*|"
+                r"\w*(?:Scalar|FieldElement))\b[^{;]*\{([^}]*)\}",
+                stripped):
+            derives, name, fields = m.group(1), m.group(2), \
+                m.group(3)
+            if re.search(r"PartialEq|\bEq\b|Hash", derives) and \
+                    re.search(r"U256|u256|\[u8|\[u64|limbs|"
+                              r"Bytes|bytes", fields):
+                add(("rust-field-eq", name),
+                    "deep-rust-field-eq-no-reduction",
+                    f"Deep audit: {name} derives equality/hash "
+                    "on its raw unreduced representation — "
+                    "x and x+modulus compare unequal",
+                    "high", "medium",
+                    " ".join(stripped[m.start():m.start() + 160]
+                             .split()),
+                    "Phase-7 check: this field/scalar type "
+                    "stores a raw U256/byte/limb representation "
+                    "and derives PartialEq/Eq/Hash on it, with "
+                    "no modular reduction or canonical-range "
+                    "check anywhere in the source. Field "
+                    "elements have many representatives "
+                    "(x, x+r, x+2r...), so equal values "
+                    "compare unequal and non-canonical "
+                    "encodings are accepted as distinct — "
+                    "breaking proof verification, dedup and "
+                    "any equality-based authorization built "
+                    "on the type.",
+                    "// Reduce on construction and compare "
+                    "canonical forms:\n"
+                    "impl PartialEq for Fr { fn eq(&self, "
+                    "o: &Self) -> bool {\n"
+                    "  self.reduce() == o.reduce() } }  // "
+                    "or reject >= modulus in from_bytes",
+                    lines.no(m.start()), lines.no(m.start()))
+        for m in re.finditer(
+                r"impl\s+(?:PartialEq|Eq)\s+for\s+"
+                r"(Fr|Fp|Fq|Scalar|FieldElement|Field|"
+                r"\w*Scalar)\b"
+                r"[^{]*\{", stripped):
+            end = _match(stripped, m.end() - 1, "{", "}")
+            impl_body = stripped[m.end():end]
+            if re.search(r"self\.\w+\s*==|==\s*other\.|"
+                         r"to_bytes\(\)\s*==|limbs\s*==",
+                         impl_body) and not re.search(
+                    r"reduce|canonical|%", impl_body):
+                add(("rust-field-eq-impl", m.group(1)),
+                    "deep-rust-field-eq-no-reduction",
+                    f"Deep audit: {m.group(1)} equality "
+                    "compares the raw representation without "
+                    "modular reduction",
+                    "high", "medium",
+                    " ".join(stripped[m.start():m.start() + 160]
+                             .split()),
+                    "Phase-7 check: the manual PartialEq/Eq "
+                    "impl compares raw limbs/bytes/U256 "
+                    "directly. Representatives differing by "
+                    "the field modulus are the same field "
+                    "element but compare unequal here, and "
+                    "non-canonical encodings pass as distinct "
+                    "values.",
+                    "// Compare reduced/canonical forms: "
+                    "self.reduce() == other.reduce(), and "
+                    "reject non-canonical encodings at "
+                    "construction.",
+                    lines.no(m.start()), lines.no(end))
+
+    for f in fns:
+        if not f.public:
+            continue
+        body = f.body_all
+        # ---- oracle EMA / last_price from spot or leftover ratio,
+        # blended with no deviation/clamp bound.
+        _ema_write = re.search(
+            r"(\w*(?:ema|oracle_price|last_price|price_ema|"
+            r"twap)\w*)\s*(?:=|\+=)", body, re.I)
+        _spot_src = bool(re.search(
+            r"spot|leftover|reserve|balance|pool_price|"
+            r"last_price|current_price", body, re.I))
+        _bounded = bool(re.search(
+            r"clamp|deviation|max_change|min\(|max\(|"
+            r"\.min\(|\.max\(|saturating|price_cap|"
+            r"cap_price|deviation_guard|"
+            r"assert!?\s*\([^)]*(?:price|ema|deviation)|"
+            r"if\s+[^\n{]*(?:price|ema)[^\n{]*(?:>|<)",
+            body, re.I))
+        if _ema_write and _spot_src and not _bounded \
+                and not f.guarded and (
+                re.search(r"ema|oracle|twap|update_price|"
+                          r"provide_liquidity|add_liquidity|"
+                          r"deposit|swap", f.name, re.I)
+                or "ema" in _ema_write.group(1).lower()):
+            add(("rust-oracle-ema", f.name),
+                "deep-rust-oracle-ema-unbounded",
+                f"Deep audit: {f.name}() writes "
+                f"'{_ema_write.group(1)}' from a spot/"
+                "leftover-balance price with no deviation "
+                "bound — planted price blends into the oracle",
+                "high", "medium", f.header,
+                "Phase-7 check: an oracle EMA/last-price is "
+                "updated from a spot price or a ratio of "
+                "live/leftover balances, with no clamp, "
+                "deviation limit or sanity bound. An attacker "
+                "plants an extreme spot/leftover ratio (tiny "
+                "or skewed deposit, donation, flash swap) "
+                "and the unbounded blend drags the oracle "
+                "price that borrows/swaps/liquidations "
+                "trust (oracle-EMA poisoning class).",
+                "// Bound every oracle update:\n"
+                "let dev = spot.abs_diff(ema) * 10_000 / ema;\n"
+                "assert!(dev <= MAX_DEVIATION_BPS);\n"
+                "// and never derive last_price from deposit "
+                "leftovers — use executed trade prices only.",
+                f.line, f.end_line)
+        # ---- shares minted off live vault balance, no offset.
+        if re.match(r"deposit|mint|stake|provide_liquidity|"
+                    r"add_liquidity|supply|buy", f.name) and \
+                re.search(r"shares?\w*\s*=[^;]*(?:\*|checked_mul)"
+                          r"[^;]*/|shares?\w*\s*=[^;]*"
+                          r"checked_div", body, re.I) and \
+                re.search(r"balance_of|token_balance|"
+                          r"pool_balance|vault_balance|"
+                          r"reserve_balance|total_balance|"
+                          r"token_account\.amount|"
+                          r"vault_token\w*\.amount",
+                          body, re.I) and \
+                re.search(r"total_shares|total_supply|"
+                          r"share_supply|lp_supply", body, re.I) \
+                and not re.search(
+                    r"virtual|offset|dead_shares|min(?:imum)?_"
+                    r"(?:liquidity|shares|deposit)|"
+                    r"INITIAL_SHARES|seed_liquidity", body, re.I):
+            add(("rust-share-live", f.name),
+                "deep-rust-share-price-live-balance",
+                f"Deep audit: {f.name}() mints shares priced "
+                "off the live vault balance with no virtual "
+                "offset/dead shares — first-depositor "
+                "share inflation",
+                "high", "medium", f.header,
+                "Phase-7 check: shares = amount * "
+                "total_shares / live_vault_balance, with no "
+                "virtual shares/assets offset, dead-share "
+                "burn or minimum-liquidity seed. The first "
+                "depositor donates to the vault, inflates "
+                "the share price, and later depositors mint "
+                "zero/rounded-down shares whose value the "
+                "attacker redeems (share-inflation class).",
+                "// ERC-4626 virtual offset: shares = amount "
+                "* (total_shares + 10**offset) / "
+                "(vault_balance + 1); or burn dead shares "
+                "on first deposit.",
+                f.line, f.end_line)
+        # ---- oracle price in borrow/liquidate, no freshness.
+        if re.match(r"borrow|liquidate|seize|leverage|mint|"
+                    r"withdraw|redeem", f.name) and re.search(
+                r"get_price|price_feed|oracle|pyth|"
+                r"switchboard|latest_price|price_update",
+                body, re.I) and not re.search(
+                r"timestamp|publish_time|updated_at|"
+                r"observed|fresh|stale|age|"
+                r"confidence|expo|block_time|ledger\(\)|"
+                r"env::block_timestamp|clock", body, re.I):
+            add(("rust-oracle-stale", f.name),
+                "deep-rust-oracle-price-no-freshness",
+                f"Deep audit: {f.name}() consumes an oracle "
+                "price in a borrow/liquidate path with no "
+                "freshness/confidence check",
+                "high", "medium", f.header,
+                "Phase-7 check: the price feeding this "
+                "borrow/liquidation decision is read from an "
+                "oracle with no publish-time/staleness or "
+                "confidence-interval validation in the "
+                "function. A stale or wide-confidence price "
+                "(halted feed, sequencer outage) values "
+                "collateral at a rate the market left behind.",
+                "// Check publish_time age <= heartbeat and "
+                "confidence/price <= max ratio before using "
+                "the price for borrow/liquidate decisions.",
+                f.line, f.end_line)
+        # ---- reward-per-share claim, no entry checkpoint (Rust).
+        if re.match(r"claim|harvest|get_reward|collect", f.name) \
+                and re.search(
+                    r"(?:acc\w*per_share|reward_per_token|"
+                    r"accumulated\w*)\b[^;]*\*", body, re.I) \
+                and re.search(r"reward_debt|user_debt|"
+                              r"checkpoint", body, re.I):
+            _entries = [g for g in fns if g is not f
+                        and g.public and re.match(
+                            r"deposit|stake|supply|mint|"
+                            r"transfer|enter|join", g.name)]
+            _ckpt = any(re.search(
+                r"reward_debt|user_debt|checkpoint",
+                g.body_all, re.I) for g in _entries)
+            if _entries and not _ckpt:
+                add(("rust-reward-ckpt", f.name),
+                    "deep-rust-reward-checkpoint-missing",
+                    f"Deep audit: {f.name}() pays "
+                    "acc-per-share rewards minus per-account "
+                    "debt, but entry never checkpoints it — "
+                    "fresh accounts re-claim historical "
+                    "rewards",
+                    "high", "medium", f.header,
+                    "Phase-7 check: pending = acc_per_share "
+                    "* balance - reward_debt, yet no deposit/"
+                    "stake/transfer entry path sets the debt/"
+                    "checkpoint. Moving shares to a fresh "
+                    "account (debt = 0) re-claims the full "
+                    "historical reward stream.",
+                    "// Set reward_debt = acc_per_share * "
+                    "amount on every deposit/withdraw/transfer "
+                    "before the balance changes.",
+                    f.line, f.end_line)
+
+
 def _deep_audit_rust_impl(src):
     stripped = strip_comments_strings(src or "")
     stripped, _macro_defs, _macro_unexp = _expand_rust_macros(stripped)
@@ -5459,6 +6085,8 @@ def _deep_audit_rust_impl(src):
         if f.public and not (_is_cosmwasm and f.name == "migrate"):
             for var in sorted(set(f.writes)):  # deterministic order
                 writers.setdefault(var, []).append(f)
+
+    _rust_phase7(stripped, fns, add, lines)
 
     for f in fns:
         if not f.public:
@@ -5925,7 +6553,22 @@ def _deep_audit_rust_impl(src):
                    dict(_partial_meta_extra(_total, _skipped),
                         accounts_structs=sum(
                             1 for s in structs.values()
-                            if s["is_accounts"])))
+                            if s["is_accounts"]),
+                        # Crypto-primitive library shape (field/
+                        # curve/pairing code, no contract entry):
+                        # contract detectors do not cover crypto
+                        # correctness, so coverage is partial even
+                        # with zero findings (false-reassurance
+                        # floor, phase 7).
+                        crypto_primitive=bool(
+                            re.search(
+                                r"\b(?:Fr|Fp|G1|G2|pairing|"
+                                r"MODULUS|modulus|Scalar|"
+                                r"FieldElement)\b", stripped)
+                            and not re.search(
+                                r"#\[contractimpl\]|#\[program\]|"
+                                r"entry_point|near_bindgen",
+                                stripped))))
     return findings, meta
 
 
@@ -6035,6 +6678,97 @@ def _move_cap_hands_out(f, cap=None):
     return False
 
 
+def _move_phase7(fns, add):
+    """Phase-7 Move accounting detectors: shares priced off the
+    live pool balance with no offset, oracle price in a borrow/
+    liquidate path with no freshness check, reward-per-share
+    claim with no entry checkpoint."""
+    for f in fns:
+        if not f.public:
+            continue
+        body = f.body_all
+        if re.match(r"deposit|mint|stake|provide_liquidity|"
+                    r"add_liquidity|supply|buy", f.name) and \
+                re.search(r"shares?\w*\s*=[^;]*\*[^;]*/",
+                          body, re.I) and \
+                re.search(r"balance::value|coin::value",
+                          body, re.I) and \
+                re.search(r"total_shares|total_supply|"
+                          r"share_supply|lp_supply", body, re.I) \
+                and not re.search(
+                    r"virtual|offset|dead_shares|min(?:imum)?_"
+                    r"(?:liquidity|shares|deposit)|"
+                    r"INITIAL_SHARES", body, re.I):
+            add(("move-share-live", f.name),
+                "deep-move-share-price-live-balance",
+                f"Deep audit: {f.name}() mints shares priced "
+                "off the live pool balance with no virtual "
+                "offset/dead shares — first-depositor share "
+                "inflation",
+                "high", "medium", f.header,
+                "Phase-7 check: shares = amount * "
+                "total_shares / live balance, no virtual "
+                "offset, dead-share burn or minimum seed. "
+                "First depositor donates, inflates share "
+                "price, later depositors round to zero "
+                "shares (share-inflation class).",
+                "// Virtual offset: shares = amount * "
+                "(total_shares + OFFSET) / (balance + 1); "
+                "or burn dead shares on first deposit.",
+                f.line, f.end_line)
+        if re.match(r"borrow|liquidate|seize|leverage|mint|"
+                    r"withdraw|redeem", f.name) and re.search(
+                r"get_price|price_feed|oracle|pyth|"
+                r"latest_price", body, re.I) and not re.search(
+                r"timestamp|updated_at|observed|fresh|"
+                r"stale|age|confidence|"
+                r"clock::|now_ms|publish_time", body, re.I):
+            add(("move-oracle-stale", f.name),
+                "deep-move-oracle-price-no-freshness",
+                f"Deep audit: {f.name}() consumes an oracle "
+                "price in a borrow/liquidate path with no "
+                "freshness check",
+                "high", "medium", f.header,
+                "Phase-7 check: oracle price feeds this "
+                "borrow/liquidation with no timestamp/"
+                "staleness or confidence validation; a "
+                "halted feed values collateral at a stale "
+                "rate.",
+                "// assert!(now - publish_time <= heartbeat) "
+                "and bound confidence/price before use.",
+                f.line, f.end_line)
+        if re.match(r"claim|harvest|get_reward|collect", f.name) \
+                and re.search(
+                    r"(?:acc\w*per_share|reward_per_token|"
+                    r"accumulated\w*)\b[^;]*\*", body, re.I) \
+                and re.search(r"reward_debt|user_debt|"
+                              r"checkpoint", body, re.I):
+            _entries = [g for g in fns if g is not f
+                        and g.public and re.match(
+                            r"deposit|stake|supply|mint|"
+                            r"transfer|enter|join", g.name)]
+            _ckpt = any(re.search(
+                r"reward_debt|user_debt|checkpoint",
+                g.body_all, re.I) for g in _entries)
+            if _entries and not _ckpt:
+                add(("move-reward-ckpt", f.name),
+                    "deep-move-reward-checkpoint-missing",
+                    f"Deep audit: {f.name}() pays "
+                    "acc-per-share rewards minus per-account "
+                    "debt, but entry never checkpoints it — "
+                    "fresh accounts re-claim historical "
+                    "rewards",
+                    "high", "medium", f.header,
+                    "Phase-7 check: pending = acc_per_share "
+                    "* balance - reward_debt, yet no entry "
+                    "path sets the debt/checkpoint; shares "
+                    "moved to a fresh account re-claim the "
+                    "full historical stream.",
+                    "// Set reward_debt = acc_per_share * "
+                    "amount on every balance change.",
+                    f.line, f.end_line)
+
+
 def _deep_audit_move_impl(src, aptos=False):
     stripped = strip_comments_strings(src or "")
     stripped, _macro_defs, _macro_unexp = _expand_move_macros(stripped)
@@ -6127,6 +6861,8 @@ def _deep_audit_move_impl(src, aptos=False):
         if f.public:
             for var in sorted(set(f.writes)):  # deterministic order
                 writers.setdefault(var, []).append(f)
+
+    _move_phase7(fns, add)
 
     for f in fns:
         if not f.public:
@@ -7455,6 +8191,39 @@ def _deep_audit_soroban_impl(src):
                 "require_auth lets anyone drain any holder who "
                 "approved/uses this contract path.",
                 f"{tm.group(1)}.require_auth();  // before transfer",
+                f.line, f.end_line)
+        # 2b. debit-auth mismatch: tokens debited from a parameter
+        # account, but require_auth binds a DIFFERENT party
+        # (recipient/caller) — the debited account never consented.
+        _dm = re.search(
+            r"\.transfer\s*\(\s*&(\w+)\s*,",
+            body)
+        if _dm and _dm.group(1) in addr_params and \
+                f"{_dm.group(1)}.require_auth" not in body and \
+                "require_auth" in body and \
+                _dm.group(1) not in ("env",) and not re.search(
+                    r"current_contract_address\s*\(\s*\)\s*==\s*"
+                    + re.escape(_dm.group(1)) + r"\b|"
+                    + re.escape(_dm.group(1)) +
+                    r"\s*==\s*env\.current_contract_address",
+                    body):
+            add(("soroban-debit-auth", f.name),
+                "deep-soroban-debit-auth-mismatch",
+                f"Deep audit: {f.name}() debits parameter "
+                f"'{_dm.group(1)}' but require_auth binds a "
+                "different party — debited account never "
+                "consented",
+                "critical", "medium", f.header,
+                "Phase-7 check: value is transferred/burned "
+                "FROM a caller-named address parameter, while "
+                "the only require_auth in the function binds "
+                "someone else (recipient/caller/admin). Auth "
+                "on the beneficiary does not consent the "
+                "debited account; anyone naming a victim as "
+                "the source drains them through this path "
+                "(auth-binding mismatch class).",
+                f"{_dm.group(1)}.require_auth();  // the "
+                "debited account itself must authorize",
                 f.line, f.end_line)
         # 3. re-initialize: initialize sets admin, no has-check
         if re.match(r"initialize|init$", f.name) and \

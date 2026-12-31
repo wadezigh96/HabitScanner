@@ -308,6 +308,21 @@ def summarize(kind, findings, meta=None):
             "B cap: no value-moving/sensitive entrypoint "
             "analyzed (library/math/circuit-only source); "
             "caller integration not covered")
+    _da_rust = meta.get("deep_audit_rust") or {}
+    if _da.get("crypto_primitive") or \
+            _da_rust.get("crypto_primitive"):
+        # Field/curve/pairing library code: contract detectors
+        # do not verify crypto correctness (canonical encoding,
+        # subgroup checks, reduction), so zero findings there
+        # is partial coverage, never a B/A reassurance.
+        s = min(s, 74)
+        meta["coverage_floor"] = (
+            "C cap: crypto-primitive library source; crypto "
+            "correctness not covered by contract detectors")
+        if not str(meta.get("coverage", "")).startswith("partial"):
+            meta["coverage"] = (
+                "partial (crypto-primitive library; "
+                + str(meta.get("coverage", "")) + ")")
     _known_kinds = {"solidity", "rust", "near_source", "move",
                     "zcash_source", "ton_source", "tron_source",
                     "soroban_source", "cosmwasm_source", "evm",
