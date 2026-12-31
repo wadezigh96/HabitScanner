@@ -14,6 +14,8 @@ hash truncation <128 are present-day.
 """
 import re
 
+import quantum_pq
+
 STATUS_LINE = ("Quantum-readiness only; no CRQC exists today; not an "
                "active vulnerability — except unguarded migrate/"
                "deploy paths (anyone today) and hash truncation "
@@ -278,7 +280,7 @@ def scan_quantum_near(source):
     score = max(0, min(100, score))
     grade = "A" if score >= 90 else "B" if score >= 75 else \
         "C" if score >= 60 else "D" if score >= 40 else "F"
-    return {
+    return quantum_pq.enrich({
         "kind": "quantum-near", "dialect": "near",
         "q_score": score, "grade": grade,
         "grade_label": {"A": "low exposure", "B": "moderate",
@@ -288,4 +290,4 @@ def scan_quantum_near(source):
         "findings": findings, "deductions": deductions,
         "credits": credits, "active_high_cap_applied": capped,
         "exposure_graph": {"nodes": nodes, "edges": edges},
-    }
+    }, source, "near")

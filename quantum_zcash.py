@@ -15,6 +15,8 @@ not something source code can show.
 """
 import re
 
+import quantum_pq
+
 STATUS_LINE = ("Quantum-readiness only; no CRQC exists today; not an "
                "active vulnerability — except viewing/spending key "
                "exposure and memo/key logging (privacy/funds lost "
@@ -340,7 +342,7 @@ def scan_quantum_zcash(source):
     counts = {}
     for f in findings:
         counts[f["severity"]] = counts.get(f["severity"], 0) + 1
-    return {
+    return quantum_pq.enrich({
         "kind": "quantum-zcash", "dialect": "zcash",
         "address_type": addr_kind,
         "q_score": score, "grade": grade,
@@ -352,4 +354,4 @@ def scan_quantum_zcash(source):
         "findings": findings, "deductions": deductions,
         "credits": credits, "active_high_cap_applied": capped,
         "exposure_graph": {"nodes": nodes, "edges": edges},
-    }
+    }, source, "zcash")

@@ -1,6 +1,12 @@
 # Changelog
 
 ## Unreleased
+- PQ integration (748 tests): shared `quantum_pq` layer on all
+  quantum dialects — old-key-still-live check (PQ key beside a
+  live classical key = high, cap 59), per-chain scheme registry
+  with Dec-2026 live dates (testnet/planned schemes earn no
+  credit), ERC-2612/3009 permit-path breakage, unaudited
+  verifier credit cap, account vs consensus sub-scores.
 - Hosted-demo solc AST provisioning (737 tests): pinned solc
   0.8.39 (latest 0.8.x; 0.9.x would reject `^0.8.x` pragmas),
   SHA-256-verified download from binaries.soliditylang.org.

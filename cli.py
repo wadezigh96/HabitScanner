@@ -381,6 +381,12 @@ def _cmd_quantum(args):
         _wrap(f"Status: {result['status_line']}", 88, indent=""),
         "Q-Score is separate from the security score and never "
         "merged into it."]
+    sub = result.get("subscores")
+    if sub:
+        lines.append(f"Sub-scores: account {sub['account']}/100, "
+                     f"consensus {sub['consensus']}/100 "
+                     f"({sub['consensus_status']}: "
+                     f"{sub['consensus_note']})")
     for d in result["deductions"]:
         note = f" ({d['note']})" if d.get("note") else ""
         lines.append(f"  -{d['applied']}  {d['label']}{note}")

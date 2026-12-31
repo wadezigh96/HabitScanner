@@ -26,6 +26,8 @@ Honesty rules (design: habitscanner-audit/QUANTUM-SCANNER.md):
 """
 import re
 
+import quantum_pq
+
 STATUS_LINE = (
     "Quantum-readiness only; no CRQC exists today; not an active "
     "vulnerability — except WOTS-reuse and hash-truncation "
@@ -803,7 +805,7 @@ def scan_quantum(source):
     counts = {}
     for f in s.findings:
         counts[f["severity"]] = counts.get(f["severity"], 0) + 1
-    return {
+    return quantum_pq.enrich({
         "kind": "quantum-solana",
         "q_score": score,
         "grade": grade,
@@ -826,4 +828,4 @@ def scan_quantum(source):
             "note": "seeded source patterns; deployed authority "
                     "metadata is not visible in source",
         },
-    }
+    }, source, "solana")

@@ -13,6 +13,8 @@ hash truncation <128-bit are present-day flaws (cap 49).
 """
 import re
 
+import quantum_pq
+
 DIALECTS = ("evm", "xlayer", "solidity")
 STATUS_LINE = ("Quantum-readiness only; no CRQC exists today; not an "
                "active vulnerability — except unguarded privileged "
@@ -405,7 +407,7 @@ def scan_quantum_evm(source, dialect="evm"):
     counts = {}
     for f in findings:
         counts[f["severity"]] = counts.get(f["severity"], 0) + 1
-    return {
+    return quantum_pq.enrich({
         "kind": "quantum-evm", "dialect": dialect,
         "q_score": score, "grade": grade,
         "grade_label": {"A": "low exposure", "B": "moderate",
@@ -416,4 +418,4 @@ def scan_quantum_evm(source, dialect="evm"):
         "findings": findings, "deductions": deductions,
         "credits": credits, "active_high_cap_applied": capped,
         "exposure_graph": {"nodes": nodes, "edges": edges},
-    }
+    }, source, dialect)
