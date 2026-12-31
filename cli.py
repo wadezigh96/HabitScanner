@@ -28,6 +28,7 @@ import textwrap
 
 import app
 import poc_generator
+import cockroach_fork
 
 ADDRESS_KINDS = {
     "evm": "EVM contract address (use --chain)",
@@ -175,6 +176,26 @@ def _cmd_poc(args):
     return 0
 
 
+def _cmd_cockroach_fork(args):
+    if args.demo:
+        out = cockroach_fork.execute_plan(cockroach_fork.DEMO_PLAN,
+                                          cockroach_fork.DEMO_SOURCE)
+    elif args.plan and args.source:
+        with open(args.plan, encoding="utf-8") as fh:
+            plan, errs = cockroach_fork.parse_hermes_plan(fh.read())
+        if plan is None:
+            print("invalid plan: " + "; ".join(errs), file=sys.stderr)
+            return 2
+        with open(args.source, encoding="utf-8") as fh:
+            out = cockroach_fork.execute_plan(plan, fh.read())
+    else:
+        print("error: --demo or --plan + --source required",
+              file=sys.stderr)
+        return 2
+    print(json.dumps(out, indent=2))
+    return 0 if out.get("tier") == "L3" else 3
+
+
 def _cmd_kinds(_args):
     print("Address kinds (scan --kind KIND --address ADDR):")
     for kind, desc in ADDRESS_KINDS.items():
@@ -303,6 +324,17 @@ def build_parser():
     poc.add_argument("--demo", action="store_true",
                      help="emit the self-contained vulnerable/safe demo pair")
     poc.set_defaults(func=_cmd_poc)
+
+    cf = sub.add_parser("cockroach-fork", help="execute a cockroach/"
+                        "Hermes attack plan locally with forge; L3 only "
+                        "if exploit passes + negative control reverts")
+    cf.add_argument("--demo", action="store_true",
+                    help="run the seeded vulnerable/safe demo pair")
+    cf.add_argument("--plan", default=None,
+                    help="JSON attack-plan file (validated structure)")
+    cf.add_argument("--source", default=None,
+                    help="Solidity source file with the contracts")
+    cf.set_defaults(func=_cmd_cockroach_fork)
 
     kinds = sub.add_parser("kinds", help="list scan kinds and EVM chains")
     kinds.set_defaults(func=_cmd_kinds)

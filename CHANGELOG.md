@@ -1,6 +1,18 @@
 # Changelog
 
 ## Unreleased
+- Phase-6 cockroach real fork execution + Hermes planner:
+  `cockroach_fork.py` takes a structured attack plan (cockroach or
+  Hermes/DeepSeek-proposed JSON, validated; model prose is never
+  proof), generates a Foundry test embedding the source, executes
+  forge LOCALLY (never mainnet), and earns L3 only when the exploit
+  passes on the vulnerable variant AND reverts on the guarded
+  variant (negative control); no safe variant caps at L2, missing
+  forge yields honest unavailable. CLI: `habitscanner
+  cockroach-fork --demo` / `--plan plan.json --source Token.sol`.
+  Demo end-to-end verified: Hermes-proposed unguarded-mint plan
+  executed fork-proven L3; initialize class executed (L2, no
+  control). Zero-dependency scan fallback unchanged.
 - Phase-5 optional solc AST + taint (597 tests): `solc_ast.py`
   compiles source via solc/solar `--standard-json` when a compiler
   binary exists (env `HABITSCANNER_SOLC`, PATH, `~/.svm`,
