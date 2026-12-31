@@ -323,7 +323,11 @@ def _sender_check(body, params=(), state_vars=None,
     identity. Tautologies (msg.sender != address(0)), self-call checks
     (msg.sender == address(this)), tx.origin, and comparisons against
     a caller-supplied parameter or a msg.sender alias are NOT auth
-    guards: they are classic bypass shapes. With
+    guards: they are classic bypass shapes. A bare comparison that
+    is never enforced (bool isOwner = msg.sender == owner; then the
+    write proceeds) is NOT a guard either: the comparison must sit
+    in a require/assert/if condition, be returned by a predicate,
+    or be assigned to a bool that is later enforced. With
     unconditional_only, a check that only runs conditionally
     (inside if/for/ternary, or weakened by ||) does not count."""
     body = body or ""
@@ -364,31 +368,78 @@ def _sender_check(body, params=(), state_vars=None,
             return base in state_vars or other.endswith("()")
         return True
 
+    def enforced(pos, end):
+        """The comparison at pos must actually gate execution: inside
+        a require/assert/if condition or a return, or assigned to a
+        bool that a later require/if enforces. A bare
+        `bool isOwner = msg.sender == owner;` followed by the write
+        enforces nothing (fake guard, gap audit 2026-12-31)."""
+        start = max(body.rfind(";", 0, pos), body.rfind("{", 0, pos),
+                    body.rfind("}", 0, pos)) + 1
+        seg = body[start:pos]
+        if re.search(r"\b(require|assert|if)\s*\(|\breturn\b", seg):
+            return True
+        m = re.search(r"\b(?:bool\s+)?([A-Za-z_]\w*)\s*=\s*!?\s*\(?\s*$",
+                      seg)
+        if m:
+            var = re.escape(m.group(1))
+            rest = body[end:]
+            em = re.search(r"\brequire\s*\(\s*!?\s*" + var + r"\b|"
+                           r"\bassert\s*\(\s*!?\s*" + var + r"\b|"
+                           r"\bif\s*\(\s*!\s*" + var +
+                           r"\s*\)\s*(?:\{\s*)?(revert|throw|return\b)|"
+                           r"\bif\s*\(\s*" + var + r"\s*\)\s*\{|"
+                           r"\breturn\s+!?\s*" + var + r"\b", rest)
+            if em:
+                # Enforcement after an external call is too late:
+                # a callback can observe/exploit the intermediate
+                # state before the check runs.
+                between = rest[:em.start()]
+                if re.search(r"\.(call|delegatecall|staticcall|"
+                             r"transfer|send)\s*(\{|\(|;)|"
+                             r"\b\w+\.\w+\s*\([^;]*\)\s*;", between) \
+                        and not re.search(r"\bif\s*\(\s*" + var +
+                                          r"\s*\)\s*\{", em.group(0)):
+                    return False
+                return True
+        return False
+
     for m in re.finditer(
             r"_checkOwner|_checkRole|checkOwner|"
-            r"hasRole\s*\([^)]*msg\.sender|"
             r"require\s*\(\s*!?\s*\w+\s*(?:\[[^\]]+\]\s*)+"
             r"\[\s*msg\.sender\s*\]|"
             r"require\s*\(\s*!?\s*\w+\s*\[\s*msg\.sender\s*\]|"
             r"if\s*\(\s*!\s*\w+\s*(?:\[[^\]]+\]\s*)*"
-            r"\[\s*msg\.sender\s*\]\s*\)\s*(?:\{\s*)?(revert|throw)|"
+            r"\[\s*msg\.sender\s*\]\s*\)\s*(?:\{\s*)?(revert|throw)",
+            body):
+        if ok(m.start()):
+            return True
+    # Predicate calls (hasRole/isOwner/...) only guard when enforced;
+    # `bool ok = isOwner(msg.sender);` then writing is a fake guard.
+    for m in re.finditer(
+            r"hasRole\s*\([^)]*msg\.sender|"
             r"\b(isAdmin|isOwner|isOperator|isMinter|isPauser|"
             r"isGuardian)\s*\(\s*msg\.sender\s*\)", body):
-        if ok(m.start()):
+        if enforced(m.start(), m.end()) and ok(m.start()):
             return True
     for m in re.finditer(
             r"(?:msg\.sender|_msgSender\s*\(\s*\))\s*==\s*"
             r"(address\s*\([^)]*\)|[A-Za-z_]\w*(?:\s*\(\s*\))?)|"
             r"([A-Za-z_]\w*(?:\s*\(\s*\))?)\s*==\s*"
             r"(?:msg\.sender|_msgSender\s*\(\s*\))", body):
-        if bound(m.group(1) or m.group(2)) and ok(m.start()):
+        if bound(m.group(1) or m.group(2)) \
+                and enforced(m.start(), m.end()) and ok(m.start()):
             return True
-    # if (msg.sender != admin) revert(); — inequality guard with revert
+    # if (msg.sender != admin) revert(); — inequality guard with
+    # revert, either operand order (owner != msg.sender included).
     for m in re.finditer(
             r"if\s*\(\s*(?:msg\.sender|_msgSender\s*\(\s*\))\s*!="
             r"\s*([A-Za-z_]\w*(?:\s*\(\s*\))?|address\s*\([^)]*\))"
+            r"\s*\)\s*(?:\{\s*)?(revert|throw|return\b)|"
+            r"if\s*\(\s*([A-Za-z_]\w*(?:\s*\(\s*\))?|address\s*\([^)]*\))"
+            r"\s*!=\s*(?:msg\.sender|_msgSender\s*\(\s*\))"
             r"\s*\)\s*(?:\{\s*)?(revert|throw|return\b)", body):
-        if bound(m.group(1)) and ok(m.start()):
+        if bound(m.group(1) or m.group(3)) and ok(m.start()):
             return True
     # EnumerableSet membership: require(_minters.contains(msg.sender))
     # / if (!_minters.contains(msg.sender)) revert NotMinter();
@@ -1929,6 +1980,42 @@ def _signature_issues(c, f, body_all):
                 f"{amount}, nonces[msg.sender]++, deadline));\n"
                 "// bind every value-deciding parameter into the hash."))
             break
+    # spender bound into the hash? A permit whose signed hash omits
+    # the spender lets anyone who sees a valid signature re-present
+    # it naming themselves as spender (gap audit 2026-12-31).
+    if is_permit and has_recover and hash_segments:
+        for spender in [p for p in _sol_param_names(f.params)
+                        if re.search(r"spender", p, re.I)]:
+            sp = re.escape(spender)
+            used_for_value = bool(re.search(
+                r"allowance\s*\[[^\]]+\]\s*\[\s*" + sp + r"\s*\]\s*=|"
+                r"_approve\s*\([^;]*\b" + sp + r"\b", body_all))
+            bound_sp = any(re.search(r"\b" + sp + r"\b", seg)
+                           for seg in hash_segments)
+            if not bound_sp:
+                rec_pos = re.search(r"ecrecover\s*\(|ECDSA\.recover",
+                                    f.body)
+                head = f.body[:rec_pos.start()] if rec_pos else f.body
+                if re.search(r"\b\w+\s*\([^;]*\b" + sp + r"\b", head) \
+                        and "keccak256" in body_all:
+                    bound_sp = True
+            if used_for_value and not bound_sp:
+                issues.append((
+                    "deep-permit-spender-not-bound",
+                    f"Deep audit: {f.name}() signature does not cover "
+                    f"'{spender}' — anyone can re-present a valid "
+                    "permit naming themselves as spender",
+                    "critical",
+                    "Per-function check: the signed hash is built "
+                    f"without the '{spender}' parameter, but that "
+                    "parameter receives the allowance, so one valid "
+                    "signature can be presented by any spender.",
+                    "bytes32 hash = keccak256(abi.encode("
+                    "DOMAIN_SEPARATOR, owner, spender, value, "
+                    "nonces[owner]++, deadline));\n"
+                    "// bind spender (and chainId/verifyingContract "
+                    "via the EIP-712 domain) into the hash."))
+                break
     # permit deadline enforced?
     if is_permit:
         deadline_params = [p for p in _sol_param_names(f.params)
@@ -2476,7 +2563,7 @@ def _deep_audit_impl(src):
                     add(("mintcap", c.name, f.name),
                         "deep-uncapped-mint",
                         f"Deep audit: {f.name}() has no supply cap on "
-                        "any mint path", "medium", "medium", ev,
+                        "any mint path", "low", "medium", ev,
                         "Structural check: every mint path was read; none "
                         "checks a maximum supply, so the mint authority "
                         "can inflate without limit.",

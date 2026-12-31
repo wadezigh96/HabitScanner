@@ -283,9 +283,22 @@ def _function_window(lines, start_idx, max_lines=40):
     return "\n".join(out)
 
 
+# A guard must ENFORCE the caller check: modifier name, _checkOwner/
+# _checkRole call, or a sender comparison inside require/assert/if
+# (either operand order), or an inequality check that reverts/returns.
+# A bare comparison (`bool isOwner = msg.sender == owner;` then the
+# write) enforces nothing and must not count (fake guard, gap audit
+# 2026-12-31). Deep audit re-checks structurally; this regex only
+# classifies caller context for the pattern layer.
 _GUARD_RE = re.compile(
-    r"only[A-Z]\w*|only_\w+|_checkRole|hasRole|require\s*\(\s*msg\.sender|"
-    r"msg\.sender\s*==|msg\.sender\s*!=\s*\w+\s*\)\s*(?:\{\s*)?return\b|_checkOwner|checkOwner|isOwner|isAdmin|"
+    r"only[A-Z]\w*|only_\w+|_checkRole|_checkOwner|checkOwner|"
+    r"(?:require|assert|if)\s*\([^;{}]{0,200}?"
+    r"(?:msg\.sender\s*==|==\s*msg\.sender|"
+    r"hasRole\s*\([^)]*msg\.sender|"
+    r"(?:isOwner|isAdmin|isOperator|isMinter|isPauser|isGuardian)"
+    r"\s*\(\s*msg\.sender)|"
+    r"if\s*\(\s*(?:msg\.sender\s*!=\s*\w+|\w+\s*!=\s*msg\.sender)"
+    r"\s*\)\s*(?:\{\s*)?(?:revert|throw|return)\b|"
     r"initializer|reinitializer")
 
 
@@ -716,7 +729,10 @@ def scan_solidity(src):
     else:
         pv = pragma.group(1).strip()
         if pv.startswith("^") or pv.startswith(">") or "*" in pv or "||" in pv:
-            f.append(finding("floating-pragma", "Floating pragma version", "low", "high",
+            # Noise diet: ^0.8.x is the normal, reasonable range —
+            # info only. Wider floats can pull untested majors.
+            _sev = "info" if re.match(r"\^\s*0\.8\.\d+$", pv) else "low"
+            f.append(finding("floating-pragma", "Floating pragma version", _sev, "high",
                              pragma.group(0),
                              "A floating pragma can compile with an untested compiler version.",
                              "pragma solidity 0.8.24;  // exact version, no ^"))
@@ -973,7 +989,7 @@ def scan_solidity(src):
                              "    _mint(to, amt);\n}", i))
         elif not capped:
             f.append(finding("uncapped-mint", "Mint has no visible supply cap",
-                             "medium", "low", ln,
+                             "low", "low", ln,
                              "A compromised owner key can inflate supply without limit.",
                              "// Add an immutable MAX_SUPPLY cap checked inside mint().", i))
 
@@ -1134,11 +1150,18 @@ def scan_solidity(src):
             break
         param = re.search(r"address\s+(_?\w+)", ln)
         body = _function_window(_lines, i - 1)
-        if param and re.search(r"(owner|admin|treasury|recipient|vault|fee|to)\b", ln, re.I):
+        # Noise diet: only key-address setters — the parameter or
+        # function name itself must be owner/admin/treasury/recipient/
+        # vault, not every `address to` parameter (and not the
+        # onlyOwner modifier name); low severity.
+        _fname = re.search(r"function\s+(\w+)", ln)
+        _key = re.compile(r"owner|admin|treasury|recipient|vault", re.I)
+        if param and (_key.search(param.group(1))
+                      or (_fname and _key.search(_fname.group(1)))):
             if not re.search(r"!=\s*address\(0\)|==\s*address\(0\)", body):
                 f.append(finding("missing-zero-check",
                                  "No zero-address check on address parameter",
-                                 "medium", "low", ln,
+                                 "low", "low", ln,
                                  "Setting a key address to 0x0 can permanently lock funds/admin.",
                                  f"require({param.group(1)} != address(0), \"zero address\");", i))
             break

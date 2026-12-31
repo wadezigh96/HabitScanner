@@ -1,0 +1,186 @@
+#!/usr/bin/env python3
+"""Seeded FP/FN benchmark for HabitScanner Solidity scanning.
+
+Each sample is labelled vulnerable or safe for one bug class. A sample
+counts as "detected" when the scan reports at least one critical/high
+finding. Per class we report TP/FN/FP/TN plus precision/recall/F1.
+
+This is a regression seed set (includes the 2026-12-31 gap-audit
+samples), NOT a holdout accuracy claim: never quote these numbers as
+real-world precision/recall. Grow it with SmartBugs/SolidiFI/patched
+pairs and keep a separate untouched holdout for honest measurement.
+
+Usage: python3 benchmark/benchmark.py [--json]
+"""
+import json
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+import app  # noqa: E402
+
+HEAD = "pragma solidity 0.8.24;\n"
+
+SAMPLES = [
+    # --- access control: fake guards (gap audit 2026-12-31) ---
+    ("access-control", "fake-guard-upgrade", True, HEAD + """
+contract P { address public owner; address public implementation;
+  function upgradeTo(address impl) external {
+    bool isOwner = msg.sender == owner;
+    implementation = impl;
+  } }"""),
+    ("access-control", "fake-guard-mint", True, HEAD + """
+contract T { address public owner; uint256 public totalSupply;
+  function mint(address to, uint256 amt) external {
+    bool ok = msg.sender == owner;
+    totalSupply += amt;
+  } }"""),
+    ("access-control", "fake-guard-setfee", True, HEAD + """
+contract F { address public owner; uint256 public fee;
+  function setFee(uint256 f) external {
+    bool isAdmin = msg.sender == owner;
+    fee = f;
+  } }"""),
+    ("access-control", "unguarded-mint", True, HEAD + """
+contract T { uint256 public totalSupply;
+  function mint(address to, uint256 amt) external { totalSupply += amt; } }"""),
+    ("access-control", "safe-onlyowner", False, HEAD + """
+contract F { address public owner; uint256 public fee;
+  modifier onlyOwner() { require(msg.sender == owner); _; }
+  function setFee(uint256 f) external onlyOwner { fee = f; } }"""),
+    ("access-control", "safe-revert-guard-reversed", False, HEAD + """
+contract F { address public owner; uint256 public fee;
+  function setFee(uint256 f) external {
+    if (owner != msg.sender) revert();
+    fee = f;
+  } }"""),
+    ("access-control", "safe-revert-guard", False, HEAD + """
+contract F { address public owner; uint256 public fee;
+  function setFee(uint256 f) external {
+    if (msg.sender != owner) revert();
+    fee = f;
+  } }"""),
+    ("access-control", "safe-require-reversed", False, HEAD + """
+contract F { address public owner; uint256 public fee;
+  function setFee(uint256 f) external {
+    require(owner == msg.sender, "not owner");
+    fee = f;
+  } }"""),
+    ("access-control", "safe-bool-enforced", False, HEAD + """
+contract F { address public owner; uint256 public fee;
+  function setFee(uint256 f) external {
+    bool isOwner = msg.sender == owner;
+    require(isOwner, "not owner");
+    fee = f;
+  } }"""),
+    # --- permit spender binding ---
+    ("permit-binding", "permit-spender-not-bound", True, HEAD + """
+contract T { mapping(address => uint256) public nonces;
+  mapping(address => mapping(address => uint256)) public allowance;
+  function permit(address owner, address spender, uint256 value,
+                  uint256 deadline, uint8 v, bytes32 r, bytes32 s) external {
+    require(block.timestamp <= deadline, "expired");
+    bytes32 hash = keccak256(abi.encode(owner, value, nonces[owner]++, deadline));
+    address signer = ecrecover(hash, v, r, s);
+    require(signer == owner && signer != address(0), "bad sig");
+    allowance[owner][spender] = value;
+  } }"""),
+    ("permit-binding", "permit-spender-bound", False, HEAD + """
+contract T { mapping(address => uint256) public nonces;
+  mapping(address => mapping(address => uint256)) public allowance;
+  bytes32 public DOMAIN_SEPARATOR;
+  function permit(address owner, address spender, uint256 value,
+                  uint256 deadline, uint8 v, bytes32 r, bytes32 s) external {
+    require(block.timestamp <= deadline, "expired");
+    bytes32 hash = keccak256(abi.encode(DOMAIN_SEPARATOR, owner, spender,
+                                        value, nonces[owner]++, deadline));
+    address signer = ecrecover(hash, v, r, s);
+    require(signer == owner && signer != address(0), "bad sig");
+    allowance[owner][spender] = value;
+  } }"""),
+    # --- classic classes from the gap audit ---
+    ("reentrancy", "cei-violation", True, HEAD + """
+contract V { mapping(address => uint256) public balances;
+  function withdraw() public {
+    uint256 amt = balances[msg.sender];
+    (bool ok, ) = msg.sender.call{value: amt}("");
+    require(ok);
+    balances[msg.sender] = 0;
+  } }"""),
+    ("reentrancy", "cei-safe", False, HEAD + """
+contract V { mapping(address => uint256) public balances; bool locked;
+  modifier nonReentrant() { require(!locked); locked = true; _; locked = false; }
+  function withdraw() public nonReentrant {
+    uint256 amt = balances[msg.sender];
+    balances[msg.sender] = 0;
+    (bool ok, ) = msg.sender.call{value: amt}("");
+    require(ok);
+  } }"""),
+    ("delegatecall", "user-delegatecall", True, HEAD + """
+contract X { function f(address target, bytes calldata data) external {
+  target.delegatecall(data); } }"""),
+    ("initialize", "reinitializable", True, HEAD + """
+contract X { address public owner;
+  function initialize(address o) external { owner = o; } }"""),
+    ("oracle", "spot-price", True, HEAD + """
+interface IPair { function getReserves() external view returns (uint112, uint112, uint32); }
+contract O { IPair public pair;
+  function price() public view returns (uint256) {
+    (uint112 r0, uint112 r1, ) = pair.getReserves();
+    return uint256(r1) * 1e18 / uint256(r0);
+  } }"""),
+    ("noise", "safe-oz-style", False, HEAD + """
+contract Vault { address public owner; uint256 public fee; address public treasury;
+  modifier onlyOwner() { require(msg.sender == owner); _; }
+  function setFee(uint256 f) external onlyOwner { fee = f; }
+  function setTreasury(address t) external onlyOwner {
+    require(t != address(0), "zero");
+    treasury = t;
+  } }"""),
+]
+
+
+def detected(result):
+    return any(f["severity"] in ("critical", "high")
+               for f in result["findings"])
+
+
+def run():
+    per_class = {}
+    rows = []
+    for cls, name, vuln, src in SAMPLES:
+        result = app.scan_solidity(src)
+        det = detected(result)
+        outcome = ("TP" if det else "FN") if vuln else ("FP" if det else "TN")
+        rows.append({"class": cls, "name": name, "vulnerable": vuln,
+                     "detected": det, "outcome": outcome,
+                     "score": result.get("score"),
+                     "findings": [f["id"] + ":" + f["severity"]
+                                  for f in result["findings"]]})
+        c = per_class.setdefault(cls, {"TP": 0, "FN": 0, "FP": 0, "TN": 0})
+        c[outcome] += 1
+    for c in per_class.values():
+        tp, fn, fp = c["TP"], c["FN"], c["FP"]
+        c["precision"] = round(tp / (tp + fp), 3) if tp + fp else None
+        c["recall"] = round(tp / (tp + fn), 3) if tp + fn else None
+        p, r = c["precision"], c["recall"]
+        c["f1"] = round(2 * p * r / (p + r), 3) if p and r else None
+    total = {k: sum(c[k] for c in per_class.values())
+             for k in ("TP", "FN", "FP", "TN")}
+    return {"samples": rows, "per_class": per_class, "total": total}
+
+
+if __name__ == "__main__":
+    out = run()
+    if "--json" in sys.argv:
+        print(json.dumps(out, indent=2))
+    else:
+        for row in out["samples"]:
+            print(f"{row['outcome']} {row['class']}/{row['name']} "
+                  f"score={row['score']} {row['findings']}")
+        print()
+        for cls, c in sorted(out["per_class"].items()):
+            print(f"{cls}: TP={c['TP']} FN={c['FN']} FP={c['FP']} "
+                  f"TN={c['TN']} precision={c['precision']} "
+                  f"recall={c['recall']} f1={c['f1']}")
+        print("TOTAL:", out["total"])

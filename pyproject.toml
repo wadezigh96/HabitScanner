@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "habitscanner"
+version = "1.7.4"
+description = "Paste a contract address, get risky patterns + a fix for each finding. Keyless scanner for EVM, Solana, NEAR, Sui, Zcash, Stellar, Injective, TON, Aptos, Tron + Solidity/Rust/Move/TON source. Not an audit."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+dependencies = []
+keywords = ["mcp", "smart-contract", "security-scanner", "solidity", "web3-security"]
+
+[project.scripts]
+habitscanner-mcp = "mcp_server:serve_stdio"
+habitscanner = "cli:main"
+
+[project.urls]
+Homepage = "https://habitscanner.onrender.com"
+Repository = "https://github.com/wadezigh96/HabitScanner"
+
+[tool.setuptools]
+py-modules = ["app", "cli", "cockroach_agent", "deep_audit", "mcp_server"]

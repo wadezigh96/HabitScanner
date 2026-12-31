@@ -1,6 +1,21 @@
 # Changelog
 
 ## Unreleased
+- Phase-1 guard/permit/noise fixes + benchmark (542 tests): a bare
+  sender comparison that is never enforced (`bool isOwner =
+  msg.sender == owner;` then the write) no longer counts as an auth
+  guard in either layer; enforcement after an external call does
+  not count either. Reversed-operand revert guards
+  (`if (owner != msg.sender) revert();`) are recognised. Permit
+  signatures that omit the spender from the signed hash flag
+  critical (`deep-permit-spender-not-bound`). Noise diet: ^0.8.x
+  floating pragma is info, missing zero-address check is low and
+  only for key-address setters, uncapped mint is low. New seeded
+  FP/FN benchmark harness (`benchmark/benchmark.py`, 17 samples:
+  TP 5/FN 4/FP 1/TN 7 before, TP 9/FN 0/FP 0/TN 8 after — seed
+  set, not a holdout accuracy claim). `pyproject.toml` added with
+  `habitscanner-mcp` / `habitscanner` entry points (still stdlib
+  only, zero dependencies).
 - Assembly + macro level-up (526 tests): Solidity/Yul inline
   assembly analysis (delegatecall/call/staticcall/selfdestruct,
   sstore to EIP-1967/owner slots and caller-chosen slots, caller()
