@@ -10,7 +10,7 @@ and a fix for each one.**
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/)
 [![Dependencies: none](https://img.shields.io/badge/dependencies-none%20(stdlib%20only)-brightgreen.svg)](#quick-start)
-[![Tests: 696](https://img.shields.io/badge/tests-696%20passing-brightgreen.svg)](#testing)
+[![Tests: 696](https://img.shields.io/badge/tests-704%20passing-brightgreen.svg)](#testing)
 [![Version 1.8.0](https://img.shields.io/badge/version-1.8.0-orange.svg)](CHANGELOG.md)
 [![M8ven Score](https://m8ven.ai/badge/mcp/wadezigh96-habitscanner-tgnmg8?v=33fc27894c7df19784f651fb508e92ff)](https://m8ven.ai/mcp/wadezigh96-habitscanner-tgnmg8?s=readme)
 
@@ -157,7 +157,7 @@ is built the other way around:
 | Solana | program / mint address | Executable + loader, upgrade authority; SPL / Token-2022 mint & freeze authority, supply, dangerous extensions (permanent delegate, transfer hook, default-frozen, mint-close, transfer fee) | Public mainnet RPC |
 | NEAR | account id (`wrap.near`) | Code hash, full-access keys that can redeploy, function-call key allowances, locked balance, privileged Wasm exports | Public mainnet RPC |
 | Sui | package / object id | Object type and owner kind, UpgradeCap / TreasuryCap / AdminCap detection, package ABI entry functions | Public mainnet GraphQL |
-| Zcash | transparent `t1` / `t3` / `tex1` | Balance, tx count, address reuse, P2SH multisig/script, single-key risk. Shielded `zs` / unified `u1` cannot be inspected and get no score | ZecBlock, Blockchair fallback |
+| Zcash | transparent `t1` / `t3` / `tex1` | Balance, tx count, address reuse, P2SH multisig/script, single-key risk, tex1 transparent-only warning. Shielded `zs` / unified `u1` cannot be inspected and get no score. Pasted Rust/Zcash source also gets deep detectors: viewing-key export, memo logged/as-auth, Sapling-only, Sprout legacy, fixed diversifier, plaintext key file, transparent change | ZecBlock, Blockchair fallback |
 | Stellar (Soroban) | contract id `C…` | Executable type (Wasm / Stellar Asset Contract / CAP-85 external reference, resolved via owner tag), Wasm sha256 verification, exported-function authority risks, `contractspecv0` metadata | Public Soroban RPC |
 | Injective (CosmWasm) | contract `inj1…` | Admin who can migrate/replace code (or immutable), code id/checksum, instantiate permission, migration history, CW20/CW721 minter | Public LCD |
 | TON | `EQ…` / `UQ…` friendly or `0:…` raw | Account state, balance, jetton mintable/admin via `get_jetton_data`, wallet detection (wallets get no score), admin/owner getter probe | toncenter API |
@@ -243,10 +243,18 @@ cat Token.sol | python3 cli.py scan --kind solidity --file -
 python3 cli.py quantum --source lib.rs        # Quantum Exposure Graph + Q-Score
 python3 cli.py quantum --source lib.rs --json
 python3 cli.py quantum --dialect move --source vault.move  # Move Q-Score
+python3 cli.py quantum --dialect xlayer --source Token.sol  # EVM/X Layer Q-Score
+python3 cli.py quantum --dialect zcash --source wallet.rs   # Zcash Q-Score (or lone address)
 python3 cli.py cockroach-move --demo         # Move cockroach scaffold/local test
 ```
 
-`quantum` scores Solana Rust/Anchor source for quantum exposure:
+`quantum` scores source for quantum exposure (Solana Rust/Anchor
+by default; `--dialect move|sui|aptos|ton|near|soroban|stellar|tron|
+evm|xlayer|solidity|zcash` for the other variants — EVM/X Layer
+covers owner/proxy-admin/multisig/timelock holder topology,
+ecrecover/permit/smart-account curve gates; Zcash covers
+transparent-vs-shielded pools, viewing-key/memo exposure and
+Sapling/Orchard readiness, from Rust source or a lone address):
 an authority-topology exposure graph (keypair upgrade/mint/freeze/
 Token-2022 authorities, single-key vault drain, relayed
 Ed25519/secp256k1/BLS value gates, WOTS reuse, PQ hash truncation,
@@ -257,7 +265,8 @@ vulnerability, except WOTS-reuse / truncation <128-bit, which are
 present-day flaws (Q-Score capped at 49). It never claims safety
 against a future CRQC, and source cannot show the deployed
 authority metadata. Same scan via MCP tool `quantum_scan`;
-seeded pairs in `benchmark/quantum_benchmark.py` (not holdout).
+seeded pairs in `benchmark/quantum_benchmark.py` and
+`benchmark/evm_zcash_benchmark.py` (not holdout).
 
 Human output shows score/grade, coverage, findings by severity with a
 fix for each, and the not-an-audit disclaimer; `--json` prints the
@@ -374,7 +383,7 @@ static/index.html       Mobile-first web UI (grouped tabs, deep links)
 assets/logo.svg         Logo
 docs/ARCHITECTURE.md    Request flow, upstreams, cache, rate limits
 docs/SCORING.md         Score, grade caps, coverage, no-score rules
-tests/                  696 unittest tests (mocked upstreams, no network)
+tests/                  704 unittest tests (mocked upstreams, no network)
 CHANGELOG.md            Release history
 .github/workflows/      CI test workflow (see Testing)
 ```
@@ -382,7 +391,7 @@ CHANGELOG.md            Release history
 ## Testing
 
 ```bash
-python3 -m unittest discover -s tests -v   # 696 tests, ~20 seconds
+python3 -m unittest discover -s tests -v   # 704 tests
 ```
 
 Tests mock every upstream — no network, no keys. A GitHub Actions

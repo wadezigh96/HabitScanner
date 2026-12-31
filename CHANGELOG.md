@@ -1,5 +1,31 @@
 # Changelog
 
+## Unreleased
+- Phase-15 X Layer/EVM quantum + Zcash parity (704 tests):
+  `quantum_evm.py` Quantum Exposure Graph + Q-Score for
+  Solidity/EVM incl. X Layer dialect (chain 196 cross-chain key
+  note): owner/proxy-admin/AccessControl/multisig/timelock holder
+  grouped once, unguarded upgrade/issuer + tx.origin + ecrecover
+  zero-signer active capped 49, ecrecover/permit/P-256/BLS and
+  ERC-4337/EIP-7702 smart-account curve gates, hash truncation,
+  WOTS reuse, HNDL/ECDH ciphertext, multisig/timelock/immutable/
+  renounced/rotation/PQ credits; readiness only. `quantum_zcash.py`
+  graph + Q-Score from Rust source or a lone address form
+  (t1/t3/tex1/zs/u1/zc, form only — no checksum/balance/history
+  claim): transparent secp256k1 (hash160 hides pubkey until first
+  spend), Sapling/Orchard discrete-log shielded HNDL, Sapling-only,
+  Sprout legacy, viewing/spending-key exposure + memo logging
+  active capped 49 with redacted evidence, Orchard/Unified/
+  shielded/diversified/P2SH credits. Deep Zcash source detectors
+  in `scan_zcash_source` (viewing-key export, memo logged/as-auth,
+  Sapling-only, Sprout, fixed diversifier, plaintext key file,
+  transparent change) + tex1 transparent-only address finding.
+  CLI `quantum --dialect evm|xlayer|solidity|zcash`; MCP
+  `quantum_scan` gains optional `dialect` (default solana, all CLI
+  dialects, still 15 tools). Seeded pairs
+  `benchmark/evm_zcash_benchmark.py` TP21/FN0/FP0/TN14 (seed, not
+  holdout).
+
 ## 1.8.0 — 2026-12-31
 Phases 1–14: guard/permit/noise fixes, logic/accounting detectors,
 noise gating + proxy source, fork PoC generator + evidence tiers,

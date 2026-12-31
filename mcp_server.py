@@ -17,6 +17,17 @@ import sys
 
 import app as scanner
 import quantum_solana
+import quantum_move
+import quantum_ton
+import quantum_near
+import quantum_soroban
+import quantum_tron
+import quantum_evm
+import quantum_zcash
+
+QUANTUM_DIALECTS = ["solana", "move", "sui", "aptos", "ton", "near",
+                    "soroban", "stellar", "tron", "evm", "xlayer",
+                    "solidity", "zcash"]
 
 SERVER_INFO = {"name": "habitscanner", "version": scanner.VERSION}
 # Protocol versions this server speaks; echo the client's when supported.
@@ -498,12 +509,14 @@ TOOLS = [
     },
     {
         "name": "quantum_scan",
-        "title": "Quantum Exposure Graph + Q-Score (Solana source)",
+        "title": "Quantum Exposure Graph + Q-Score (source)",
         "description": (
-            "Score quantum exposure of Solana Rust/Anchor source: "
-            "authority topology (upgrade/mint/freeze/single-key "
-            "vault, relayed Ed25519/secp256k1/BLS value gates, "
-            "WOTS reuse, PQ hash truncation, HNDL ciphertext) as "
+            "Score quantum exposure of source (dialect: solana "
+            "default, move/sui/aptos, ton, near, soroban/stellar, "
+            "tron, evm/xlayer/solidity, zcash): authority topology "
+            "(owner/proxy-admin/multisig/timelock, upgrade/mint/"
+            "freeze, viewing-key exposure, relayed curve value "
+            "gates, WOTS reuse, PQ hash truncation, HNDL) as "
             "an exposure graph with a 0-100 Q-Score separate from "
             "the security score. Readiness only: no CRQC exists "
             "today and this is not an active vulnerability, "
@@ -515,7 +528,10 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "source": {"type": "string",
-                           "description": "Solana Rust/Anchor source code."},
+                           "description": "Source code in the chosen dialect (zcash: Rust source or a lone address)."},
+                "dialect": {"type": "string", "enum": QUANTUM_DIALECTS,
+                            "default": "solana",
+                            "description": "Source dialect."},
             },
             "required": ["source"],
             "additionalProperties": False,
@@ -562,7 +578,7 @@ _TOOL_ARGS = {
     "scan_ton_source": {"source"},
     "scan_solidity_source": {"source"}, "scan_rust_source": {"source"},
     "scan_move_source": {"source"},
-    "quantum_scan": {"source"},
+    "quantum_scan": {"source", "dialect"},
 }
 
 
@@ -607,7 +623,26 @@ def call_tool(name, args):
         return scanner.handle_scan(
             {"kind": _src_tools[name], "source": _require_str(args, "source")})
     if name == "quantum_scan":
-        return quantum_solana.scan_quantum(_require_str(args, "source"))
+        dialect = args.get("dialect", "solana")
+        if dialect not in QUANTUM_DIALECTS:
+            raise ValueError(f"Unsupported dialect: {_cap(dialect)}. "
+                             f"Supported: {', '.join(QUANTUM_DIALECTS)}")
+        source = _require_str(args, "source")
+        if dialect in ("move", "sui", "aptos"):
+            return quantum_move.scan_quantum_move(source, dialect)
+        if dialect == "ton":
+            return quantum_ton.scan_quantum_ton(source)
+        if dialect == "near":
+            return quantum_near.scan_quantum_near(source)
+        if dialect in ("soroban", "stellar"):
+            return quantum_soroban.scan_quantum_soroban(source)
+        if dialect == "tron":
+            return quantum_tron.scan_quantum_tron(source)
+        if dialect in ("evm", "xlayer", "solidity"):
+            return quantum_evm.scan_quantum_evm(source, dialect)
+        if dialect == "zcash":
+            return quantum_zcash.scan_quantum_zcash(source)
+        return quantum_solana.scan_quantum(source)
     raise KeyError(name)
 
 

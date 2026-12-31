@@ -4560,6 +4560,18 @@ def scan_zcash_address(address):
                  "total_received_zec": round(stats["received_zat"] / 1e8, 8),
                  "total_sent_zec": round(stats["sent_zat"] / 1e8, 8),
                  "tx_count": stats["tx_count"]})
+    if meta.get("equivalent_t1"):
+        findings.append(finding(
+            "zec-tex-transparent-only",
+            "tex1 is transparent-only: cannot receive shielded funds",
+            "low", "high", "tex1 (ZIP-320)",
+            "A tex1 address deliberately accepts only transparent "
+            "payments (e.g. exchange deposit compliance): amounts/"
+            "history are public and shielded sends to it are "
+            "rejected, which surprises users expecting Zcash privacy.",
+            "// Use a Unified Address (u1) with an Orchard receiver "
+            "for private payments; keep tex1 only where transparent-"
+            "only is required."))
     if stats["tx_count"] == 0:
         findings.append(finding(
             "zec-no-history", "Valid address with no on-chain history",
@@ -4733,6 +4745,120 @@ def scan_zcash_source(src):
                          "that look valid but can never confirm.",
                          "// Parameterize once (generic over Network) and assert "
                          "the address network matches the connected chain."))
+    # --- deep Zcash detectors (phase 15): viewing-key/memo/pool
+    # misuse that generic Rust checks miss. Evidence redacted for
+    # anything key-shaped.
+    for i, ln in find_lines(
+            src, r"(full_viewing_key|incoming_viewing_key|"
+                 r"outgoing_viewing_key|\bfvk\b|\bivk\b|\bovk\b)"
+                 r"[^;\n]{0,80}(serialize|to_bytes|encode|export|"
+                 r"send|http|upload|share|write)"):
+        f.append(finding("deep-zec-viewing-key-export",
+                         "Deep audit: viewing key serialized/exported/sent",
+                         "critical", "medium", "[redacted: key material]",
+                         "An FVK/IVK reveals the full shielded history "
+                         "(amounts, memos, counterparties) forever; "
+                         "exporting or sending it to a server/log/file "
+                         "hands that history to every reader.",
+                         "// Keep viewing keys in the wallet; prove a "
+                         "payment with a disclosure/txid, never the key.",
+                         i))
+        break
+    for i, ln in find_lines(
+            src, r"(println!|eprintln!|log::|tracing::|dbg!)"
+                 r"[^;\n]{0,80}\bmemo\b|\bmemo\b[^;\n]{0,80}"
+                 r"(println!|eprintln!|log::|tracing::)"):
+        f.append(finding("deep-zec-memo-logged",
+                         "Deep audit: shielded memo content logged",
+                         "high", "medium", ln,
+                         "Memos are encrypted on-chain; logging the "
+                         "plaintext re-publishes private notes to log "
+                         "readers/archives and links the payment.",
+                         "// Log txid/height only; treat memo bytes as "
+                         "private user data, never log contents.", i))
+        break
+    for i, ln in find_lines(
+            src, r"memo[^;\n]{0,60}(==|contains|starts_with|"
+                 r"eq_ignore_ascii_case)"):
+        if re.search(r"auth|credit|deposit|paid|unlock|approve|"
+                     r"order", window(i, 3, 3), re.I):
+            f.append(finding("deep-zec-memo-as-auth",
+                             "Deep audit: memo content used as "
+                             "payment/auth proof",
+                             "high", "medium", ln,
+                             "Anyone can put any text in a memo: "
+                             "crediting/unlocking on memo content "
+                             "without binding it to the actual note, "
+                             "amount and sender lets a stranger forge "
+                             "the 'proof' with a dust payment.",
+                             "// Verify note/amount/recipient from the "
+                             "wallet scan; memo is a label, not auth.",
+                             i))
+            break
+    if re.search(r"sapling", src, re.I) and not re.search(
+            r"orchard|UnifiedAddress", src, re.I):
+        f.append(finding("deep-zec-sapling-only",
+                         "Deep audit: Sapling-only, no Orchard/Unified path",
+                         "low", "medium", "sapling (no orchard)",
+                         "Orchard is the current shielded pool; "
+                         "Sapling-only wallets cannot receive Orchard "
+                         "funds and strand users on the legacy pool.",
+                         "// Add Orchard receivers via Unified "
+                         "Addresses; keep Sapling for legacy only."))
+    for i, ln in find_lines(src, r"sprout|joinsplit|JoinSplit"):
+        f.append(finding("deep-zec-sprout-legacy",
+                         "Deep audit: Sprout/JoinSplit (deprecated pool)",
+                         "medium", "high", ln,
+                         "Sprout is the deprecated first shielded pool "
+                         "with trusted-setup parameters; new code "
+                         "should not build on it and funds should "
+                         "migrate to Orchard.",
+                         "// Migrate to Orchard/Unified; delete Sprout "
+                         "paths.", i))
+        break
+    for i, ln in find_lines(
+            src, r"Diversifier\s*\(\s*\[|diversifier\s*=\s*\[|"
+                 r"fixed_diversifier|hardcoded.*diversifier"):
+        f.append(finding("deep-zec-fixed-diversifier",
+                         "Deep audit: fixed/hardcoded diversifier",
+                         "medium", "medium", ln,
+                         "Diversifiers make receivers unlinkable; a "
+                         "fixed diversifier reuses one shielded "
+                         "address for everyone and links payments.",
+                         "// Derive a fresh diversifier per receiver "
+                         "(ZIP-32 diversified addresses).", i))
+        break
+    for i, ln in find_lines(
+            src, r"(seed|mnemonic|spending_key|secret)[^;\n]{0,80}"
+                 r"(fs::write|File::create|write_all)"):
+        if not re.search(r"encrypt|age::|argon|chacha|aes",
+                         window(i, 3, 3), re.I):
+            f.append(finding("deep-zec-plaintext-key-file",
+                             "Deep audit: seed/spending key written "
+                             "to file without encryption visible",
+                             "critical", "medium",
+                             "[redacted: key material]",
+                             "A plaintext seed/key file is spendable "
+                             "by anyone who reads the disk/backup.",
+                             "// Encrypt at rest (age/argon2 + AEAD) or "
+                             "use the OS keystore; never plaintext.",
+                             i))
+            break
+    if re.search(r"shield|orchard|sapling", src, re.I):
+        for i, ln in find_lines(
+                src, r"change[^;\n]{0,60}transparent|"
+                     r"transparent[^;\n]{0,60}change"):
+            f.append(finding("deep-zec-transparent-change",
+                             "Deep audit: shielded flow with "
+                             "transparent change output",
+                             "high", "medium", ln,
+                             "Sending change to a transparent address "
+                             "leaks the amount and links the shielded "
+                             "spend to a public identity, undoing the "
+                             "shielding.",
+                             "// Keep change shielded (Orchard change "
+                             "output); never transparent change.", i))
+            break
     # generic Rust hazards
     unwraps = find_lines(src, r"\.unwrap\(\)|\.expect\(")
     if unwraps:

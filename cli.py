@@ -40,6 +40,8 @@ import cockroach_near
 import quantum_soroban
 import cockroach_soroban
 import quantum_tron
+import quantum_evm
+import quantum_zcash
 import cockroach_tron
 
 ADDRESS_KINDS = {
@@ -355,6 +357,10 @@ def _cmd_quantum(args):
             if args.dialect in ("soroban", "stellar") \
             else quantum_tron.scan_quantum_tron(source) \
             if args.dialect == "tron" \
+            else quantum_evm.scan_quantum_evm(source, args.dialect) \
+            if args.dialect in ("evm", "xlayer", "solidity") \
+            else quantum_zcash.scan_quantum_zcash(source) \
+            if args.dialect == "zcash" \
             else quantum_solana.scan_quantum(source)
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -578,14 +584,15 @@ def build_parser():
     cs.set_defaults(func=_cmd_cockroach_solana)
 
     qs = sub.add_parser("quantum", help="Quantum Exposure Graph + "
-                        "Q-Score for Solana Rust/Anchor source "
+                        "Q-Score for source (Solana default; "
+                        "--dialect evm|xlayer|solidity|zcash|...) "
                         "(readiness only, separate from the "
                         "security score)")
     qs.add_argument("--dialect", default="solana",
-                    choices=["solana", "move", "sui", "aptos", "ton", "near", "soroban", "stellar", "tron"],
+                    choices=["solana", "move", "sui", "aptos", "ton", "near", "soroban", "stellar", "tron", "evm", "xlayer", "solidity", "zcash"],
                     help="source dialect (default solana)")
     qs.add_argument("--source", required=True,
-                    help="Rust source file ('-' = stdin)")
+                    help="source file ('-' = stdin); zcash also accepts a lone address")
     qs.add_argument("--json", action="store_true",
                     help="machine-readable JSON output")
     qs.add_argument("--no-color", action="store_true",
