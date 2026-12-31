@@ -76,6 +76,24 @@ CLASSES = {
     "unprotected-initialize": ("initialize",
         "attacker calls initialize() on the live proxy/logic",
         "attacker becomes owner/admin"),
+    # Rust/Solana (phase 8) — proof path is cockroach_solana
+    # LiteSVM, not this Foundry scaffold.
+    "deep-rust-authority-not-signer": ("solana-authority-not-signer",
+        "attacker passes victim authority account (has_one compares "
+        "keys, nobody signs) and withdraws to themselves",
+        "attacker lamports increase, vault drained, victim never signed"),
+    "deep-rust-cpi-arbitrary-program": ("solana-arbitrary-cpi",
+        "attacker supplies fake program as CPI target",
+        "fake program returns success / receives signer seeds"),
+    "deep-rust-account-confusion": ("solana-account-confusion",
+        "attacker swaps same-type accounts (vault <-> user vault)",
+        "funds settle against the wrong account"),
+    "deep-rust-pda-seed-unchecked-user": ("solana-pda-seed",
+        "attacker derives victim PDA by naming victim key in seeds",
+        "victim PDA state/funds acted on without victim signature"),
+    "deep-rust-close-revive": ("solana-close-revive",
+        "close + init_if_needed revives account in same ix",
+        "closed account recreated under attacker control"),
 }
 
 _ADDR = re.compile(r"^0x[0-9a-fA-F]{40}$")

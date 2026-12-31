@@ -1,6 +1,27 @@
 # Changelog
 
 ## Unreleased
+- Phase-8 Rust/Solana alive like Solidity (625 tests): deep
+  Anchor detectors `deep-rust-authority-not-signer` (has_one bound
+  to a non-Signer — Anchor's fake guard, critical),
+  `deep-rust-cpi-arbitrary-program`,
+  `deep-rust-account-confusion`,
+  `deep-rust-pda-seed-unchecked-user`, `deep-rust-pda-bump-from-arg`,
+  `deep-rust-close-revive`, `deep-rust-close-no-zero`,
+  `deep-rust-missing-owner-check`,
+  `deep-rust-division-before-multiplication`, each with named
+  suppressing guard evidence (Signer/is_signer, keys_eq/address=,
+  seeds/has_one/token::, stored bump, data zeroing, owner check,
+  checked_*). Seeded pairs benchmark
+  `benchmark/rust_benchmark.py`: TP9/FN0/FP0/TN9 (regression seed,
+  not holdout). `cockroach_solana.py`: Hermes/cockroach JSON plan
+  -> LiteSVM Rust test scaffold, L3 only on executed exploit pass
+  + guarded-variant fail, local only, never mainnet; without
+  cargo/built .so the verdict is honest unavailable + scaffold.
+  CLI: `habitscanner cockroach-solana --demo|--plan plan.json`.
+  Hermes-proposed demo plan validated (bench $0.0014); LiteSVM
+  execution not yet run — no litesvm crate cached on the box and
+  no anchor/solana CLI, so demo is scaffold-only, labeled as such.
 - Phase-7 cockroach mainnet fork-state execution (617 tests):
   plan mode `mainnet-fork` with target address + fork block +
   multi-step call chain (pranked attacker, per-step value/expect),

@@ -4740,6 +4740,245 @@ def _deep_audit_rust_impl(src):
                     ".ok_or(ErrorCode::Overflow)?;",
                     f.line, f.end_line)
                 break
+        # ---- Phase 8: deep Anchor/Solana detectors. These fire
+        # regardless of f.guarded: a bound signer does not fix an
+        # arbitrary CPI target, a confused account, or a PDA seeded
+        # by an unchecked user. Each names its suppressing evidence.
+        _st8 = getattr(f, "_accounts", None)
+        _fields8 = (_st8 or {}).get("fields", {})
+        # authority bound via has_one but NOT a Signer: anyone can
+        # pass the victim's authority account; has_one compares keys,
+        # it does not authenticate. The fake-guard of Anchor.
+        for _fname, _fi in _fields8.items():
+            for _hm in re.finditer(r"has_one\s*=\s*(\w+)", _fi["attr"]):
+                _target = _fields8.get(_hm.group(1))
+                if _target and not re.search(
+                        r"\bSigner\b", _target["type"]) and not re.search(
+                        r"is_signer", body) and not re.search(
+                        r"seeds\s*=", _target["attr"]):
+                    add(("rust-auth-nonsigner", f.name, _hm.group(1)),
+                        "deep-rust-authority-not-signer",
+                        f"Deep audit: {f.name}() binds has_one = "
+                        f"{_hm.group(1)} but '{_hm.group(1)}' is not a "
+                        "Signer — anyone can pass the victim's "
+                        "authority account",
+                        "critical", "high", f.header,
+                        "Structural check: has_one only compares the "
+                        "stored key with the supplied account's key; "
+                        "without Signer (or an is_signer check) the "
+                        "caller never proves they hold that key, so "
+                        "the binding authenticates nobody.",
+                        f"pub {_hm.group(1)}: Signer<'info>,  // was "
+                        f"{_target['type']}",
+                        f.line, f.end_line)
+        # arbitrary CPI: invoke/invoke_signed of an instruction
+        # whose program_id comes from a caller-supplied account,
+        # with no program-id equality check in the body. Typed
+        # Program<'info, T> + CpiContext never matches (no invoke
+        # of a hand-built Instruction with a variable program).
+        if re.search(r"\binvoke(_signed)?\s*\(", body):
+            _pm = re.search(
+                r"program_id\s*:\s*(?:\*)?\s*(?:ctx\.accounts\.)?"
+                r"(\w+)\.key\s*\(\)", body) or re.search(
+                r"Instruction\s*\{[^}]*program_id\s*:\s*(\w+)\b",
+                body, re.S)
+            _checked = bool(re.search(
+                r"address\s*=", "".join(
+                    x["attr"] for x in _fields8.values()))) or bool(re.search(
+                r"require_keys_eq!|assert_keys_eq!|"
+                r"\.key\s*\(\)\s*==|==\s*&?\w+::id\s*\(\)|"
+                r"program_id\s*==|check_id|"
+                r"if\s+[^\n{]*\.key[^\n{]*!=", body))
+            if _pm and not _checked and _pm.group(1) not in (
+                    "system_program", "token_program",
+                    "associated_token_program"):
+                add(("rust-cpi-arb", f.name),
+                    "deep-rust-cpi-arbitrary-program",
+                    f"Deep audit: {f.name}() CPIs into a "
+                    f"caller-supplied program ('{_pm.group(1)}') "
+                    "with no program-id check",
+                    "critical", "medium", f.header,
+                    "Structural check: the invoked instruction's "
+                    "program_id is taken from an account the caller "
+                    "supplies and never compared to the expected "
+                    "program; a fake program can return success "
+                    "while moving nothing — or worse, be handed "
+                    "signer seeds via invoke_signed.",
+                    "require_keys_eq!(program.key(), expected::ID);"
+                    "\n// or typed: pub program: Program<'info, "
+                    "Token>, + CpiContext",
+                    f.line, f.end_line)
+        # account confusion: two fields of the same Account<T>
+        # type where at least one is not distinguished by
+        # seeds/has_one/constraint/address — caller swaps them.
+        _by_type = {}
+        for _fname, _fi in _fields8.items():
+            _tm = re.search(r"Account(?:Loader)?\s*<'info,\s*(\w+)>",
+                            _fi["type"])
+            if _tm:
+                _by_type.setdefault(_tm.group(1), []).append(
+                    (_fname, _fi))
+        for _tname, _group in _by_type.items():
+            if len(_group) < 2:
+                continue
+            _bare = [n for n, fi in _group if not re.search(
+                r"seeds|has_one|constraint|address\s*=|token::|mint::",
+                fi["attr"])]
+            if _bare:
+                add(("rust-confusion", f.name, _tname),
+                    "deep-rust-account-confusion",
+                    f"Deep audit: {f.name}() takes multiple "
+                    f"Account<{_tname}> fields and "
+                    f"'{_bare[0]}' has no seeds/has_one/constraint "
+                    "distinguishing it — accounts can be swapped",
+                    "high", "medium", f.header,
+                    "Structural check: Anchor's discriminator proves "
+                    "the account type, not its role; two same-type "
+                    "accounts without distinguishing constraints "
+                    "can be passed in each other's place (classic "
+                    "vault/user-vault confusion).",
+                    "#[account(seeds = [b\"vault\", authority.key()"
+                    ".as_ref()], bump, has_one = authority)]",
+                    f.line, f.end_line)
+        # PDA seeded by an unchecked user / bump from instruction
+        # arg: seeds bind the PDA to whoever the caller names.
+        for _fname, _fi in _fields8.items():
+            _sm = re.search(r"seeds\s*=\s*\[([^\]]*)\]", _fi["attr"])
+            if _sm:
+                for _seed_ref in re.finditer(
+                        r"(\w+)\.key\s*\(\)", _sm.group(1)):
+                    _sf = _fields8.get(_seed_ref.group(1))
+                    if _sf and not re.search(
+                            r"\bSigner\b", _sf["type"]) and not re.search(
+                            r"has_one\s*=\s*" +
+                            re.escape(_seed_ref.group(1)) + r"\b",
+                            "".join(x["attr"]
+                                    for x in _fields8.values())):
+                        add(("rust-pda-seed", f.name, _fname),
+                            "deep-rust-pda-seed-unchecked-user",
+                            f"Deep audit: {f.name}() PDA "
+                            f"'{_fname}' is seeded by unchecked "
+                            f"account '{_seed_ref.group(1)}' (not a "
+                            "Signer, not has_one-bound)",
+                            "high", "medium", f.header,
+                            "Structural check: the PDA derivation "
+                            "binds to a key the caller merely names; "
+                            "anyone can derive and act on another "
+                            "user's PDA. Seed by the Signer's key or "
+                            "bind the account with has_one.",
+                            "seeds = [b\"vault\", authority.key()"
+                            ".as_ref()], bump\n"
+                            "pub authority: Signer<'info>,",
+                            f.line, f.end_line)
+            _bm = re.search(r"\bbump\s*=\s*(\w+)", _fi["attr"])
+            if _bm and _bm.group(1) not in _fields8 and not re.search(
+                    r"\.\s*" + re.escape(_bm.group(1)) + r"\b",
+                    _fi["attr"]):
+                # bump = <ident> that is neither a field nor a
+                # stored field access (state.bump) = instruction arg
+                add(("rust-bump-arg", f.name, _fname),
+                    "deep-rust-pda-bump-from-arg",
+                    f"Deep audit: {f.name}() PDA '{_fname}' takes "
+                    f"its bump from instruction argument "
+                    f"'{_bm.group(1)}' instead of the stored/"
+                    "canonical bump",
+                    "high", "medium", f.header,
+                    "Structural check: a caller-supplied bump lets "
+                    "the caller pick a non-canonical PDA for the "
+                    "same seeds, splitting state across duplicate "
+                    "accounts. Use bare `bump` (canonical, Anchor "
+                    "finds it) or the stored bump field.",
+                    "#[account(seeds = [...], bump = vault.bump)]"
+                    "  // stored, or bare `bump`",
+                    f.line, f.end_line)
+        # close + init_if_needed in one instruction = revive:
+        # closed account re-created in the same ix, lamports and
+        # fresh state in one step (Anchor close discriminator
+        # bypass pattern).
+        if _st8 and _st8.get("close_targets") and \
+                _st8.get("init_if_needed"):
+            add(("rust-close-revive", f.name),
+                "deep-rust-close-revive",
+                f"Deep audit: {f.name}() combines close with "
+                "init_if_needed in one instruction — closed "
+                "account can be revived in the same transaction",
+                "high", "medium", f.header,
+                "Structural check: close drains lamports and marks "
+                "the discriminator closed; init_if_needed in the "
+                "same instruction can re-create the account "
+                "immediately, defeating close semantics and "
+                "reinitializing state under caller control.",
+                "// Split close and init into separate "
+                "instructions; prefer plain init.",
+                f.line, f.end_line)
+        # manual lamport drain without zeroing data / reassigning
+        # owner: account stays revivable with stale data.
+        if re.search(r"lamports\(\)\.borrow_mut\(\)\s*=\s*0|"
+                     r"try_borrow_mut_lamports\(\)\?\s*=\s*0|"
+                     r"\*\*[\w\.]+\.lamports\.borrow_mut\(\)\s*=\s*0",
+                     body) and not re.search(
+                r"fill\s*\(\s*0\s*\)|assign\s*\(|realloc\s*\(\s*0",
+                body):
+            add(("rust-drain-nozero", f.name),
+                "deep-rust-close-no-zero",
+                f"Deep audit: {f.name}() drains lamports to zero "
+                "without zeroing data or reassigning the account",
+                "high", "medium", f.header,
+                "Structural check: zeroing lamports alone does not "
+                "close an account safely — if lamports are topped "
+                "back up in the same transaction the account "
+                "revives with its old data intact. Zero the data "
+                "and assign to the system program (or use Anchor "
+                "close).",
+                "account.data.borrow_mut().fill(0);\n"
+                "account.assign(&system_program::ID);",
+                f.line, f.end_line)
+        # native (non-Anchor) missing owner check per account:
+        # data deserialized from an AccountInfo whose owner is
+        # never compared in this function.
+        if not _fields8:
+            for _dm in re.finditer(
+                    r"(\w+)\.data\.borrow\(\)|"
+                    r"try_from_slice\s*\(\s*&?\s*(\w+)|"
+                    r"(\w+)::unpack\s*\(", body):
+                _acct = next(g for g in _dm.groups() if g)
+                if _acct in ("ctx", "self"):
+                    continue
+                if not re.search(re.escape(_acct) +
+                                 r"\.owner\b", body):
+                    add(("rust-owner", f.name, _acct),
+                        "deep-rust-missing-owner-check",
+                        f"Deep audit: {f.name}() deserializes "
+                        f"'{_acct}' data with no owner check on "
+                        "that account",
+                        "high", "medium", f.header,
+                        "Structural check: without "
+                        f"`{_acct}.owner == program_id`, an "
+                        "attacker-owned account with forged bytes "
+                        "is parsed as genuine program state.",
+                        f"if {_acct}.owner != program_id {{ "
+                        "return Err(ProgramError::"
+                        "IncorrectProgramId); }",
+                        f.line, f.end_line)
+                break
+        # division before multiplication on value math loses
+        # precision to zero for small inputs (share/price math).
+        if re.search(r"\b(amount|balance|total|shares?|lamports?|"
+                     r"price|reserve|supply)\b[^;]{0,60}/[^;]{0,60}\*",
+                     body) and not re.search(
+                r"checked_div|checked_mul", body):
+            add(("rust-div-mul", f.name),
+                "deep-rust-division-before-multiplication",
+                f"Deep audit: {f.name}() divides before "
+                "multiplying in value math without checked_*",
+                "medium", "medium", f.header,
+                "Structural check: integer division truncates; "
+                "(a / b) * c can round to zero or underpay versus "
+                "(a * c) / b. Reorder with checked_mul/checked_div "
+                "and explicit rounding direction.",
+                "amount.checked_mul(rate).ok_or(Overflow)?"
+                ".checked_div(scale).ok_or(Overflow)?",
+                f.line, f.end_line)
         # Rate-limited fixed-amount faucet: claim gated by a
         # last-claim timestamp + cooldown, amount not caller-chosen.
         _faucet = bool(re.search(

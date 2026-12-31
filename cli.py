@@ -29,6 +29,7 @@ import textwrap
 import app
 import poc_generator
 import cockroach_fork
+import cockroach_solana
 
 ADDRESS_KINDS = {
     "evm": "EVM contract address (use --chain)",
@@ -214,6 +215,28 @@ def _cmd_cockroach_fork(args):
     return 0 if out.get("tier") == "L3" else 3
 
 
+def _cmd_cockroach_solana(args):
+    if args.demo:
+        out = cockroach_solana.execute_plan(
+            cockroach_solana.DEMO_PLAN)
+    elif args.plan:
+        with open(args.plan, encoding="utf-8") as fh:
+            raw = fh.read()
+        plan, errs = cockroach_solana.parse_hermes_plan(raw)
+        if plan is None:
+            print("invalid plan: " + "; ".join(errs),
+                  file=sys.stderr)
+            return 2
+        out = cockroach_solana.execute_plan(
+            plan, vulnerable_so=args.vulnerable_so,
+            guarded_so=args.guarded_so)
+    else:
+        print("error: --demo or --plan required", file=sys.stderr)
+        return 2
+    print(json.dumps(out, indent=2))
+    return 0 if out.get("tier") == "L3" else 3
+
+
 def _cmd_kinds(_args):
     print("Address kinds (scan --kind KIND --address ADDR):")
     for kind, desc in ADDRESS_KINDS.items():
@@ -359,6 +382,21 @@ def build_parser():
                     help="read-only fork RPC URL (or env "
                          "HABITSCANNER_FORK_RPC)")
     cf.set_defaults(func=_cmd_cockroach_fork)
+
+    cs = sub.add_parser("cockroach-solana", help="execute a "
+                        "cockroach/Hermes Solana attack plan in "
+                        "LiteSVM locally; L3 only if exploit passes "
+                        "+ negative control fails (scaffold + honest "
+                        "unavailable without cargo/built .so)")
+    cs.add_argument("--demo", action="store_true",
+                    help="seeded authority-not-signer demo plan")
+    cs.add_argument("--plan", default=None,
+                    help="JSON attack-plan file (validated structure)")
+    cs.add_argument("--vulnerable-so", default=None,
+                    help="built vulnerable program .so")
+    cs.add_argument("--guarded-so", default=None,
+                    help="built guarded program .so (negative control)")
+    cs.set_defaults(func=_cmd_cockroach_solana)
 
     kinds = sub.add_parser("kinds", help="list scan kinds and EVM chains")
     kinds.set_defaults(func=_cmd_kinds)
