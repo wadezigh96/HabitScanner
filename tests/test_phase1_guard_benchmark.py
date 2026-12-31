@@ -7,7 +7,6 @@ import sys
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "benchmark"))
 import app  # noqa: E402
 import benchmark  # noqa: E402
 

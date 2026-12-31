@@ -6634,11 +6634,19 @@ def _deep_audit_soroban_impl(src):
                 not re.search(r"amount\s*(?:<=?\s*0|>\s*0)|"
                               r"assert!?\s*\([^)]*amount|"
                               r"checked|positive", body):
+            # Stored-admin require_auth: only the admin can pass a
+            # negative amount, so this is accounting hygiene
+            # (medium), not an attacker-reachable high.
+            _stored_admin_auth = bool(re.search(
+                r"let\s+(\w+)\s*(?::[^=]+)?=[^;]*storage\(\)"
+                r"[^;]*\.get\b[^;]*;\s*\1\.require_auth\s*\(",
+                body, re.S))
             add(("soroban-negative", f.name),
                 "deep-soroban-negative-amount",
                 f"Deep audit: {f.name}() takes i128 amount with "
                 "no positivity check",
-                "high", "medium", f.header,
+                "medium" if _stored_admin_auth else "high",
+                "medium", f.header,
                 "Structural check: Soroban token amounts are "
                 "i128; negative mint/transfer reverses flow in "
                 "custom accounting that assumes amount >= 0.",
@@ -6665,4 +6673,180 @@ def _deep_audit_soroban_impl(src):
     units = len(re.findall(r"#\[contract\]", stripped)) or 1
     meta = _g_meta("soroban-sdk", "contract(s)", units, fns,
                    findings, _partial_meta_extra(_total, _skipped))
+    return findings, meta
+
+
+def deep_audit_tron(src, deadline=None):
+    return _run_deep(_deep_audit_tron_impl, src, deadline, "tron")
+
+
+def _deep_audit_tron_impl(src):
+    """Phase 14: deep Tron/TVM detectors. TVM is Solidity-like but
+    authority is a secp256k1 account key with Tron account
+    permissions; TRC10/TRC20, freeze/vote and ecrecover replay
+    across EVM chains are Tron-specific surfaces generic Solidity
+    checks miss."""
+    stripped = strip_comments_strings(src or "")
+    contracts, lines = parse(stripped)
+    _check_deadline()
+    pairs = _analyse_functions(contracts)
+    findings, seen = [], set()
+
+    def add(key, *args, **kw):
+        if key not in seen:
+            seen.add(key)
+            findings.append(_finding(*args, **kw))
+
+    for c, f in pairs:
+        if not f.public or f.view:
+            continue
+        body = f.body_all or f.body
+        params = set(_sol_param_names(f.params))
+        guarded = f.guarded
+        _orig_add = add
+        def add(key, *args, _c=c, **kw):  # noqa: F811
+            _orig_add((_c.name,) + key, *args, **kw)
+        # 1. tx.origin auth (phishing intermediary drains)
+        if re.search(r"tx\.origin\s*(==|!=)|require\s*\([^)]*tx\.origin",
+                     body) and not re.search(
+                r"tx\.origin\s*==\s*msg\.sender|"
+                r"msg\.sender\s*==\s*tx\.origin", body):
+            add(("tron-tx-origin", f.name),
+                "deep-tron-tx-origin-auth",
+                f"Deep audit: {f.name}() authorizes via tx.origin",
+                "critical", "high", f.header,
+                "tx.origin is the signing account, not the caller: "
+                "any contract the owner is tricked into calling can "
+                "relay into this function and pass the check.",
+                "require(msg.sender == owner, \"not owner\");",
+                f.line, f.end_line)
+        # 2. ecrecover without chain/domain/nonce binding: same
+        # secp256k1 key signs on Tron and every EVM chain.
+        if "ecrecover" in body and not re.search(
+                r"chainid|block\.chainid|DOMAIN|domainSeparator|"
+                r"nonce|used\[|deadline|expiry", body, re.I):
+            add(("tron-ecrecover", f.name),
+                "deep-tron-ecrecover-no-domain",
+                f"Deep audit: {f.name}() ecrecover with no chain/"
+                "domain/nonce binding visible",
+                "high", "medium", f.header,
+                "Tron and EVM share secp256k1: an unbound signature "
+                "replays across Tron/Ethereum/BSC and across calls "
+                "of this contract.",
+                "// bind digest to block.chainid + address(this) + "
+                "nonce + deadline (EIP-712 style)",
+                f.line, f.end_line)
+        # 3. unguarded TRC20 issuer controls
+        if re.search(r"^(addBlackList|addBlacklist|removeBlackList|removeBlacklist|"
+                     r"destroyBlackFunds|setFee\w*|issue|mint\w*|pause\w*|"
+                     r"unpause|blacklist|setBlacklist|seize|setMinter|"
+                     r"burnFrom)$",
+                     f.name) and not guarded:
+            add(("tron-issuer", f.name),
+                "deep-tron-unguarded-issuer-control",
+                f"Deep audit: {f.name}() issuer control with no "
+                "owner guard",
+                "critical", "high", f.header,
+                "TRC20 blacklist/fee/mint/pause controls move or "
+                "freeze holder funds; unguarded means anyone calls "
+                "them today.",
+                "function " + f.name + "(...) external onlyOwner { }",
+                f.line, f.end_line)
+        # 4. freeze/vote/resource authority unguarded
+        if re.search(r"\bfreezebalancev2\s*\(|\bunfreezebalancev2\s*\(|"
+                     r"\bcancelallunfreezev2\s*\(|"
+                     r"\bwithdrawexpireunfreeze\s*\(|\bvote\s*\(|"
+                     r"\bwithdrawreward\s*\(|"
+                     r"\.delegateResource\s*\(|\.unDelegateResource\s*\(|"
+                     r"\bfreezeBalance\s*\(|\bunfreezeBalance\s*\(",
+                     body) and not guarded:
+            add(("tron-freeze", f.name),
+                "deep-tron-unguarded-freeze-vote",
+                f"Deep audit: {f.name}() freeze/vote/resource call "
+                "with no owner guard",
+                "high", "high", f.header,
+                "TVM freeze/vote/delegate calls spend the contract "
+                "account's TRX, energy and votes; unguarded anyone "
+                "locks or redirects them.",
+                "// onlyOwner-guard every freeze/vote/delegate path",
+                f.line, f.end_line)
+        # 5. TRC10 transferToken to caller-named recipient/token
+        tm = re.search(r"(\w+)\.transferToken\s*\(\s*([^,]+),\s*([\w\.]+)",
+                       body)
+        if tm and (tm.group(1) in params or
+                   tm.group(3).strip() in params) and not guarded:
+            add(("tron-trc10", f.name),
+                "deep-tron-trc10-transfer-unguarded",
+                f"Deep audit: {f.name}() transferToken with caller-"
+                "supplied recipient/tokenId, no guard",
+                "critical", "high", f.header,
+                "TRC10 balances held by the contract can be sent to "
+                "any caller-chosen address/token without authority.",
+                "// onlyOwner + pin tokenId; never transferToken to "
+                "a parameter unchecked",
+                f.line, f.end_line)
+        # 5b. accepts TRC10 (msg.tokenvalue) without tokenid check
+        if "msg.tokenvalue" in body and "msg.tokenid" not in body:
+            add(("tron-tokenid", f.name),
+                "deep-tron-trc10-tokenid-unchecked",
+                f"Deep audit: {f.name}() uses msg.tokenvalue with "
+                "no msg.tokenid check",
+                "high", "high", f.header,
+                "Anyone can pay with a worthless TRC10 token and "
+                "be credited as if they paid the real one.",
+                "require(msg.tokenid == EXPECTED_TOKEN_ID);",
+                f.line, f.end_line)
+        # 6. blockhash/timestamp randomness for value
+        if re.search(r"blockhash\s*\(|block\.timestamp|now\b", body) \
+                and re.search(r"random|winner|prize|reward|lottery|"
+                              r"keccak256", body, re.I) and re.search(
+                r"transfer|send|call\{|withdraw|mint", body):
+            add(("tron-random", f.name),
+                "deep-tron-block-randomness",
+                f"Deep audit: {f.name}() value outcome from block "
+                "hash/timestamp",
+                "high", "medium", f.header,
+                "SRs/producers influence block hash and timestamp; "
+                "predictable randomness for prizes is exploitable "
+                "on TVM like EVM.",
+                "// commit-reveal or a verifiable randomness oracle",
+                f.line, f.end_line)
+        # 7. selfdestruct/suicide unguarded
+        if re.search(r"selfdestruct\s*\(|suicide\s*\(", body) \
+                and not guarded:
+            add(("tron-destruct", f.name),
+                "deep-tron-unguarded-selfdestruct",
+                f"Deep audit: {f.name}() selfdestruct with no guard",
+                "critical", "high", f.header,
+                "Unguarded selfdestruct sends all TRX to a chosen "
+                "address and bricks the contract.",
+                "// remove selfdestruct, or onlyOwner + timelock",
+                f.line, f.end_line)
+        # 8. approve race / infinite approve to param spender
+        am = re.search(r"\.(?:approve|safeApprove|forceApprove|"
+                       r"increaseAllowance)\s*\(\s*(\w+)\s*,\s*(.+?)\)\s*;",
+                       body, re.S)
+        if am and am.group(1) in params and not guarded and (
+                re.search(r"type\(uint\d*\)\.max|2\*\*256|~uint256\(0\)|"
+                          r"0xffffffffffffffff", am.group(2), re.I)
+                or am.group(2).strip() in params):
+            add(("tron-approve", f.name),
+                "deep-tron-infinite-approve-param",
+                f"Deep audit: {f.name}() infinite approve to "
+                "caller-supplied spender",
+                "high", "high", f.header,
+                "Unlimited TRC20 allowance to a parameter spender "
+                "lets that spender drain the contract forever.",
+                "// approve exact amount to a pinned spender; "
+                "reset to 0 first",
+                f.line, f.end_line)
+    meta = {"language": "tron", "units_label": "contract(s)",
+            "contracts": len(contracts),
+            "functions_analyzed": len(pairs),
+            "guarded_functions": sum(1 for _c, f in pairs if f.guarded),
+            "deep_findings": len(findings),
+            "parser": "lightweight structural (not a compiler AST)",
+            "_guarded_ranges": [(f.line, f.end_line)
+                                for _c, f in pairs if f.guarded],
+            "_nonreentrant_ranges": []}
     return findings, meta

@@ -1,6 +1,20 @@
 # Changelog
 
 ## Unreleased
+- Phase-14 Tron parity + quantum Tron: deep detectors tx.origin-auth,
+  ecrecover-no-domain (cross-chain replay), unguarded-issuer-control
+  (blacklist/mint/pause/fee), unguarded-freeze-vote, TRC10
+  transfer-unguarded, block-randomness, unguarded-selfdestruct,
+  infinite-approve-param. New `tron_source` scan kind (Solidity base
+  + deep Tron). `quantum_tron.py` Quantum Exposure Graph + Q-Score
+  (owner/issuer/upgrade secp256k1 grouped once, tx.origin/unguarded
+  issuer active capped 49, renounced/no-upgrade/account-permission
+  multisig/timelock/PQ credits; readiness only). CLI
+  `quantum --dialect tron`, `cockroach-tron --demo|--plan`: TVM
+  vault demo executed via forge test (tx.origin relay drains 4 ether
+  vulnerable, guarded msg.sender rejects, owner control) = L3
+  forge-proven local only, not Tron mainnet fork. Seeded pairs
+  `benchmark/tron_benchmark.py` TP13/FN0/FP0/TN9 (seed, not holdout).
 - Phase-13 Soroban/Stellar parity + quantum Soroban: deep detectors
   fake-require-auth (param auth, spender/self-service suppressed),
   transfer-from-unauthenticated, reinitialize (__constructor

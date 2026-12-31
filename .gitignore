@@ -25,3 +25,6 @@ examples/near-vault-demo/target/
 examples/near-vault-demo/Cargo.lock
 examples/soroban-vault-demo/target/
 examples/soroban-vault-demo/test_snapshots/
+
+examples/tron-vault-demo/out/
+examples/tron-vault-demo/cache/

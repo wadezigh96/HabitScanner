@@ -39,6 +39,8 @@ import quantum_near
 import cockroach_near
 import quantum_soroban
 import cockroach_soroban
+import quantum_tron
+import cockroach_tron
 
 ADDRESS_KINDS = {
     "evm": "EVM contract address (use --chain)",
@@ -56,6 +58,7 @@ SOURCE_KINDS = {
     "solidity": "Solidity source file",
     "rust": "Rust source (Anchor/near-sdk/Soroban/CosmWasm/Zcash auto-detect)",
     "near_source": "NEAR Rust (near-sdk) source file",
+    "tron_source": "Tron/TVM Solidity source file",
     "zcash_source": "Zcash Rust source file",
     "move": "Move source (Sui/Aptos)",
     "ton_source": "TON Tact/FunC source file",
@@ -313,6 +316,23 @@ def _cmd_cockroach_soroban(args):
     return 0 if out.get("tier") == "L3" else 3
 
 
+def _cmd_cockroach_tron(args):
+    if args.demo:
+        out = cockroach_tron.execute_demo()
+    elif args.plan:
+        with open(args.plan, encoding="utf-8") as fh:
+            plan, errs = cockroach_tron.parse_hermes_plan(fh.read())
+        if plan is None:
+            print("invalid plan: " + "; ".join(errs), file=sys.stderr)
+            return 2
+        out = cockroach_tron.execute_plan(plan)
+    else:
+        print("error: --demo or --plan required", file=sys.stderr)
+        return 2
+    print(json.dumps(out, indent=2))
+    return 0 if out.get("tier") == "L3" else 3
+
+
 def _cmd_quantum(args):
     try:
         source = _read_source(args.source)
@@ -333,6 +353,8 @@ def _cmd_quantum(args):
             if args.dialect == "near" \
             else quantum_soroban.scan_quantum_soroban(source) \
             if args.dialect in ("soroban", "stellar") \
+            else quantum_tron.scan_quantum_tron(source) \
+            if args.dialect == "tron" \
             else quantum_solana.scan_quantum(source)
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -560,7 +582,7 @@ def build_parser():
                         "(readiness only, separate from the "
                         "security score)")
     qs.add_argument("--dialect", default="solana",
-                    choices=["solana", "move", "sui", "aptos", "ton", "near", "soroban", "stellar"],
+                    choices=["solana", "move", "sui", "aptos", "ton", "near", "soroban", "stellar", "tron"],
                     help="source dialect (default solana)")
     qs.add_argument("--source", required=True,
                     help="Rust source file ('-' = stdin)")
@@ -605,6 +627,15 @@ def build_parser():
     cs.add_argument("--demo", action="store_true")
     cs.add_argument("--plan", default=None)
     cs.set_defaults(func=_cmd_cockroach_soroban)
+
+
+    ct2 = sub.add_parser("cockroach-tron", help="Tron cockroach plan "
+                        "-> local forge execution; L3 only if relay "
+                        "drains + guarded rejects + owner control "
+                        "succeeds")
+    ct2.add_argument("--demo", action="store_true")
+    ct2.add_argument("--plan", default=None)
+    ct2.set_defaults(func=_cmd_cockroach_tron)
 
     kinds = sub.add_parser("kinds", help="list scan kinds and EVM chains")
     kinds.set_defaults(func=_cmd_kinds)

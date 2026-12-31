@@ -753,6 +753,11 @@ _SOROBAN_DEDUPE = {
 }
 _SOROBAN_SUPPRESS = {"soroban-missing-require-auth",
                      "soroban-unguarded-upgrade"}
+_TRON_DEDUPE = {
+    "deep-tron-tx-origin-auth": {"tx-origin"},
+    "deep-tron-unguarded-selfdestruct": {"selfdestruct"},
+}
+_TRON_SUPPRESS = {"tx-origin", "selfdestruct"}
 
 # ---------------------------------------------------------------- Solidity
 def scan_solidity(src):
@@ -7071,11 +7076,29 @@ def scan_tron_address(address):
     return summarize("tron", findings, meta)
 
 
+def scan_tron_source(src):
+    """Tron/TVM Solidity source: generic Solidity checks + deep
+    Tron detectors (tx.origin, ecrecover replay, issuer controls,
+    freeze/vote, TRC10)."""
+    if not src or not src.strip():
+        return summarize("tron_source", [finding(
+            "empty", "Empty source", "info", "high", "",
+            "Nothing to scan.", "Paste Tron Solidity source.")])
+    base = scan_solidity(src)
+    f = list(base["findings"])
+    meta = {"lines": len(src.splitlines()), "tron": True,
+            "network": "Tron/TVM source (paste mode)"}
+    f, meta = _with_deep(f, src, _deep_audit.deep_audit_tron,
+                         _TRON_DEDUPE, _TRON_SUPPRESS, meta)
+    return summarize("tron_source", f,
+                     _with_cockroach(meta, src, f, "tron_source"))
+
+
 # ------------------------------------------------------------------- server
 _ADDRESS_KINDS = {"evm", "solana", "near", "sui", "zcash", "stellar",
                   "injective", "ton", "aptos", "tron"}
 _SOURCE_KINDS = {"solidity", "rust", "near_source", "move",
-                 "zcash_source", "ton_source"}
+                 "zcash_source", "ton_source", "tron_source"}
 _scan_cache = {}
 _scan_cache_lock = threading.Lock()
 _scan_inflight = {}  # cache_key -> (Event, box) for deduped retries
@@ -7393,6 +7416,8 @@ def _handle_scan_uncached(payload, kind):
         return scan_aptos_address((payload.get("address") or "").strip())
     if kind == "tron":
         return scan_tron_address((payload.get("address") or "").strip())
+    if kind == "tron_source":
+        return scan_tron_source(payload.get("source") or "")
     raise ValueError("Unknown scan kind.")
 
 
