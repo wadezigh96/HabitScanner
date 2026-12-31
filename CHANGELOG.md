@@ -1,6 +1,23 @@
 # Changelog
 
 ## Unreleased
+- Phase-7 cockroach mainnet fork-state execution (617 tests):
+  plan mode `mainnet-fork` with target address + fork block +
+  multi-step call chain (pranked attacker, per-step value/expect),
+  before/after asserts (ETH profit, getter delta, storage slot),
+  and negative control on the same fork state. HARD BOUNDARY:
+  local fork EVM only via read-only RPC (`createSelectFork`);
+  nothing signed/broadcast, no keys; RPC is operator-supplied
+  (`--rpc` / `HABITSCANNER_FORK_RPC`), never from the plan and
+  never embedded in generated code. L3 only when exploit asserts
+  met AND negative-control asserts not met; RPC/archive failure
+  is honest unavailable. CLI: `habitscanner cockroach-fork
+  --mainnet-demo --rpc <url>` / `--plan plan.json --rpc <url>`.
+  Demo verified live 2026-12-31: Rubixi (2016) at block
+  1,200,000 — `DynamicPyramid()` takeover + `collectAllFees()`
+  profit >= 1 ETH, creator slot = attacker, control pays
+  nothing: fork-proven L3. Hermes-proposed plan for the same
+  finding also executed L3 (bench $0.0019).
 - Phase-6 cockroach real fork execution + Hermes planner:
   `cockroach_fork.py` takes a structured attack plan (cockroach or
   Hermes/DeepSeek-proposed JSON, validated; model prose is never

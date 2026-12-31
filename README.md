@@ -10,7 +10,7 @@ and a fix for each one.**
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/)
 [![Dependencies: none](https://img.shields.io/badge/dependencies-none%20(stdlib%20only)-brightgreen.svg)](#quick-start)
-[![Tests: 574](https://img.shields.io/badge/tests-606%20passing-brightgreen.svg)](#testing)
+[![Tests: 617](https://img.shields.io/badge/tests-617%20passing-brightgreen.svg)](#testing)
 [![Version 1.7.4](https://img.shields.io/badge/version-1.7.4-orange.svg)](CHANGELOG.md)
 [![M8ven Score](https://m8ven.ai/badge/mcp/wadezigh96-habitscanner-tgnmg8?v=33fc27894c7df19784f651fb508e92ff)](https://m8ven.ai/mcp/wadezigh96-habitscanner-tgnmg8?s=readme)
 
@@ -357,7 +357,7 @@ static/index.html       Mobile-first web UI (grouped tabs, deep links)
 assets/logo.svg         Logo
 docs/ARCHITECTURE.md    Request flow, upstreams, cache, rate limits
 docs/SCORING.md         Score, grade caps, coverage, no-score rules
-tests/                  606 unittest tests (mocked upstreams, no network)
+tests/                  617 unittest tests (mocked upstreams, no network)
 CHANGELOG.md            Release history
 .github/workflows/      CI test workflow (see Testing)
 ```
@@ -365,7 +365,7 @@ CHANGELOG.md            Release history
 ## Testing
 
 ```bash
-python3 -m unittest discover -s tests -v   # 606 tests, ~20 seconds
+python3 -m unittest discover -s tests -v   # 617 tests, ~20 seconds
 ```
 
 Tests mock every upstream — no network, no keys. A GitHub Actions

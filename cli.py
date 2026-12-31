@@ -177,19 +177,37 @@ def _cmd_poc(args):
 
 
 def _cmd_cockroach_fork(args):
-    if args.demo:
+    if args.mainnet_demo:
+        out = cockroach_fork.execute_mainnet_plan(
+            cockroach_fork.DEMO_MAINNET_PLAN, rpc_url=args.rpc)
+    elif args.demo:
         out = cockroach_fork.execute_plan(cockroach_fork.DEMO_PLAN,
                                           cockroach_fork.DEMO_SOURCE)
-    elif args.plan and args.source:
+    elif args.plan:
         with open(args.plan, encoding="utf-8") as fh:
-            plan, errs = cockroach_fork.parse_hermes_plan(fh.read())
-        if plan is None:
-            print("invalid plan: " + "; ".join(errs), file=sys.stderr)
+            raw = fh.read()
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, dict) and \
+                parsed.get("mode") == "mainnet-fork":
+            out = cockroach_fork.execute_mainnet_plan(
+                parsed, rpc_url=args.rpc)
+        elif args.source:
+            plan, errs = cockroach_fork.parse_hermes_plan(raw)
+            if plan is None:
+                print("invalid plan: " + "; ".join(errs),
+                      file=sys.stderr)
+                return 2
+            with open(args.source, encoding="utf-8") as fh:
+                out = cockroach_fork.execute_plan(plan, fh.read())
+        else:
+            print("error: --source required for local plan",
+                  file=sys.stderr)
             return 2
-        with open(args.source, encoding="utf-8") as fh:
-            out = cockroach_fork.execute_plan(plan, fh.read())
     else:
-        print("error: --demo or --plan + --source required",
+        print("error: --demo, --mainnet-demo, or --plan required",
               file=sys.stderr)
         return 2
     print(json.dumps(out, indent=2))
@@ -334,6 +352,12 @@ def build_parser():
                     help="JSON attack-plan file (validated structure)")
     cf.add_argument("--source", default=None,
                     help="Solidity source file with the contracts")
+    cf.add_argument("--mainnet-demo", action="store_true",
+                    help="run historical Rubixi mainnet-fork demo "
+                         "(local fork only, never broadcast)")
+    cf.add_argument("--rpc", default=None,
+                    help="read-only fork RPC URL (or env "
+                         "HABITSCANNER_FORK_RPC)")
     cf.set_defaults(func=_cmd_cockroach_fork)
 
     kinds = sub.add_parser("kinds", help="list scan kinds and EVM chains")
